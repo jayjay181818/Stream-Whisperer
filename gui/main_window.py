@@ -1,0 +1,1461 @@
+"""
+MainWindow: Primary GUI interface for Stream Whisperer application.
+Modern PySide6 interface with real-time transcript display and controls.
+"""
+
+import os
+from PySide6.QtWidgets import (
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QTextEdit, QLineEdit, QPushButton, QLabel, QStatusBar,
+    QGroupBox, QComboBox, QSpinBox, QCheckBox, QProgressBar,
+    QSplitter, QMessageBox, QTabWidget, QGridLayout, QSlider,
+    QSizePolicy, QSpacerItem, QFormLayout, QDialogButtonBox, QFrame
+)
+from PySide6.QtCore import Qt, QSettings, QRect, QTimer
+from PySide6.QtGui import QFont, QShortcut, QKeySequence, QPainter, QColor
+
+
+class DetachableTranscriptWindow(QMainWindow):
+    """Detachable transcript window with transparency control"""
+    
+    def __init__(self, parent=None):
+        super().__init__(None)  # No parent - completely independent window
+        self.setWindowTitle("Stream Transcript - Detached")
+        self.setWindowFlags(
+            Qt.WindowType.Window |
+            Qt.WindowType.FramelessWindowHint | 
+            Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setGeometry(100, 100, 600, 400)
+        
+        # Create main widget and layout
+        central_widget = QWidget()
+        self.setCentralWidget(central_widget)
+        main_layout = QVBoxLayout(central_widget)
+        main_layout.setContentsMargins(8, 8, 8, 8)
+        
+        # Add draggable header area
+        self.header_widget = QWidget()
+        self.header_widget.setObjectName("draggable_header")
+        self.header_widget.setMinimumHeight(40)  # Bigger draggable area
+        self.header_widget.setMaximumHeight(40)
+        header_layout = QHBoxLayout(self.header_widget)
+        header_layout.setContentsMargins(10, 8, 10, 8)
+        
+        # Empty header for clean look - just draggable space
+        header_layout.addStretch()
+        
+        # Close button in header
+        self.close_btn = QPushButton("❌")
+        self.close_btn.setFixedSize(25, 25)
+        self.close_btn.setToolTip("Close detached window")
+        self.close_btn.clicked.connect(self.close)
+        header_layout.addWidget(self.close_btn)
+        
+        main_layout.addWidget(self.header_widget)
+        
+        # Add transparency controls below header
+        controls_layout = QHBoxLayout()
+        
+        # Transparency slider
+        controls_layout.addWidget(QLabel("Transparency:"))
+        self.transparency_slider = QSlider(Qt.Orientation.Horizontal)
+        self.transparency_slider.setRange(0, 100)
+        self.transparency_slider.setValue(100)
+        self.transparency_slider.valueChanged.connect(self.on_transparency_changed)
+        controls_layout.addWidget(self.transparency_slider)
+        
+        self.transparency_label = QLabel("100%")
+        controls_layout.addWidget(self.transparency_label)
+        
+        # Always on top toggle
+        self.always_on_top_btn = QPushButton("📌 Stay On Top")
+        self.always_on_top_btn.setCheckable(True)
+        self.always_on_top_btn.setChecked(True)
+        self.always_on_top_btn.clicked.connect(self.toggle_always_on_top)
+        controls_layout.addWidget(self.always_on_top_btn)
+        
+        # Attach button
+        self.attach_btn = QPushButton("🔗 Attach")
+        controls_layout.addWidget(self.attach_btn)
+        
+        main_layout.addLayout(controls_layout)
+        
+        # Create transcript display - this text stays fully opaque
+        self.transcript_display = QTextEdit()
+        self.transcript_display.setObjectName("detached_transcript_display")
+        self.transcript_display.setReadOnly(True)
+        self.transcript_display.setFont(QFont("Courier", 12))
+        # Enable HTML formatting for colored text
+        self.transcript_display.setAcceptRichText(True)
+        main_layout.addWidget(self.transcript_display)
+        
+        # Initialize drag functionality
+        self.drag_position = None
+        
+        # Initialize with full opacity styling
+        self.on_transparency_changed(100)
+        
+    def mousePressEvent(self, event):
+        """Handle mouse press for window dragging"""
+        if event.button() == Qt.MouseButton.LeftButton:
+            # Check if click was in header area
+            header_rect = self.header_widget.geometry()
+            if header_rect.contains(event.position().toPoint()):
+                self.drag_position = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                event.accept()
+        
+    def mouseMoveEvent(self, event):
+        """Handle mouse move for window dragging"""
+        if event.buttons() == Qt.MouseButton.LeftButton and self.drag_position is not None:
+            self.move(event.globalPosition().toPoint() - self.drag_position)
+            event.accept()
+            
+    def mouseReleaseEvent(self, event):
+        """Handle mouse release to stop dragging"""
+        self.drag_position = None
+        
+    def on_transparency_changed(self, value):
+        """Handle transparency slider changes - ONLY affects backgrounds, NOT text"""
+        opacity = value / 100.0
+        self.transparency_label.setText(f"{value}%")
+        
+        # Use PURE CSS transparency - NO setWindowOpacity to avoid affecting text
+        background_alpha = int(255 * opacity)
+        
+        # Keep important UI elements visible at low opacity
+        slider_alpha = max(200, int(255 * opacity))  # Keep slider highly visible
+        button_text_alpha = max(180, int(255 * opacity))  # Keep button text/emojis visible
+        controls_alpha = max(50, int(255 * opacity))  # Keep other controls slightly visible
+        
+        self.setStyleSheet(f"""
+            QMainWindow {{
+                background-color: rgba(43, 43, 43, {background_alpha});
+            }}
+            QWidget {{
+                background-color: rgba(43, 43, 43, {background_alpha});
+                color: rgba(255, 255, 255, {controls_alpha});
+            }}
+            QWidget#draggable_header {{
+                background-color: rgba(35, 35, 35, {background_alpha});
+                border: none;
+                border-radius: 6px 6px 0px 0px;
+            }}
+            QWidget#draggable_header:hover {{
+                background-color: rgba(45, 45, 45, {min(255, int(background_alpha * 1.1))});
+            }}
+            QPushButton {{
+                background-color: rgba(60, 60, 60, {controls_alpha});
+                border: none;
+                padding: 6px 12px;
+                border-radius: 4px;
+                color: rgba(255, 255, 255, {button_text_alpha});
+                font-weight: bold;
+            }}
+            QPushButton:hover {{
+                background-color: rgba(70, 70, 70, {min(255, int(controls_alpha * 1.2))});
+            }}
+            QPushButton:checked {{
+                background-color: rgba(0, 120, 215, {controls_alpha});
+            }}
+            QSlider::groove:horizontal {{
+                background-color: rgba(60, 60, 60, {controls_alpha});
+                height: 6px;
+                border-radius: 3px;
+                border: none;
+            }}
+            QSlider::handle:horizontal {{
+                background-color: rgba(0, 120, 215, {slider_alpha});
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                margin-top: -6px;
+                margin-bottom: -6px;
+                border: none;
+            }}
+            QTextEdit#detached_transcript_display {{
+                background-color: rgba(30, 30, 30, {background_alpha});
+                color: rgba(255, 255, 255, 255);
+                font-weight: 600;
+                padding: 12px;
+                border: none;
+                border-radius: 4px;
+            }}
+            /* CRITICAL: Force transcript text to be COMPLETELY immune to transparency */
+            QTextEdit#detached_transcript_display {{
+                color: rgba(255, 255, 255, 255) !important;
+            }}
+            /* Allow colored text to show through while keeping default text white */
+            QTextEdit#detached_transcript_display span {{
+                color: inherit !important;
+            }}
+            /* Make sure text selection stays visible */
+            QTextEdit#detached_transcript_display::selection {{
+                background-color: rgba(0, 120, 215, 255);
+                color: rgba(255, 255, 255, 255);
+            }}
+            QLabel {{
+                color: rgba(255, 255, 255, {controls_alpha});
+            }}
+        """)
+        
+    def toggle_always_on_top(self, checked):
+        """Toggle always on top behavior"""
+        if checked:
+            flags = (Qt.WindowType.Window |
+                    Qt.WindowType.FramelessWindowHint | 
+                    Qt.WindowType.WindowStaysOnTopHint)
+            self.always_on_top_btn.setText("📌 Stay On Top")
+        else:
+            flags = (Qt.WindowType.Window |
+                    Qt.WindowType.FramelessWindowHint)
+            self.always_on_top_btn.setText("📌 Normal")
+        
+        self.setWindowFlags(flags)
+        self.show()  # Reshow after changing window flags
+        # Reapply current transparency settings after window flag change
+        current_value = self.transparency_slider.value()
+        self.on_transparency_changed(current_value)
+        
+    def append_text(self, text):
+        """Add text to transcript display"""
+        # Always append text on a new line (all text is HTML formatted now)
+        self.transcript_display.append(text)
+        
+        # Auto-scroll to bottom
+        cursor = self.transcript_display.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        self.transcript_display.setTextCursor(cursor)
+        
+    def clear_text(self):
+        """Clear transcript display"""
+        self.transcript_display.clear()
+        
+    def set_transcript_text(self, text):
+        """Set the complete transcript text"""
+        self.transcript_display.setHtml(text)
+
+
+from .audio_worker import AudioWorker
+from .model_manager import ModelManager
+from .export_manager import ExportManager
+
+
+class MainWindow(QMainWindow):
+    """Main application window with transcript display and controls"""
+
+    def __init__(self):
+        super().__init__()
+        self.audio_worker = None
+        self.settings = QSettings('StreamWhisperer', 'GUI')
+        self.transcript_data = []  # Store for export
+        self.model_manager = ModelManager()
+        self.export_manager = ExportManager(self)
+
+        # Minimal mode state
+        self.is_minimal_mode = False
+        self.full_geometry = None
+        self.full_splitter_sizes = None
+        
+        # Detachable transcript window
+        self.detached_window = DetachableTranscriptWindow()  # No parent for independence
+        self.is_transcript_detached = False
+
+        self.setWindowTitle("Stream Whisperer - GUI")
+        self.setGeometry(100, 100, 1200, 800)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+
+        self.init_ui()
+        self.setup_model_manager()
+        self.setup_export_manager()
+        self.setup_shortcuts()
+        self.load_settings()
+        self.apply_dark_theme()
+
+    def init_ui(self):
+        """Initialize the user interface"""
+        # Central widget and main layout
+        central_widget = QWidget()
+        central_widget.setObjectName("central_widget")  # For CSS styling
+        self.setCentralWidget(central_widget)
+
+        # Create splitter for resizable panels
+        splitter = QSplitter(Qt.Horizontal)
+        central_widget.setLayout(QHBoxLayout())
+        central_widget.layout().addWidget(splitter)
+
+        # Left panel - main content
+        left_panel = self.create_main_panel()
+        splitter.addWidget(left_panel)
+
+        # Right panel - configuration
+        right_panel = self.create_config_panel()
+        splitter.addWidget(right_panel)
+
+        # Set splitter proportions (70% left, 30% right)
+        splitter.setSizes([700, 300])
+
+        # Status bar
+        self.create_status_bar()
+
+    def create_main_panel(self):
+        """Create the main content panel with transcript display and controls"""
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+
+        # Stream URL input section
+        url_group = QGroupBox("Stream Connection")
+        url_layout = QVBoxLayout(url_group)
+
+        # URL input row
+        url_row = QHBoxLayout()
+        self.url_input = QLineEdit()
+        self.url_input.setPlaceholderText("Enter stream URL (e.g., https://twitch.tv/channel or twitch.tv/channel)")
+        self.connect_btn = QPushButton("Connect")
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setEnabled(False)
+
+        url_row.addWidget(QLabel("URL:"))
+        url_row.addWidget(self.url_input)
+        url_row.addWidget(self.connect_btn)
+        url_row.addWidget(self.stop_btn)
+        url_layout.addLayout(url_row)
+
+        # Quick settings row
+        quick_row = QHBoxLayout()
+        self.model_combo = QComboBox()
+        # Models will be populated by ModelManager
+        self.model_combo.addItems(['small (Whisper)'])  # Default item
+
+        self.task_combo = QComboBox()
+        self.task_combo.addItems(['translate', 'transcribe'])
+
+        quick_row.addWidget(QLabel("Model:"))
+        quick_row.addWidget(self.model_combo)
+        quick_row.addWidget(QLabel("Task:"))
+        quick_row.addWidget(self.task_combo)
+        quick_row.addStretch()
+        url_layout.addLayout(quick_row)
+
+        layout.addWidget(url_group)
+
+        # Progress bar for loading
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setVisible(False)
+        layout.addWidget(self.progress_bar)
+
+        # Transcript display - dual system (main window + overlay)
+        transcript_group = QGroupBox("Live Transcript")
+        transcript_layout = QVBoxLayout(transcript_group)
+
+        # Create main window transcript display (used at 100% opacity)
+        self.main_transcript_display = QTextEdit()
+        self.main_transcript_display.setObjectName("main_transcript_display")
+        self.main_transcript_display.setReadOnly(True)
+        self.main_transcript_display.setFont(QFont("Courier", 10))
+        self.main_transcript_display.setMinimumHeight(300)
+        # Enable HTML formatting for colored text
+        self.main_transcript_display.setAcceptRichText(True)
+        
+        transcript_layout.addWidget(self.main_transcript_display)
+        
+        # For compatibility, use main display as primary transcript display
+        self.transcript_display = self.main_transcript_display
+
+        # Export and transcript controls
+        export_row = QHBoxLayout()
+        
+        # Export controls
+        self.export_btn = QPushButton("📁 Export")
+        self.format_combo = QComboBox()
+        self.format_combo.addItems(self.export_manager.get_available_formats())
+        self.clear_btn = QPushButton("🗑️ Clear")
+        
+        # Detach/Attach button
+        self.detach_btn = QPushButton("🔗 Detach")
+        self.detach_btn.setToolTip("Detach transcript to a separate transparent window")
+        
+        export_row.addWidget(QLabel("Format:"))
+        export_row.addWidget(self.format_combo)
+        export_row.addWidget(self.export_btn)
+        export_row.addWidget(self.clear_btn)
+        export_row.addWidget(self.detach_btn)
+        export_row.addStretch()
+        transcript_layout.addLayout(export_row)
+
+        # Color selection for non-English messages
+        color_row = QHBoxLayout()
+        color_row.addWidget(QLabel("Non-English Color:"))
+        self.non_english_color_combo = QComboBox()
+        self.non_english_color_combo.addItems([
+            "Default", "Green", "Red", "Blue", "Yellow", "Cyan", "Magenta", "Orange", "Purple"
+        ])
+        self.non_english_color_combo.setCurrentText("Default")  # Default to no coloring
+        color_row.addWidget(self.non_english_color_combo)
+        color_row.addStretch()
+        transcript_layout.addLayout(color_row)
+
+        # Window controls
+        controls_row = QHBoxLayout()
+
+        # Minimal mode toggle
+        self.minimal_mode_btn = QPushButton("📺 Minimal Mode")
+        self.minimal_mode_btn.setToolTip("Switch to overlay mode showing only transcript\nKeyboard: Ctrl+M to toggle, Escape to exit minimal mode")
+        controls_row.addWidget(self.minimal_mode_btn)
+
+        # Always on top toggle
+        self.always_on_top_btn = QPushButton("📌 Stay On Top")
+        self.always_on_top_btn.setCheckable(True)
+        self.always_on_top_btn.setToolTip("Keep window above all other windows")
+        controls_row.addWidget(self.always_on_top_btn)
+
+        controls_row.addStretch()
+        transcript_layout.addLayout(controls_row)
+
+        layout.addWidget(transcript_group, 1)  # Give transcript most space
+
+        # Connect signals
+        self.connect_btn.clicked.connect(self.start_transcription)
+        self.stop_btn.clicked.connect(self.stop_transcription)
+        self.export_btn.clicked.connect(self.export_transcript)
+        self.clear_btn.clicked.connect(self.clear_transcript)
+        self.detach_btn.clicked.connect(self.toggle_detach_transcript)
+        
+        # Window controls signals
+        self.minimal_mode_btn.clicked.connect(self.toggle_minimal_mode)
+        self.always_on_top_btn.clicked.connect(self.toggle_always_on_top)
+        
+        # Connect detachable window signals
+        self.detached_window.attach_btn.clicked.connect(self.toggle_detach_transcript)
+
+        return panel
+
+    def create_config_panel(self):
+        """Create the configuration panel"""
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+
+        # Create tab widget for different configuration sections
+        self.config_tabs = QTabWidget()
+
+        # Create tabs
+        basic_tab = self.create_basic_settings_tab()
+        proxy_tab = self.create_proxy_settings_tab()
+
+        # Add tabs to widget
+        self.config_tabs.addTab(basic_tab, "Basic Settings")
+        self.config_tabs.addTab(proxy_tab, "Proxy Settings")
+
+        layout.addWidget(self.config_tabs)
+
+        # Status display
+        status_group = QGroupBox("Status")
+        status_layout = QVBoxLayout(status_group)
+
+        self.status_label = QLabel("Ready")
+        self.status_label.setWordWrap(True)
+        status_layout.addWidget(self.status_label)
+
+        layout.addWidget(status_group)
+
+        return panel
+
+    def create_basic_settings_tab(self):
+        """Create the basic settings tab"""
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        # Basic settings group
+        basic_group = QGroupBox("Basic Settings")
+        basic_layout = QVBoxLayout(basic_group)
+
+        # Language selection
+        lang_row = QHBoxLayout()
+        self.language_combo = QComboBox()
+        self.language_combo.addItems(['auto', 'en', 'es', 'fr', 'de', 'it', 'pt', 'ru', 'ja', 'ko'])
+        lang_row.addWidget(QLabel("Language:"))
+        lang_row.addWidget(self.language_combo)
+        basic_layout.addLayout(lang_row)
+
+        # Interval setting
+        interval_row = QHBoxLayout()
+        self.interval_spin = QSpinBox()
+        self.interval_spin.setRange(1, 30)
+        self.interval_spin.setValue(5)
+        self.interval_spin.setSuffix("s")
+        interval_row.addWidget(QLabel("Interval:"))
+        interval_row.addWidget(self.interval_spin)
+        basic_layout.addLayout(interval_row)
+
+        # Quality setting
+        quality_row = QHBoxLayout()
+        self.quality_combo = QComboBox()
+        self.quality_combo.addItems(['audio_only', 'best', 'worst', 'audio_mp4a', 'audio_opus'])
+        quality_row.addWidget(QLabel("Quality:"))
+        quality_row.addWidget(self.quality_combo)
+        basic_layout.addLayout(quality_row)
+
+        layout.addWidget(basic_group)
+
+        # Advanced settings
+        advanced_group = QGroupBox("Advanced Settings")
+        advanced_layout = QVBoxLayout(advanced_group)
+
+        # Beam size
+        beam_row = QHBoxLayout()
+        self.beam_spin = QSpinBox()
+        self.beam_spin.setRange(0, 10)
+        self.beam_spin.setValue(5)
+        beam_row.addWidget(QLabel("Beam Size:"))
+        beam_row.addWidget(self.beam_spin)
+        advanced_layout.addLayout(beam_row)
+
+        # Best of
+        best_row = QHBoxLayout()
+        self.best_spin = QSpinBox()
+        self.best_spin.setRange(1, 10)
+        self.best_spin.setValue(5)
+        best_row.addWidget(QLabel("Best Of:"))
+        best_row.addWidget(self.best_spin)
+        advanced_layout.addLayout(best_row)
+
+        # Checkboxes
+        self.vad_check = QCheckBox("Enable VAD")
+        self.vad_check.setChecked(True)
+        advanced_layout.addWidget(self.vad_check)
+
+        self.direct_url_check = QCheckBox("Direct URL")
+        advanced_layout.addWidget(self.direct_url_check)
+
+        # Device selection for GPU acceleration
+        device_layout = QHBoxLayout()
+        device_label = QLabel("Device:")
+        self.device_combo = QComboBox()
+        
+        # Detect available devices
+        try:
+            import torch
+            if torch.cuda.is_available():
+                self.device_combo.addItems(["auto", "cuda", "cpu"])
+                self.device_combo.setCurrentText("auto")
+                device_label.setToolTip(f"CUDA GPU detected: {torch.cuda.get_device_name(0)} - 'auto' will use GPU when available")
+            else:
+                self.device_combo.addItems(["cpu"])
+                self.device_combo.setCurrentText("cpu")
+                device_label.setToolTip("No CUDA GPU detected - using CPU only")
+        except ImportError:
+            self.device_combo.addItems(["cpu"])
+            self.device_combo.setCurrentText("cpu")
+            device_label.setToolTip("PyTorch not detected - using CPU only")
+        except Exception as e:
+            self.device_combo.addItems(["cpu"])
+            self.device_combo.setCurrentText("cpu")
+            device_label.setToolTip(f"Device detection error: {e}")
+        
+        device_layout.addWidget(device_label)
+        device_layout.addWidget(self.device_combo)
+        advanced_layout.addLayout(device_layout)
+
+        layout.addWidget(advanced_group)
+
+        # Auto-reconnection settings
+        reconnect_group = QGroupBox("Auto-Reconnection")
+        reconnect_layout = QVBoxLayout(reconnect_group)
+
+        # Enable auto-reconnection
+        self.auto_reconnect_check = QCheckBox("Enable Auto-Reconnection")
+        self.auto_reconnect_check.setChecked(True)
+        self.auto_reconnect_check.setToolTip("Automatically attempt to reconnect when stream connection is lost")
+        reconnect_layout.addWidget(self.auto_reconnect_check)
+
+        # Max attempts
+        attempts_row = QHBoxLayout()
+        self.max_attempts_spin = QSpinBox()
+        self.max_attempts_spin.setRange(1, 20)
+        self.max_attempts_spin.setValue(5)
+        attempts_row.addWidget(QLabel("Max Attempts:"))
+        attempts_row.addWidget(self.max_attempts_spin)
+        attempts_row.addStretch()
+        reconnect_layout.addLayout(attempts_row)
+
+        # Delay between attempts
+        delay_row = QHBoxLayout()
+        self.reconnect_delay_spin = QSpinBox()
+        self.reconnect_delay_spin.setRange(5, 300)
+        self.reconnect_delay_spin.setValue(10)
+        self.reconnect_delay_spin.setSuffix("s")
+        delay_row.addWidget(QLabel("Retry Delay:"))
+        delay_row.addWidget(self.reconnect_delay_spin)
+        delay_row.addStretch()
+        reconnect_layout.addLayout(delay_row)
+
+        # Exponential backoff
+        self.exponential_backoff_check = QCheckBox("Exponential Backoff")
+        self.exponential_backoff_check.setChecked(True)
+        self.exponential_backoff_check.setToolTip("Increase delay between attempts (recommended for stability)")
+        reconnect_layout.addWidget(self.exponential_backoff_check)
+
+        # Force reconnect button
+        self.force_reconnect_btn = QPushButton("🔄 Force Reconnect")
+        self.force_reconnect_btn.setEnabled(False)
+        self.force_reconnect_btn.setToolTip("Force an immediate reconnection attempt")
+        self.force_reconnect_btn.clicked.connect(self.force_reconnect)
+        reconnect_layout.addWidget(self.force_reconnect_btn)
+
+        # Connect settings change signals
+        self.auto_reconnect_check.toggled.connect(self.on_reconnect_settings_changed)
+        self.max_attempts_spin.valueChanged.connect(self.on_reconnect_settings_changed)
+        self.reconnect_delay_spin.valueChanged.connect(self.on_reconnect_settings_changed)
+        self.exponential_backoff_check.toggled.connect(self.on_reconnect_settings_changed)
+
+        layout.addWidget(reconnect_group)
+        layout.addStretch()  # Push everything to top
+
+        return tab
+
+    def create_proxy_settings_tab(self):
+        """Create the proxy settings tab"""
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        # Proxy configuration group
+        proxy_group = QGroupBox("Proxy Configuration")
+        proxy_layout = QGridLayout(proxy_group)
+
+        # Enable proxy checkbox
+        self.proxy_enabled_check = QCheckBox("Enable Proxy")
+        proxy_layout.addWidget(self.proxy_enabled_check, 0, 0, 1, 2)
+
+        # Proxy type
+        proxy_layout.addWidget(QLabel("Type:"), 1, 0)
+        self.proxy_type_combo = QComboBox()
+        self.proxy_type_combo.addItems(['None', 'HTTP', 'HTTPS', 'SOCKS4', 'SOCKS5'])
+        proxy_layout.addWidget(self.proxy_type_combo, 1, 1)
+
+        # Proxy host
+        proxy_layout.addWidget(QLabel("Host:"), 2, 0)
+        self.proxy_host_input = QLineEdit()
+        self.proxy_host_input.setPlaceholderText("e.g., 127.0.0.1 or proxy.example.com")
+        proxy_layout.addWidget(self.proxy_host_input, 2, 1)
+
+        # Proxy port
+        proxy_layout.addWidget(QLabel("Port:"), 3, 0)
+        self.proxy_port_spin = QSpinBox()
+        self.proxy_port_spin.setRange(1, 65535)
+        self.proxy_port_spin.setValue(8080)
+        proxy_layout.addWidget(self.proxy_port_spin, 3, 1)
+
+        # Authentication section
+        auth_group = QGroupBox("Authentication (Optional)")
+        auth_layout = QGridLayout(auth_group)
+
+        # Username
+        auth_layout.addWidget(QLabel("Username:"), 0, 0)
+        self.proxy_username_input = QLineEdit()
+        auth_layout.addWidget(self.proxy_username_input, 0, 1)
+
+        # Password
+        auth_layout.addWidget(QLabel("Password:"), 1, 0)
+        self.proxy_password_input = QLineEdit()
+        self.proxy_password_input.setEchoMode(QLineEdit.EchoMode.Password)
+        auth_layout.addWidget(self.proxy_password_input, 1, 1)
+
+        # Test connection button
+        self.proxy_test_btn = QPushButton("Test Connection")
+
+        # Proxy status label
+        self.proxy_status_label = QLabel("Proxy: Not configured")
+        self.proxy_status_label.setWordWrap(True)
+
+        # Add widgets to layout
+        layout.addWidget(proxy_group)
+        layout.addWidget(auth_group)
+        layout.addWidget(self.proxy_test_btn)
+        layout.addWidget(self.proxy_status_label)
+        layout.addStretch()
+
+        # Connect signals
+        self.proxy_enabled_check.toggled.connect(self.on_proxy_enabled_changed)
+        self.proxy_type_combo.currentTextChanged.connect(self.on_proxy_type_changed)
+        self.proxy_host_input.textChanged.connect(self.update_proxy_status)
+        self.proxy_port_spin.valueChanged.connect(self.update_proxy_status)
+        self.proxy_test_btn.clicked.connect(self.test_proxy_connection)
+
+        # Initialize proxy controls state
+        self.on_proxy_enabled_changed(False)
+
+        return tab
+
+    def create_status_bar(self):
+        """Create status bar"""
+        self.status_bar = QStatusBar()
+        self.setStatusBar(self.status_bar)
+        self.status_bar.showMessage("Ready")
+
+    def setup_model_manager(self):
+        """Setup model manager and populate model list"""
+        # Connect model manager signals
+        self.model_manager.models_detected.connect(self.on_models_detected)
+        self.model_manager.model_loading_progress.connect(self.on_progress)
+        self.model_manager.model_error.connect(self.on_model_error)
+
+        # Detect available models
+        self.model_manager.detect_available_models()
+
+    def on_models_detected(self, models_dict):
+        """Handle detected models from ModelManager"""
+        available_models = self.model_manager.get_available_model_list()
+
+        if available_models:
+            self.model_combo.clear()
+            self.model_combo.addItems(available_models)
+
+            # Set default to small if available
+            for i, model in enumerate(available_models):
+                if 'small' in model.lower():
+                    self.model_combo.setCurrentIndex(i)
+                    break
+        else:
+            # Fallback if no models detected
+            self.model_combo.clear()
+            self.model_combo.addItems(['small (Whisper)', 'medium (Whisper)', 'large (Whisper)'])
+
+    def on_model_error(self, error_msg):
+        """Handle model loading errors"""
+        QMessageBox.warning(self, "Model Error", f"Model loading failed: {error_msg}")
+
+    def setup_export_manager(self):
+        """Setup export manager and connect signals"""
+        # Connect export manager signals
+        self.export_manager.export_completed.connect(self.on_export_completed)
+        self.export_manager.export_error.connect(self.on_export_error)
+        self.export_manager.export_progress.connect(self.on_progress)
+
+    def setup_shortcuts(self):
+        """Setup keyboard shortcuts"""
+        # Close application shortcut (especially useful in frameless mode)
+        close_shortcut = QShortcut(QKeySequence("Ctrl+Q"), self)
+        close_shortcut.activated.connect(self.close)
+
+        # Escape to exit minimal mode
+        escape_shortcut = QShortcut(QKeySequence("Escape"), self)
+        escape_shortcut.activated.connect(self.on_escape_pressed)
+
+        # Toggle minimal mode shortcut
+        minimal_shortcut = QShortcut(QKeySequence("Ctrl+M"), self)
+        minimal_shortcut.activated.connect(self.toggle_minimal_mode)
+
+    def on_escape_pressed(self):
+        """Handle escape key press"""
+        if self.is_minimal_mode:
+            self.exit_minimal_mode()
+        # In full mode, escape does nothing to avoid accidental closes
+
+    def export_transcript(self):
+        """Export current transcript data"""
+        if not self.transcript_data:
+            QMessageBox.information(self, "Export", "No transcript data to export")
+            return
+
+        # Get selected format
+        format_selection = self.format_combo.currentText()
+        format_type = self.export_manager.parse_format_selection(format_selection)
+
+        # Start export
+        success = self.export_manager.export_transcript(
+            self.transcript_data,
+            format_type
+        )
+
+        if success:
+            self.status_bar.showMessage("Exporting...")
+
+    def on_export_completed(self, file_path):
+        """Handle successful export"""
+        self.status_bar.showMessage(f"Export completed: {file_path}")
+        QMessageBox.information(self, "Export Complete", f"Transcript exported to:\n{file_path}")
+
+    def on_export_error(self, error_msg):
+        """Handle export errors"""
+        self.status_bar.showMessage(f"Export failed: {error_msg}")
+        QMessageBox.critical(self, "Export Error", f"Export failed: {error_msg}")
+
+    def get_config(self):
+        """Get current configuration from UI"""
+        # Parse model selection
+        model_text = self.model_combo.currentText()
+        model_name, model_type = self.model_manager.parse_model_selection(model_text)
+
+        # Get model-specific config
+        model_config = self.model_manager.get_model_config(model_name, model_type)
+
+        config = {
+            'url': self.url_input.text().strip(),
+            'model': model_name,
+            'task': self.task_combo.currentText(),
+            'language': None if self.language_combo.currentText() == 'auto' else self.language_combo.currentText(),
+            'interval': self.interval_spin.value(),
+            'preferred_quality': self.quality_combo.currentText(),
+            'beam_size': None if self.beam_spin.value() == 0 else self.beam_spin.value(),
+            'best_of': self.best_spin.value(),
+            'use_vad': self.vad_check.isChecked(),
+            'direct_url': self.direct_url_check.isChecked(),
+            'device': self.device_combo.currentText() if hasattr(self, 'device_combo') else 'auto',
+            'history_buffer_size': 0,  # Start with 0 for simplicity
+        }
+
+        # Add proxy configuration
+        proxy_type = self.proxy_type_combo.currentText() if hasattr(self, 'proxy_type_combo') else 'None'
+        proxy_enabled = (hasattr(self, 'proxy_enabled_check') and
+                        self.proxy_enabled_check.isChecked() and
+                        proxy_type != 'None' and
+                        self.proxy_host_input.text().strip())
+
+        if proxy_enabled:
+            proxy_config = {
+                'proxy_enabled': True,
+                'proxy_type': proxy_type.lower(),
+                'proxy_host': self.proxy_host_input.text().strip(),
+                'proxy_port': self.proxy_port_spin.value(),
+                'proxy_username': self.proxy_username_input.text().strip() or None,
+                'proxy_password': self.proxy_password_input.text().strip() or None,
+            }
+            config.update(proxy_config)
+        else:
+            config['proxy_enabled'] = False
+
+        # Add auto-reconnection configuration
+        if hasattr(self, 'auto_reconnect_check'):
+            reconnect_config = {
+                'auto_reconnect_enabled': self.auto_reconnect_check.isChecked(),
+                'max_reconnect_attempts': self.max_attempts_spin.value(),
+                'reconnect_delay': self.reconnect_delay_spin.value(),
+                'exponential_backoff': self.exponential_backoff_check.isChecked(),
+            }
+            config.update(reconnect_config)
+        else:
+            # Default values if UI not yet initialized
+            config.update({
+                'auto_reconnect_enabled': True,
+                'max_reconnect_attempts': 5,
+                'reconnect_delay': 10,
+                'exponential_backoff': True,
+            })
+
+        # Add model-specific configuration
+        if model_config:
+            config.update(model_config)
+
+        return config
+
+    def start_transcription(self):
+        """Start transcription process"""
+        try:
+            config = self.get_config()
+
+            if not config['url']:
+                QMessageBox.warning(self, "Error", "Please enter a stream URL")
+                return
+
+            # Disable controls
+            self.connect_btn.setEnabled(False)
+            self.stop_btn.setEnabled(True)
+            self.progress_bar.setVisible(True)
+            self.progress_bar.setValue(0)
+
+            # Create and start worker
+            self.audio_worker = AudioWorker(config)
+            self.connect_worker_signals()
+            self.audio_worker.start()
+
+        except Exception as e:
+            self.on_error(f"Failed to start transcription: {str(e)}")
+            self.stop_transcription()
+
+    def stop_transcription(self):
+        """Stop transcription process"""
+        if self.audio_worker:
+            self.audio_worker.stop_processing()
+            self.audio_worker.wait()
+
+        # Reset UI
+        self.connect_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        self.progress_bar.setVisible(False)
+        self.status_label.setText("Stopped")
+        self.status_bar.showMessage("Stopped")
+        
+        # Disable force reconnect button
+        if hasattr(self, 'force_reconnect_btn'):
+            self.force_reconnect_btn.setEnabled(False)
+
+    def connect_worker_signals(self):
+        """Connect audio worker signals to UI slots"""
+        if self.audio_worker:
+            self.audio_worker.transcript_ready.connect(self.on_transcript_ready)
+            self.audio_worker.stream_status_changed.connect(self.on_status_changed)
+            self.audio_worker.error_occurred.connect(self.on_error)
+            self.audio_worker.model_loading_progress.connect(self.on_progress)
+            
+            # Connect auto-reconnection signals
+            self.audio_worker.connection_lost.connect(self.on_connection_lost)
+            self.audio_worker.reconnection_attempt.connect(self.on_reconnection_attempt)
+            self.audio_worker.reconnection_success.connect(self.on_reconnection_success)
+            self.audio_worker.reconnection_failed.connect(self.on_reconnection_failed)
+
+    def on_transcript_ready(self, text, timestamp, language):
+        """Handle new transcript text"""
+        if text.strip():  # Only add non-empty transcripts
+            lang_tag = f"({language}) " if language else ""
+            display_text = f"[{timestamp}] {lang_tag}{text}"
+
+            # Add to appropriate display based on detached state
+            if self.is_transcript_detached:
+                # Add to detached window with color coding
+                colored_text = self.get_colored_text(display_text, language)
+                self.detached_window.append_text(colored_text)
+            else:
+                # Add to main transcript display with color coding
+                colored_text = self.get_colored_text(display_text, language)
+                # All text is now HTML formatted, so just append
+                self.transcript_display.append(colored_text)
+
+            # Store for export
+            self.transcript_data.append({
+                'timestamp': timestamp,
+                'language': language,
+                'text': text
+            })
+
+            # Auto-scroll to bottom (for main window when not detached)
+            if not self.is_transcript_detached:
+                cursor = self.transcript_display.textCursor()
+                cursor.movePosition(cursor.MoveOperation.End)
+                self.transcript_display.setTextCursor(cursor)
+
+    def get_colored_text(self, text, language):
+        """Apply color formatting to text based on language"""
+        # Check if user wants default coloring (no special coloring)
+        color_name = self.non_english_color_combo.currentText()
+        if color_name == "Default":
+            # Even for default, wrap in span to maintain consistent formatting
+            return f'<span style="color: white;">{text}</span>'
+
+        # If no language detected or English, return white text
+        if not language or language.lower() == 'en':
+            return f'<span style="color: white;">{text}</span>'
+
+        # Get selected color for non-English text
+        color_map = {
+            "green": "green",
+            "red": "red",
+            "blue": "blue",
+            "yellow": "yellow",
+            "cyan": "cyan",
+            "magenta": "magenta",
+            "orange": "orange",
+            "purple": "purple"
+        }
+        
+        color = color_map.get(color_name.lower(), "green")  # Default to green
+        return f'<span style="color: {color};">{text}</span>'
+
+    def on_status_changed(self, status):
+        """Handle status updates"""
+        self.status_label.setText(status)
+        self.status_bar.showMessage(status)
+
+    def on_error(self, error_msg):
+        """Handle errors"""
+        self.status_label.setText(f"Error: {error_msg}")
+        self.status_bar.showMessage(f"Error: {error_msg}")
+        QMessageBox.critical(self, "Error", error_msg)
+        self.stop_transcription()
+
+    def on_progress(self, value):
+        """Handle progress updates"""
+        self.progress_bar.setValue(value)
+    
+    def on_connection_lost(self):
+        """Handle connection lost signal"""
+        self.status_label.setText("Connection lost")
+        self.status_bar.showMessage("Connection lost - attempting to reconnect...")
+        # Enable force reconnect button
+        if hasattr(self, 'force_reconnect_btn'):
+            self.force_reconnect_btn.setEnabled(True)
+    
+    def on_reconnection_attempt(self, attempt, max_attempts):
+        """Handle reconnection attempt signal"""
+        self.status_label.setText(f"Reconnecting... ({attempt}/{max_attempts})")
+        self.status_bar.showMessage(f"Reconnection attempt {attempt} of {max_attempts}")
+        
+    def on_reconnection_success(self):
+        """Handle successful reconnection"""
+        self.status_label.setText("Reconnected successfully")
+        self.status_bar.showMessage("Successfully reconnected to stream")
+        # Disable force reconnect button
+        if hasattr(self, 'force_reconnect_btn'):
+            self.force_reconnect_btn.setEnabled(False)
+        
+        # Show notification if not in minimal mode
+        if not self.is_minimal_mode:
+            QMessageBox.information(self, "Reconnection Success", 
+                                  "Successfully reconnected to the stream!")
+    
+    def on_reconnection_failed(self, error_msg):
+        """Handle final reconnection failure"""
+        self.status_label.setText("Reconnection failed")
+        self.status_bar.showMessage(f"Reconnection failed: {error_msg}")
+        # Enable force reconnect button for manual retry
+        if hasattr(self, 'force_reconnect_btn'):
+            self.force_reconnect_btn.setEnabled(True)
+        
+        # Show error dialog
+        QMessageBox.critical(self, "Reconnection Failed", 
+                           f"Failed to reconnect after multiple attempts:\n{error_msg}\n\n"
+                           "You can try to reconnect manually using the 'Force Reconnect' button.")
+    
+    def on_reconnect_settings_changed(self):
+        """Handle changes to reconnection settings"""
+        # Update the worker settings if it's running
+        if self.audio_worker and self.audio_worker.isRunning():
+            self.audio_worker.set_reconnection_settings(
+                max_attempts=self.max_attempts_spin.value(),
+                delay=self.reconnect_delay_spin.value(),
+                exponential_backoff=self.exponential_backoff_check.isChecked()
+            )
+            self.audio_worker.enable_auto_reconnect(self.auto_reconnect_check.isChecked())
+    
+    def force_reconnect(self):
+        """Force an immediate reconnection attempt"""
+        if self.audio_worker and self.audio_worker.isRunning():
+            self.status_bar.showMessage("Forcing reconnection...")
+            self.audio_worker.force_reconnect()
+            # Disable button temporarily
+            self.force_reconnect_btn.setEnabled(False)
+
+    def clear_transcript(self):
+        """Clear transcript display"""
+        # Clear main transcript display
+        self.transcript_display.clear()
+        # Clear detached window if it exists
+        if hasattr(self, 'detached_window'):
+            self.detached_window.clear_text()
+        # Clear transcript data
+        self.transcript_data.clear()
+        
+    def toggle_detach_transcript(self):
+        """Toggle between attached and detached transcript window"""
+        if self.is_transcript_detached:
+            # Attach: copy content back and hide detached window
+            content = self.detached_window.transcript_display.toHtml()
+            self.transcript_display.setHtml(content)
+            self.detached_window.hide()
+            self.transcript_display.show()
+            
+            self.detach_btn.setText("🔗 Detach")
+            self.detach_btn.setToolTip("Detach transcript to a separate transparent window")
+            self.is_transcript_detached = False
+        else:
+            # Detach: copy content to detached window and hide main
+            content = self.transcript_display.toHtml()
+            self.detached_window.set_transcript_text(content)
+            self.detached_window.show()
+            self.detached_window.raise_()
+            self.transcript_display.hide()
+            
+            self.detach_btn.setText("🔗 Attach")
+            self.detach_btn.setToolTip("Attach transcript back to main window")
+            self.is_transcript_detached = True
+
+    def load_settings(self):
+        """Load saved settings"""
+        self.url_input.setText(self.settings.value('url', ''))
+        self.model_combo.setCurrentText(self.settings.value('model', 'small'))
+        self.language_combo.setCurrentText(self.settings.value('language', 'auto'))
+
+        # Load proxy settings
+        if hasattr(self, 'proxy_enabled_check'):
+            self.proxy_enabled_check.setChecked(self.settings.value('proxy_enabled', False, type=bool))
+            saved_proxy_type = self.settings.value('proxy_type', 'None')
+            # Ensure the saved proxy type exists in the dropdown, fallback to 'None'
+            if saved_proxy_type.upper() in ['NONE', 'HTTP', 'HTTPS', 'SOCKS4', 'SOCKS5']:
+                self.proxy_type_combo.setCurrentText(saved_proxy_type.upper())
+            else:
+                self.proxy_type_combo.setCurrentText('None')
+            self.proxy_host_input.setText(self.settings.value('proxy_host', ''))
+            self.proxy_port_spin.setValue(self.settings.value('proxy_port', 8080, type=int))
+            self.proxy_username_input.setText(self.settings.value('proxy_username', ''))
+            self.proxy_password_input.setText(self.settings.value('proxy_password', ''))
+
+            # Update proxy status after loading settings
+            self.on_proxy_enabled_changed(self.proxy_enabled_check.isChecked())
+
+        # Load overlay settings
+        if hasattr(self, 'transparency_slider'):
+            transparency = self.settings.value('transparency', 100, type=int)
+            self.transparency_slider.setValue(transparency)
+            self.on_transparency_changed(transparency)
+
+        if hasattr(self, 'always_on_top_btn'):
+            always_on_top = self.settings.value('always_on_top', False, type=bool)
+            self.always_on_top_btn.setChecked(always_on_top)
+            if always_on_top:
+                self.toggle_always_on_top(always_on_top)
+
+        # Load auto-reconnection settings
+        if hasattr(self, 'auto_reconnect_check'):
+            self.auto_reconnect_check.setChecked(self.settings.value('auto_reconnect_enabled', True, type=bool))
+            self.max_attempts_spin.setValue(self.settings.value('max_reconnect_attempts', 5, type=int))
+            self.reconnect_delay_spin.setValue(self.settings.value('reconnect_delay', 10, type=int))
+            self.exponential_backoff_check.setChecked(self.settings.value('exponential_backoff', True, type=bool))
+
+        # Load device preference
+        if hasattr(self, 'device_combo'):
+            saved_device = self.settings.value('device', 'auto', type=str)
+            index = self.device_combo.findText(saved_device)
+            if index >= 0:
+                self.device_combo.setCurrentIndex(index)
+
+    def save_settings(self):
+        """Save current settings"""
+        self.settings.setValue('url', self.url_input.text())
+        self.settings.setValue('model', self.model_combo.currentText())
+        self.settings.setValue('language', self.language_combo.currentText())
+
+        # Save proxy settings
+        if hasattr(self, 'proxy_enabled_check'):
+            self.settings.setValue('proxy_enabled', self.proxy_enabled_check.isChecked())
+            self.settings.setValue('proxy_type', self.proxy_type_combo.currentText())
+            self.settings.setValue('proxy_host', self.proxy_host_input.text())
+            self.settings.setValue('proxy_port', self.proxy_port_spin.value())
+            self.settings.setValue('proxy_username', self.proxy_username_input.text())
+            self.settings.setValue('proxy_password', self.proxy_password_input.text())
+
+        # Save overlay settings
+        if hasattr(self, 'transparency_slider'):
+            self.settings.setValue('transparency', self.transparency_slider.value())
+        if hasattr(self, 'always_on_top_btn'):
+            self.settings.setValue('always_on_top', self.always_on_top_btn.isChecked())
+
+        # Save auto-reconnection settings
+        if hasattr(self, 'auto_reconnect_check'):
+            self.settings.setValue('auto_reconnect_enabled', self.auto_reconnect_check.isChecked())
+            self.settings.setValue('max_reconnect_attempts', self.max_attempts_spin.value())
+            self.settings.setValue('reconnect_delay', self.reconnect_delay_spin.value())
+            self.settings.setValue('exponential_backoff', self.exponential_backoff_check.isChecked())
+
+        # Save device preference
+        if hasattr(self, 'device_combo'):
+            self.settings.setValue('device', self.device_combo.currentText())
+
+    def closeEvent(self, event):
+        """Handle window close"""
+        try:
+            # Stop audio worker with timeout
+            if self.audio_worker and self.audio_worker.isRunning():
+                self.audio_worker.stop_processing()
+
+                # Wait with timeout to prevent hanging
+                if not self.audio_worker.wait(3000):  # 3 second timeout
+                    print("Warning: Audio worker did not stop gracefully, terminating...")
+                    self.audio_worker.terminate()
+                    if not self.audio_worker.wait(1000):  # 1 second timeout for terminate
+                        print("Warning: Audio worker did not terminate, forcing quit...")
+
+            # Save settings
+            self.save_settings()
+
+            # Ensure we exit minimal mode cleanly
+            if self.is_minimal_mode:
+                self.is_minimal_mode = False
+
+            # Close detached window
+            if hasattr(self, 'detached_window'):
+                self.detached_window.close()
+
+        except Exception as e:
+            print(f"Error during close: {e}")
+        finally:
+            # Always accept the close event
+            event.accept()
+
+    def apply_dark_theme(self):
+        """Apply dark theme styling"""
+        try:
+            # Get path to stylesheet
+            current_dir = os.path.dirname(os.path.abspath(__file__))
+            style_path = os.path.join(current_dir, 'styles', 'dark_theme.qss')
+
+            if os.path.exists(style_path):
+                with open(style_path, 'r') as f:
+                    self.setStyleSheet(f.read())
+                    
+                # Dark theme applied successfully
+        except Exception as e:
+            print(f"Could not load dark theme: {e}")
+
+    def on_proxy_enabled_changed(self, enabled):
+        """Handle proxy enabled state change"""
+        # Enable/disable proxy controls based on checkbox
+        controls = [
+            self.proxy_type_combo, self.proxy_host_input, self.proxy_port_spin,
+            self.proxy_username_input, self.proxy_password_input, self.proxy_test_btn
+        ]
+
+        for control in controls:
+            control.setEnabled(enabled)
+
+        # Update status based on both enabled state and proxy type
+        self.update_proxy_status()
+
+    def on_proxy_type_changed(self, proxy_type):
+        """Handle proxy type selection change"""
+        # Update status when proxy type changes
+        self.update_proxy_status()
+
+        # If "None" is selected, disable the enable checkbox
+        if proxy_type == 'None':
+            self.proxy_enabled_check.setChecked(False)
+
+    def update_proxy_status(self):
+        """Update proxy status label based on current settings"""
+        if not hasattr(self, 'proxy_enabled_check'):
+            return
+
+        enabled = self.proxy_enabled_check.isChecked()
+        proxy_type = self.proxy_type_combo.currentText() if hasattr(self, 'proxy_type_combo') else 'None'
+
+        if not enabled or proxy_type == 'None':
+            self.proxy_status_label.setText("Proxy: Disabled")
+        elif not self.proxy_host_input.text().strip():
+            self.proxy_status_label.setText("Proxy: Enabled - Enter host address")
+        else:
+            host = self.proxy_host_input.text().strip()
+            port = self.proxy_port_spin.value()
+            self.proxy_status_label.setText(f"Proxy: {proxy_type} - {host}:{port}")
+
+    def test_proxy_connection(self):
+        """Test proxy connection"""
+        if not self.proxy_enabled_check.isChecked():
+            QMessageBox.information(self, "Proxy Test", "Enable proxy first before testing")
+            return
+
+        proxy_type = self.proxy_type_combo.currentText()
+        if proxy_type == 'None':
+            QMessageBox.information(self, "Proxy Test", "Select a proxy type other than 'None' before testing")
+            return
+
+        proxy_host = self.proxy_host_input.text().strip()
+        if not proxy_host:
+            QMessageBox.warning(self, "Proxy Test", "Please enter proxy host")
+            return
+
+        # Build proxy URL for testing
+        proxy_type = self.proxy_type_combo.currentText().lower()
+        proxy_port = self.proxy_port_spin.value()
+        proxy_username = self.proxy_username_input.text().strip()
+        proxy_password = self.proxy_password_input.text().strip()
+
+        # Create proxy URL
+        if proxy_username and proxy_password:
+            proxy_url = f"{proxy_type}://{proxy_username}:{proxy_password}@{proxy_host}:{proxy_port}"
+        else:
+            proxy_url = f"{proxy_type}://{proxy_host}:{proxy_port}"
+
+        self.proxy_status_label.setText("Proxy: Testing connection...")
+        self.proxy_test_btn.setEnabled(False)
+
+        try:
+            # Test connection using a simple HTTP request
+            import urllib.request
+            import urllib.error
+            import socket
+
+            # Set a short timeout for testing
+            proxy_handler = urllib.request.ProxyHandler({
+                'http': proxy_url,
+                'https': proxy_url
+            })
+            opener = urllib.request.build_opener(proxy_handler)
+            opener.addheaders = [('User-Agent', 'StreamWhisperer-ProxyTest/1.0')]
+
+            # Test with a simple request
+            request = urllib.request.Request('http://httpbin.org/ip', headers={'User-Agent': 'StreamWhisperer-ProxyTest/1.0'})
+
+            with opener.open(request, timeout=10) as response:
+                data = response.read()
+                if response.status == 200:
+                    self.proxy_status_label.setText("Proxy: ✅ Connection successful")
+                    QMessageBox.information(self, "Proxy Test", "Proxy connection successful!")
+                else:
+                    self.proxy_status_label.setText(f"Proxy: ❌ HTTP {response.status}")
+                    QMessageBox.warning(self, "Proxy Test", f"Proxy returned HTTP {response.status}")
+
+        except urllib.error.URLError as e:
+            error_msg = str(e.reason) if hasattr(e, 'reason') else str(e)
+            self.proxy_status_label.setText(f"Proxy: ❌ Connection failed")
+            QMessageBox.critical(self, "Proxy Test", f"Connection failed: {error_msg}")
+        except socket.timeout:
+            self.proxy_status_label.setText("Proxy: ❌ Connection timeout")
+            QMessageBox.critical(self, "Proxy Test", "Connection timeout - check proxy settings")
+        except Exception as e:
+            self.proxy_status_label.setText("Proxy: ❌ Test failed")
+            QMessageBox.critical(self, "Proxy Test", f"Test failed: {str(e)}")
+        finally:
+            self.proxy_test_btn.setEnabled(True)
+
+
+    def toggle_always_on_top(self, checked=None):
+        """Toggle always on top window flag"""
+        if checked is None:
+            checked = self.always_on_top_btn.isChecked()
+
+        try:
+            current_geometry = self.geometry()  # Store geometry before flag change
+
+            if checked:
+                self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+                self.always_on_top_btn.setText("📌 On Top")
+            else:
+                self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowStaysOnTopHint)
+                self.always_on_top_btn.setText("📌 Stay On Top")
+
+            # Restore geometry and show
+            self.setGeometry(current_geometry)
+            self.show()  # Required after changing window flags
+        except Exception as e:
+            print(f"Error toggling always on top: {e}")
+
+    def toggle_minimal_mode(self):
+        """Toggle between full interface and minimal overlay mode"""
+        if not self.is_minimal_mode:
+            self.enter_minimal_mode()
+        else:
+            self.exit_minimal_mode()
+
+    def enter_minimal_mode(self):
+        """Enter minimal overlay mode - show only transcript"""
+        try:
+            # Store current state
+            self.full_geometry = self.geometry()
+            if hasattr(self, 'splitter'):
+                self.full_splitter_sizes = self.splitter.sizes()
+
+            # Hide all UI elements except transcript
+            self.hide_non_essential_ui(True)
+
+            # Update button text and state
+            self.minimal_mode_btn.setText("🖥️ Full Mode")
+            self.is_minimal_mode = True
+
+            # Make window frameless for true overlay experience
+            new_flags = (Qt.WindowType.FramelessWindowHint |
+                        Qt.WindowType.WindowStaysOnTopHint |
+                        Qt.WindowType.Tool)
+
+            self.setWindowFlags(new_flags)
+
+            # Resize to a smaller overlay window and show
+            self.resize(600, 400)
+            self.show()
+
+        except Exception as e:
+            print(f"Error entering minimal mode: {e}")
+            # Fallback: just hide UI elements without changing flags
+            self.hide_non_essential_ui(True)
+            self.minimal_mode_btn.setText("🖥️ Full Mode")
+            self.is_minimal_mode = True
+
+    def exit_minimal_mode(self):
+        """Exit minimal mode and restore full interface"""
+        try:
+            # Update state first
+            self.is_minimal_mode = False
+            self.minimal_mode_btn.setText("📺 Minimal Mode")
+
+            # Restore window flags
+            new_flags = Qt.WindowType.Window
+            if hasattr(self, 'always_on_top_btn') and self.always_on_top_btn.isChecked():
+                new_flags |= Qt.WindowType.WindowStaysOnTopHint
+
+            self.setWindowFlags(new_flags)
+
+            # Show all UI elements
+            self.hide_non_essential_ui(False)
+
+            # Restore geometry if we have it
+            if self.full_geometry:
+                self.setGeometry(self.full_geometry)
+            else:
+                self.resize(1200, 800)
+
+            if hasattr(self, 'splitter') and self.full_splitter_sizes:
+                self.splitter.setSizes(self.full_splitter_sizes)
+
+            self.show()
+
+        except Exception as e:
+            print(f"Error exiting minimal mode: {e}")
+            # Fallback: just show UI elements
+            self.hide_non_essential_ui(False)
+            self.minimal_mode_btn.setText("📺 Minimal Mode")
+            self.is_minimal_mode = False
+
+    def hide_non_essential_ui(self, hide):
+        """Hide or show non-essential UI elements for minimal mode"""
+        # Get the central widget and main splitter
+        central_widget = self.centralWidget()
+        if not central_widget:
+            return
+
+        # Find the splitter
+        splitter = None
+        for child in central_widget.findChildren(QSplitter):
+            splitter = child
+            break
+
+        if not splitter:
+            return
+
+        self.splitter = splitter  # Store reference for later use
+
+        # Hide/show the right panel (configuration panel)
+        if splitter.count() >= 2:
+            right_panel = splitter.widget(1)
+            if right_panel:
+                right_panel.setVisible(not hide)
+
+        # Hide/show parts of the left panel except transcript
+        if splitter.count() >= 1:
+            left_panel = splitter.widget(0)
+            if left_panel:
+                # Find all child widgets and hide non-transcript elements
+                for child in left_panel.findChildren(QWidget):
+                    if isinstance(child, QGroupBox):
+                        if "Live Transcript" not in child.title():
+                            child.setVisible(not hide)
+                        else:
+                            # For the transcript group, hide controls but keep the transcript
+                            transcript_group = child
+                            for group_child in transcript_group.findChildren(QWidget):
+                                if isinstance(group_child, (QPushButton, QComboBox, QLabel, QSlider)):
+                                    # Hide overlay controls in minimal mode too
+                                    parent_layout = group_child.parent()
+                                    if parent_layout and hasattr(parent_layout, 'parent'):
+                                        layout_parent = parent_layout.parent()
+                                        if layout_parent == transcript_group:
+                                            group_child.setVisible(not hide)
+
+        # Always hide status bar and menu bar in minimal mode
+        if hide:
+            if self.statusBar():
+                self.statusBar().hide()
+            if self.menuBar():
+                self.menuBar().hide()
+        else:
+            if self.statusBar():
+                self.statusBar().show()
+            if self.menuBar():
+                self.menuBar().show()

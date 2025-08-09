@@ -105,97 +105,156 @@ def open_stream(stream, direct_url, preferred_quality):
 
 
 def main(url, model="small", language=None, interval=5, history_buffer_size=0, preferred_quality="audio_only",
-         use_vad=True, direct_url=False, faster_whisper_args=None, **decode_options):
+         use_vad=True, direct_url=False, faster_whisper_args=None, auto_reconnect=True, 
+         max_reconnect_attempts=5, reconnect_delay=10, exponential_backoff=True, **decode_options):
 
-    n_bytes = interval * SAMPLE_RATE * 2  # Factor 2 comes from reading the int16 stream as bytes
-    audio_buffer = RingBuffer((history_buffer_size // interval) + 1)
-    previous_text = RingBuffer(history_buffer_size // interval)
-
-    print("Loading model...")
-    if faster_whisper_args:
-        from faster_whisper import WhisperModel
-        model = WhisperModel(faster_whisper_args["model_path"],
-                             device=faster_whisper_args["device"], 
-                             compute_type=faster_whisper_args["compute_type"])
-    else:
-        model = whisper.load_model(model)
-        
-    if use_vad:
-        from vad import VAD
-        vad = VAD()
-
-    print("Opening stream...")
-    ffmpeg_process, streamlink_process = open_stream(url, direct_url, preferred_quality)
+    # Auto-reconnection state
+    reconnect_attempts = 0
+    should_exit = False
     
     def handler(signum, frame):
-        ffmpeg_process.kill()
-        if streamlink_process:
-            streamlink_process.kill()
+        nonlocal should_exit
+        should_exit = True
         sys.exit(0)
         
     signal.signal(signal.SIGINT, handler)
     
-    try:
-        while ffmpeg_process.poll() is None:
-            # Read audio from ffmpeg stream
-            in_bytes = ffmpeg_process.stdout.read(n_bytes)
-            if not in_bytes:
-                break
-
-            audio = np.frombuffer(in_bytes, np.int16).flatten().astype(np.float32) / 32768.0
-            if use_vad and vad.no_speech(audio):
-                print(f'{datetime.now().strftime("%H:%M:%S")}')
-                continue
-            audio_buffer.append(audio)
-
-            # Decode the audio
-            clear_buffers = False
-            if faster_whisper_args:
-                segments, info = model.transcribe(audio,
-                                                  language=language,
-                                                  **decode_options)
-                
-                decoded_language = "" if language else "(" + info.language + ")"
-                decoded_text = ""
-                previous_segment = ""
-                for segment in segments:
-                    if segment.text != previous_segment:
-                        decoded_text += segment.text
-                        previous_segment = segment.text
-                        
-                new_prefix = decoded_text
+    # Load model once (cached for reconnections)
+    print("Loading model...")
+    if faster_whisper_args:
+        from faster_whisper import WhisperModel
+        model_obj = WhisperModel(faster_whisper_args["model_path"],
+                             device=faster_whisper_args["device"], 
+                             compute_type=faster_whisper_args["compute_type"])
+    else:
+        import torch
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model_obj = whisper.load_model(model, device=device)
+        print(f"Loaded Whisper model '{model}' on device: {device}")
+        
+    if use_vad:
+        from vad import VAD
+        vad_obj = VAD()
     
-            else:
-                result = model.transcribe(np.concatenate(audio_buffer.get_all()),
-                                          prefix="".join(previous_text.get_all()),
-                                          language=language,
-                                          without_timestamps=True,
-                                          **decode_options)
-                
-                decoded_language = "" if language else "(" + result.get("language") + ")"
-                decoded_text = result.get("text")
-                new_prefix = ""
-                for segment in result["segments"]:
-                    if segment["temperature"] < 0.5 and segment["no_speech_prob"] < 0.6:
-                        new_prefix += segment["text"]
+    # Main loop with auto-reconnection
+    while not should_exit:
+        try:
+            print("Opening stream...")
+            ffmpeg_process, streamlink_process = open_stream(url, direct_url, preferred_quality)
+            
+            # Initialize or re-initialize buffers
+            n_bytes = interval * SAMPLE_RATE * 2  # Factor 2 comes from reading the int16 stream as bytes
+            audio_buffer = RingBuffer((history_buffer_size // interval) + 1)
+            previous_text = RingBuffer(history_buffer_size // interval)
+            
+            consecutive_errors = 0
+            max_consecutive_errors = 5
+            
+            if reconnect_attempts > 0:
+                print(f"Reconnected successfully after {reconnect_attempts} attempts")
+                reconnect_attempts = 0  # Reset on successful connection
+            
+            try:
+                while ffmpeg_process.poll() is None and not should_exit:
+                    # Read audio from ffmpeg stream
+                    in_bytes = ffmpeg_process.stdout.read(n_bytes)
+                    if not in_bytes:
+                        if ffmpeg_process.poll() is not None:
+                            break  # Stream ended
+                        else:
+                            consecutive_errors += 1
+                            if consecutive_errors >= max_consecutive_errors:
+                                raise RuntimeError("Multiple consecutive read failures - connection may be lost")
+                            continue
+
+                    consecutive_errors = 0  # Reset on successful read
+                    audio = np.frombuffer(in_bytes, np.int16).flatten().astype(np.float32) / 32768.0
+                    
+                    if use_vad and vad_obj.no_speech(audio):
+                        print(f'{datetime.now().strftime("%H:%M:%S")}')
+                        continue
+                    audio_buffer.append(audio)
+
+                    # Decode the audio
+                    clear_buffers = False
+                    if faster_whisper_args:
+                        segments, info = model_obj.transcribe(audio,
+                                                          language=language,
+                                                          **decode_options)
+                        
+                        decoded_language = "" if language else "(" + info.language + ")"
+                        decoded_text = ""
+                        previous_segment = ""
+                        for segment in segments:
+                            if segment.text != previous_segment:
+                                decoded_text += segment.text
+                                previous_segment = segment.text
+                                
+                        new_prefix = decoded_text
+            
                     else:
-                        # Clear history if the translation is unreliable, otherwise prompting on this leads to
-                        # repetition and getting stuck.
-                        clear_buffers = True
+                        result = model_obj.transcribe(np.concatenate(audio_buffer.get_all()),
+                                                  prefix="".join(previous_text.get_all()),
+                                                  language=language,
+                                                  without_timestamps=True,
+                                                  **decode_options)
+                        
+                        decoded_language = "" if language else "(" + result.get("language") + ")"
+                        decoded_text = result.get("text")
+                        new_prefix = ""
+                        for segment in result["segments"]:
+                            if segment["temperature"] < 0.5 and segment["no_speech_prob"] < 0.6:
+                                new_prefix += segment["text"]
+                            else:
+                                # Clear history if the translation is unreliable, otherwise prompting on this leads to
+                                # repetition and getting stuck.
+                                clear_buffers = True
 
-            previous_text.append(new_prefix)
+                    previous_text.append(new_prefix)
 
-            if clear_buffers or previous_text.has_repetition():
-                audio_buffer.clear()
-                previous_text.clear()
+                    if clear_buffers or previous_text.has_repetition():
+                        audio_buffer.clear()
+                        previous_text.clear()
+                        
+                    print(f'{datetime.now().strftime("%H:%M:%S")} {decoded_language} {decoded_text}')
+
+                print("Stream ended")
+                break  # Exit main loop if stream ends naturally
                 
-            print(f'{datetime.now().strftime("%H:%M:%S")} {decoded_language} {decoded_text}')
-
-        print("Stream ended")
-    finally:
-        ffmpeg_process.kill()
-        if streamlink_process:
-            streamlink_process.kill()
+            finally:
+                # Cleanup current connection
+                if ffmpeg_process:
+                    ffmpeg_process.kill()
+                if streamlink_process:
+                    streamlink_process.kill()
+                    
+        except Exception as e:
+            print(f"Connection error: {str(e)}")
+            
+            if not auto_reconnect or should_exit:
+                break
+                
+            if reconnect_attempts >= max_reconnect_attempts:
+                print(f"Maximum reconnection attempts ({max_reconnect_attempts}) reached. Exiting.")
+                break
+                
+            reconnect_attempts += 1
+            
+            # Calculate delay with exponential backoff
+            if exponential_backoff:
+                delay = reconnect_delay * (2 ** (reconnect_attempts - 1))
+                delay = min(delay, 120)  # Cap at 2 minutes
+            else:
+                delay = reconnect_delay
+            
+            print(f"Attempting to reconnect in {delay} seconds... (attempt {reconnect_attempts}/{max_reconnect_attempts})")
+            
+            import time
+            try:
+                time.sleep(delay)
+            except KeyboardInterrupt:
+                should_exit = True
+                break
 
 
 def cli():
@@ -241,6 +300,14 @@ def cli():
                         default='float16',
                         help='Set the quantization type for faster-whisper. See '
                              'https://opennmt.net/CTranslate2/quantization.html for more info.')
+    parser.add_argument('--disable_auto_reconnect', action='store_true',
+                        help='Disable automatic reconnection on stream connection failures.')
+    parser.add_argument('--max_reconnect_attempts', type=int, default=5,
+                        help='Maximum number of reconnection attempts before giving up (default: 5).')
+    parser.add_argument('--reconnect_delay', type=int, default=10,
+                        help='Delay in seconds between reconnection attempts (default: 10).')
+    parser.add_argument('--disable_exponential_backoff', action='store_true',
+                        help='Disable exponential backoff for reconnection delays.')
 
     args = parser.parse_args().__dict__
     url = args.pop("URL")
@@ -250,6 +317,10 @@ def cli():
     faster_whisper_args["model_path"] = args.pop("faster_whisper_model_path")
     faster_whisper_args["device"] = args.pop("faster_whisper_device")
     faster_whisper_args["compute_type"] = args.pop("faster_whisper_compute_type")
+    
+    # Handle auto-reconnection arguments
+    args["auto_reconnect"] = not args.pop("disable_auto_reconnect")
+    args["exponential_backoff"] = not args.pop("disable_exponential_backoff")
 
     if args['model'].endswith('.en'):
         if args['model'] == 'large.en':

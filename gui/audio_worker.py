@@ -1,0 +1,506 @@
+"""
+AudioWorker: QThread-based audio processing for real-time transcription.
+Adapts existing translator.py logic for non-blocking GUI operation.
+Enhanced with automatic reconnection capabilities.
+"""
+
+import sys
+import signal
+import time
+from datetime import datetime
+from PySide6.QtCore import QThread, Signal, QTimer
+import numpy as np
+
+# Import existing modules from parent directory
+import os
+parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if parent_dir not in sys.path:
+    sys.path.insert(0, parent_dir)
+
+try:
+    from translator import RingBuffer, open_stream
+    from vad import VAD
+except ImportError as e:
+    # Fallback for relative imports
+    import translator
+    import vad
+    RingBuffer = translator.RingBuffer
+    open_stream = translator.open_stream
+    VAD = vad.VAD
+
+
+class AudioWorker(QThread):
+    """
+    QThread worker for audio processing that runs independently of GUI thread.
+    Emits signals for transcript updates and status changes.
+    Enhanced with automatic reconnection capabilities.
+    """
+    
+    # Signals for GUI communication
+    transcript_ready = Signal(str, str, str)  # text, timestamp, language
+    stream_status_changed = Signal(str)  # status message
+    error_occurred = Signal(str)  # error message
+    model_loading_progress = Signal(int)  # progress percentage
+    connection_lost = Signal()  # connection lost signal
+    reconnection_attempt = Signal(int, int)  # attempt_number, max_attempts
+    reconnection_success = Signal()  # successful reconnection
+    reconnection_failed = Signal(str)  # final reconnection failure
+    
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.should_stop = False
+        self.ffmpeg_process = None
+        self.streamlink_process = None
+        
+        # Auto-reconnection settings
+        self.auto_reconnect_enabled = config.get('auto_reconnect_enabled', True)
+        self.max_reconnect_attempts = config.get('max_reconnect_attempts', 5)
+        self.reconnect_delay = config.get('reconnect_delay', 10)  # seconds
+        self.exponential_backoff = config.get('exponential_backoff', True)
+        
+        # Reconnection state
+        self.reconnect_attempts = 0
+        self.is_reconnecting = False
+        self.initial_connection_successful = False
+        
+    def run(self):
+        """Main processing loop with auto-reconnection support"""
+        while not self.should_stop:
+            try:
+                if self._establish_connection():
+                    self._process_audio_stream()
+                    
+                # If we reach here, either stream ended naturally or connection was lost
+                if not self.should_stop and self.auto_reconnect_enabled and not self.is_reconnecting:
+                    if self._should_attempt_reconnection():
+                        self._attempt_reconnection()
+                        continue
+                    else:
+                        self.reconnection_failed.emit("Maximum reconnection attempts reached")
+                        break
+                else:
+                    break
+                    
+            except Exception as e:
+                self.error_occurred.emit(f"Fatal error: {str(e)}")
+                if not self.auto_reconnect_enabled or not self._should_attempt_reconnection():
+                    break
+                self._attempt_reconnection()
+                
+        self.cleanup()
+        
+    def _establish_connection(self):
+        """Establish connection to stream and load model"""
+        try:
+            if self.is_reconnecting:
+                self.stream_status_changed.emit(f"Reconnecting... (attempt {self.reconnect_attempts + 1}/{self.max_reconnect_attempts})")
+            else:
+                self.stream_status_changed.emit("Initializing...")
+            
+            # Extract configuration
+            url = self.config.get('url')
+            if not url:
+                raise ValueError("No URL provided")
+                
+            model_name = self.config.get('model', 'small')
+            language = self.config.get('language')
+            interval = self.config.get('interval', 5)
+            history_buffer_size = self.config.get('history_buffer_size', 0)
+            preferred_quality = self.config.get('preferred_quality', 'audio_only')
+            use_vad = self.config.get('use_vad', True)
+            direct_url = self.config.get('direct_url', False)
+            faster_whisper_args = self.config.get('faster_whisper_args')
+            
+            # Store for processing loop
+            self.processing_config = {
+                'interval': interval,
+                'history_buffer_size': history_buffer_size,
+                'use_vad': use_vad,
+                'language': language,
+                'faster_whisper_args': faster_whisper_args,
+                'decode_options': {k: v for k, v in self.config.items() 
+                                 if k in ['beam_size', 'best_of', 'task']}
+            }
+            
+            # Clean URL for streamlink compatibility
+            original_url = url
+            if not direct_url and url.startswith('http'):
+                if 'twitch.tv/' in url:
+                    channel_part = url.split('twitch.tv/')[-1]
+                    channel_part = channel_part.split('/')[0].split('?')[0]
+                    if channel_part:
+                        url = f"twitch.tv/{channel_part}"
+                        if not self.is_reconnecting:
+                            self.stream_status_changed.emit(f"Cleaned URL: {original_url} -> {url}")
+                    else:
+                        raise ValueError(f"Invalid Twitch URL format: {original_url}")
+                elif 'youtube.com' in url or 'youtu.be' in url:
+                    if not self.is_reconnecting:
+                        self.stream_status_changed.emit(f"Using YouTube URL: {url}")
+                else:
+                    if not self.is_reconnecting:
+                        self.stream_status_changed.emit(f"Using full URL for other platform: {url}")
+            else:
+                if not self.is_reconnecting:
+                    self.stream_status_changed.emit(f"Using URL as-is: {url}")
+            
+            # Load model (only on first connection or if not cached)
+            if not hasattr(self, 'model') or not hasattr(self, 'vad'):
+                self.stream_status_changed.emit("Loading model...")
+                if not self.is_reconnecting:
+                    self.model_loading_progress.emit(20)
+                
+                if faster_whisper_args:
+                    from faster_whisper import WhisperModel
+                    import torch
+
+                    # Determine device from config (auto -> cuda if available)
+                    device_setting = self.config.get('device', 'auto')
+                    if device_setting == 'auto':
+                        device = "cuda" if torch.cuda.is_available() else "cpu"
+                    else:
+                        device = device_setting
+
+                    model_id = (
+                        faster_whisper_args.get("model_id")
+                        or faster_whisper_args.get("model_path")
+                        or model_name
+                    )
+                    compute_type = faster_whisper_args.get("compute_type", "float16")
+
+                    self.model = WhisperModel(model_id, device=device, compute_type=compute_type)
+                    self.stream_status_changed.emit(f"Loaded Faster-Whisper '{model_id}' on device: {device}")
+                else:
+                    import whisper
+                    import torch
+                    
+                    # Determine device from config
+                    device_setting = self.config.get('device', 'auto')
+                    if device_setting == 'auto':
+                        device = "cuda" if torch.cuda.is_available() else "cpu"
+                    else:
+                        device = device_setting
+                    
+                    self.model = whisper.load_model(model_name, device=device)
+                    self.stream_status_changed.emit(f"Loaded Whisper model '{model_name}' on device: {device}")
+                
+                if not self.is_reconnecting:
+                    self.model_loading_progress.emit(60)
+                
+                # Initialize VAD
+                if use_vad:
+                    self.vad = VAD()
+                    
+                if not self.is_reconnecting:
+                    self.model_loading_progress.emit(80)
+            
+            # Open stream connection
+            self.stream_status_changed.emit("Connecting to stream..." if not self.is_reconnecting else "Reestablishing stream connection...")
+            proxy_config = None
+            if self.config.get('proxy_enabled', False):
+                proxy_config = {
+                    'type': self.config.get('proxy_type', 'http'),
+                    'host': self.config.get('proxy_host'),
+                    'port': self.config.get('proxy_port'),
+                    'username': self.config.get('proxy_username'),
+                    'password': self.config.get('proxy_password')
+                }
+            
+            self.ffmpeg_process, self.streamlink_process = self.open_stream_with_proxy(
+                url, direct_url, preferred_quality, proxy_config
+            )
+            
+            if not self.is_reconnecting:
+                self.model_loading_progress.emit(100)
+            
+            if self.is_reconnecting:
+                self.reconnection_success.emit()
+                self.stream_status_changed.emit("Reconnected successfully - Processing audio...")
+                self.reconnect_attempts = 0  # Reset counter on successful reconnection
+                self.is_reconnecting = False
+            else:
+                self.stream_status_changed.emit("Connected - Processing audio...")
+                self.initial_connection_successful = True
+            
+            return True
+            
+        except Exception as e:
+            if self.is_reconnecting:
+                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts + 1} failed: {str(e)}")
+            else:
+                self.error_occurred.emit(f"Connection failed: {str(e)}")
+            return False
+    
+    def _process_audio_stream(self):
+        """Process the audio stream with the established connection"""
+        # Initialize buffers
+        interval = self.processing_config['interval']
+        history_buffer_size = self.processing_config['history_buffer_size']
+        use_vad = self.processing_config['use_vad']
+        language = self.processing_config['language']
+        faster_whisper_args = self.processing_config['faster_whisper_args']
+        decode_options = self.processing_config['decode_options']
+        
+        n_bytes = interval * 16000 * 2  # 16kHz sample rate, 2 bytes per sample
+        audio_buffer = RingBuffer((history_buffer_size // interval) + 1)
+        previous_text = RingBuffer(history_buffer_size // interval)
+        
+        consecutive_errors = 0
+        max_consecutive_errors = 5
+        
+        # Main processing loop
+        while not self.should_stop and self.ffmpeg_process.poll() is None:
+            try:
+                # Read audio from ffmpeg stream
+                in_bytes = self.ffmpeg_process.stdout.read(n_bytes)
+                if not in_bytes:
+                    # No data received - check if stream ended or connection lost
+                    if self.ffmpeg_process.poll() is not None:
+                        self.stream_status_changed.emit("Stream ended")
+                        return
+                    else:
+                        consecutive_errors += 1
+                        if consecutive_errors >= max_consecutive_errors:
+                            raise RuntimeError("Multiple consecutive read failures - connection may be lost")
+                        time.sleep(0.1)  # Brief pause before retry
+                        continue
+
+                consecutive_errors = 0  # Reset error counter on successful read
+                audio = np.frombuffer(in_bytes, np.int16).flatten().astype(np.float32) / 32768.0
+                
+                # Check for speech using VAD
+                if use_vad and hasattr(self, 'vad') and self.vad.no_speech(audio):
+                    timestamp = datetime.now().strftime("%H:%M:%S")
+                    self.transcript_ready.emit("", timestamp, "")
+                    continue
+                    
+                audio_buffer.append(audio)
+
+                # Process audio through model
+                if faster_whisper_args:
+                    segments, info = self.model.transcribe(
+                        audio, language=language, **decode_options
+                    )
+                    
+                    decoded_language = "" if language else info.language
+                    decoded_text = ""
+                    previous_segment = ""
+                    for segment in segments:
+                        if segment.text != previous_segment:
+                            decoded_text += segment.text
+                            previous_segment = segment.text
+                            
+                    new_prefix = decoded_text
+                    
+                else:
+                    result = self.model.transcribe(
+                        np.concatenate(audio_buffer.get_all()),
+                        prefix="".join(previous_text.get_all()),
+                        language=language,
+                        without_timestamps=True,
+                        **decode_options
+                    )
+                    
+                    decoded_language = "" if language else result.get("language", "")
+                    decoded_text = result.get("text", "")
+                    new_prefix = ""
+                    clear_buffers = False
+                    
+                    for segment in result["segments"]:
+                        if segment["temperature"] < 0.5 and segment["no_speech_prob"] < 0.6:
+                            new_prefix += segment["text"]
+                        else:
+                            clear_buffers = True
+
+                previous_text.append(new_prefix)
+
+                # Handle repetition
+                if previous_text.has_repetition():
+                    audio_buffer.clear()
+                    previous_text.clear()
+                    
+                # Emit transcript
+                timestamp = datetime.now().strftime("%H:%M:%S")
+                self.transcript_ready.emit(decoded_text, timestamp, decoded_language)
+                
+            except Exception as e:
+                consecutive_errors += 1
+                if consecutive_errors >= max_consecutive_errors:
+                    self.connection_lost.emit()
+                    raise RuntimeError(f"Connection lost after {max_consecutive_errors} consecutive errors: {str(e)}")
+                else:
+                    # Log the error but continue
+                    self.stream_status_changed.emit(f"Processing error (attempt {consecutive_errors}/{max_consecutive_errors}): {str(e)}")
+                    time.sleep(0.5)  # Brief pause before retry
+                    continue
+    
+    def _should_attempt_reconnection(self):
+        """Determine if we should attempt reconnection"""
+        return (self.auto_reconnect_enabled and 
+                self.reconnect_attempts < self.max_reconnect_attempts and
+                self.initial_connection_successful)
+    
+    def _attempt_reconnection(self):
+        """Attempt to reconnect with exponential backoff"""
+        self.is_reconnecting = True
+        self.reconnect_attempts += 1
+        
+        # Calculate delay with exponential backoff
+        if self.exponential_backoff:
+            delay = self.reconnect_delay * (2 ** (self.reconnect_attempts - 1))
+            delay = min(delay, 120)  # Cap at 2 minutes
+        else:
+            delay = self.reconnect_delay
+        
+        self.reconnection_attempt.emit(self.reconnect_attempts, self.max_reconnect_attempts)
+        self.stream_status_changed.emit(f"Connection lost. Retrying in {delay} seconds... (attempt {self.reconnect_attempts}/{self.max_reconnect_attempts})")
+        
+        # Cleanup current connection
+        self.cleanup()
+        
+        # Wait before reconnection attempt
+        start_time = time.time()
+        while time.time() - start_time < delay and not self.should_stop:
+            time.sleep(0.1)
+        
+        if self.should_stop:
+            return
+    
+    def open_stream_with_proxy(self, stream, direct_url, preferred_quality, proxy_config=None):
+        """Open stream with optional proxy support - adapted from translator.py"""
+        from whisper.audio import SAMPLE_RATE
+        import ffmpeg
+        
+        if direct_url:
+            try:
+                process = (
+                    ffmpeg.input(stream, loglevel="panic")
+                    .output("pipe:", format="s16le", acodec="pcm_s16le", ac=1, ar=SAMPLE_RATE)
+                    .run_async(pipe_stdout=True)
+                )
+            except ffmpeg.Error as e:
+                raise RuntimeError(f"Failed to load audio: {e.stderr.decode()}") from e
+    
+            return process, None
+    
+        import streamlink
+        import subprocess
+        import threading
+        
+        # Configure streamlink session with proxy if provided
+        session = streamlink.Streamlink()
+        if proxy_config and proxy_config.get('host'):
+            proxy_type = proxy_config.get('type', 'http').lower()
+            proxy_host = proxy_config.get('host')
+            proxy_port = proxy_config.get('port', 8080)
+            proxy_username = proxy_config.get('username')
+            proxy_password = proxy_config.get('password')
+            
+            # Build proxy URL
+            if proxy_username and proxy_password:
+                proxy_url = f"{proxy_type}://{proxy_username}:{proxy_password}@{proxy_host}:{proxy_port}"
+            else:
+                proxy_url = f"{proxy_type}://{proxy_host}:{proxy_port}"
+                
+            # Configure proxy for both HTTP and HTTPS
+            session.set_option('http-proxy', proxy_url)
+            session.set_option('https-proxy', proxy_url)
+            
+            self.stream_status_changed.emit(f"Using proxy: {proxy_type}://{proxy_host}:{proxy_port}")
+        
+        try:
+            stream_options = session.streams(stream)
+        except Exception as e:
+            raise RuntimeError(f"Failed to get stream info: {str(e)}") from e
+            
+        if not stream_options:
+            raise RuntimeError(f"No playable streams found on this URL: {stream}")
+    
+        option = None
+        for quality in [preferred_quality, 'audio_only', 'audio_mp4a', 'audio_opus', 'best']:
+            if quality in stream_options:
+                option = quality
+                break
+        if option is None:
+            # Fallback
+            option = next(iter(stream_options.values()))
+    
+        def writer(streamlink_proc, ffmpeg_proc):
+            while (not streamlink_proc.poll()) and (not ffmpeg_proc.poll()):
+                try:
+                    chunk = streamlink_proc.stdout.read(1024)
+                    ffmpeg_proc.stdin.write(chunk)
+                except (BrokenPipeError, OSError):
+                    pass
+    
+        # Build streamlink command with proxy support
+        cmd = ['streamlink', stream, option, "-O"]
+        
+        # Add proxy to streamlink command if configured
+        if proxy_config and proxy_config.get('host'):
+            proxy_type = proxy_config.get('type', 'http').lower()
+            proxy_host = proxy_config.get('host')
+            proxy_port = proxy_config.get('port', 8080)
+            proxy_username = proxy_config.get('username')
+            proxy_password = proxy_config.get('password')
+            
+            # Build proxy URL for command line
+            if proxy_username and proxy_password:
+                proxy_url = f"{proxy_type}://{proxy_username}:{proxy_password}@{proxy_host}:{proxy_port}"
+            else:
+                proxy_url = f"{proxy_type}://{proxy_host}:{proxy_port}"
+                
+            cmd.extend(['--http-proxy', proxy_url])
+            if proxy_type in ['https']:
+                cmd.extend(['--https-proxy', proxy_url])
+        
+        streamlink_process = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    
+        try:
+            ffmpeg_process = (
+                ffmpeg.input("pipe:", loglevel="panic")
+                .output("pipe:", format="s16le", acodec="pcm_s16le", ac=1, ar=SAMPLE_RATE)
+                .run_async(pipe_stdin=True, pipe_stdout=True)
+            )
+        except ffmpeg.Error as e:
+            raise RuntimeError(f"Failed to load audio: {e.stderr.decode()}") from e
+    
+        thread = threading.Thread(target=writer, args=(streamlink_process, ffmpeg_process))
+        thread.start()
+        return ffmpeg_process, streamlink_process
+    
+    def stop_processing(self):
+        """Request graceful shutdown"""
+        self.should_stop = True
+        self.cleanup()
+        
+    def enable_auto_reconnect(self, enabled=True):
+        """Enable or disable auto-reconnection"""
+        self.auto_reconnect_enabled = enabled
+        
+    def set_reconnection_settings(self, max_attempts=5, delay=10, exponential_backoff=True):
+        """Update reconnection settings"""
+        self.max_reconnect_attempts = max_attempts
+        self.reconnect_delay = delay
+        self.exponential_backoff = exponential_backoff
+        
+    def force_reconnect(self):
+        """Force an immediate reconnection attempt"""
+        if not self.should_stop:
+            self.reconnect_attempts = 0  # Reset attempt counter
+            self.cleanup()
+            self._attempt_reconnection()
+        
+    def cleanup(self):
+        """Clean up processes and resources"""
+        if self.ffmpeg_process:
+            try:
+                self.ffmpeg_process.kill()
+            except:
+                pass
+        if self.streamlink_process:
+            try:
+                self.streamlink_process.kill()
+            except:
+                pass

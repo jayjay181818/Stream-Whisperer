@@ -1,0 +1,3 @@
+PySide6>=6.9.0
+# All other requirements from requirements.txt are still needed
+-r requirements.txt

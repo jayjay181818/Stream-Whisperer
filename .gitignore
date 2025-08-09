@@ -110,6 +110,37 @@ ENV/
 env.bak/
 venv.bak/
 
+# Claude AI
+.claude/
+
+# macOS
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Large model files
+*.jit
+*.bin
+*.safetensors
+models/
+downloads/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Temporary files
+*.tmp
+*.temp
+*.log
+
 # Spyder project settings
 .spyderproject
 .spyproject
