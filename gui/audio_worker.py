@@ -29,6 +29,16 @@ except ImportError as e:
     VAD = vad.VAD
 
 
+def get_optimal_compute_type():
+    """
+    Determine the optimal compute type for faster-whisper based on the platform.
+    macOS doesn't support efficient float16 computation, so we use int8 instead.
+    """
+    if sys.platform == 'darwin':  # macOS
+        return 'int8'
+    else:
+        return 'float16'
+
 class AudioWorker(QThread):
     """
     QThread worker for audio processing that runs independently of GUI thread.
@@ -167,7 +177,7 @@ class AudioWorker(QThread):
                         or faster_whisper_args.get("model_path")
                         or model_name
                     )
-                    compute_type = faster_whisper_args.get("compute_type", "float16")
+                    compute_type = faster_whisper_args.get("compute_type", get_optimal_compute_type())
 
                     self.model = WhisperModel(model_id, device=device, compute_type=compute_type)
                     self.stream_status_changed.emit(f"Loaded Faster-Whisper '{model_id}' on device: {device}")

@@ -1,3 +1,9 @@
+#!/usr/bin/env python3
+"""
+Real-time transcription and translation for livestreams.
+Supports both OpenAI Whisper and faster-whisper implementations.
+"""
+
 import argparse
 import sys
 import signal
@@ -102,6 +108,17 @@ def open_stream(stream, direct_url, preferred_quality):
     thread = threading.Thread(target=writer, args=(streamlink_process, ffmpeg_process))
     thread.start()
     return ffmpeg_process, streamlink_process
+
+
+def get_optimal_compute_type():
+    """
+    Determine the optimal compute type for faster-whisper based on the platform.
+    macOS doesn't support efficient float16 computation, so we use int8 instead.
+    """
+    if sys.platform == 'darwin':  # macOS
+        return 'int8'
+    else:
+        return 'float16'
 
 
 def main(url, model="small", language=None, interval=5, history_buffer_size=0, preferred_quality="audio_only",
@@ -297,7 +314,7 @@ def cli():
     parser.add_argument('--faster_whisper_device', type=str, choices=['cuda', 'cpu', 'auto'], default='cuda',
                         help='Set the device to run faster-whisper on.')
     parser.add_argument('--faster_whisper_compute_type', type=str, choices=['int8', 'int8_float16', 'int16', 'float16'],
-                        default='float16',
+                        default=get_optimal_compute_type(),
                         help='Set the quantization type for faster-whisper. See '
                              'https://opennmt.net/CTranslate2/quantization.html for more info.')
     parser.add_argument('--disable_auto_reconnect', action='store_true',
