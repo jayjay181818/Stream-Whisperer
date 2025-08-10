@@ -7,10 +7,21 @@ import os
 import sys
 from pathlib import Path
 from PySide6.QtCore import QObject, Signal
+from PySide6.QtWidgets import QApplication
 
 # Add parent directory for imports
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+
+def get_optimal_compute_type():
+    """
+    Determine the optimal compute type for faster-whisper based on the platform.
+    macOS doesn't support efficient float16 computation, so we use int8 instead.
+    """
+    if sys.platform == 'darwin':  # macOS
+        return 'int8'
+    else:
+        return 'float16'
 
 class ModelManager(QObject):
     """
@@ -199,7 +210,7 @@ class ModelManager(QObject):
             config['faster_whisper_args'] = {
                 'model_id': model_id,
                 'device': 'cuda',
-                'compute_type': 'float16'
+                'compute_type': get_optimal_compute_type()
             }
         else:
             config['faster_whisper_args'] = None
