@@ -6,12 +6,17 @@ Entry point for the PySide6-based GUI application.
 
 import sys
 import os
+import platform
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QDir
 from PySide6.QtGui import QIcon
 
 # Add current directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# Enable PyTorch MPS CPU fallback automatically on macOS to avoid unsupported op crashes
+if sys.platform == 'darwin':
+    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 from gui.main_window import MainWindow
 
@@ -23,7 +28,7 @@ def main():
     
     # Set application properties
     app.setApplicationName("Stream Whisperer")
-    app.setApplicationVersion("1.0.0")
+    app.setApplicationVersion("1.0.1")
     app.setOrganizationName("StreamWhisperer")
     
     # Set application icon (if available)

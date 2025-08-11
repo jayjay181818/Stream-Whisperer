@@ -1,16 +1,100 @@
+import os
+import urllib.request
+from pathlib import Path
+
+from typing import Optional
+
 import torch
 import warnings
 
 warnings.filterwarnings("ignore")
 
 
+def _download_silero_vad_jit(dest_path: Path) -> bool:
+    """Download Silero VAD JIT model to the given destination path.
+
+    Returns True on success, False otherwise.
+    """
+    try:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        url = "https://models.silero.ai/vad_models/v3/en/en_v3.jit"
+        tmp_path = dest_path.with_suffix(".tmp")
+        urllib.request.urlretrieve(url, tmp_path)  # nosec - trusted official host
+        tmp_path.replace(dest_path)
+        return True
+    except Exception:
+        return False
+
+
+def _load_local_or_download_model() -> Optional[torch.nn.Module]:
+    """Try to load a local Silero VAD model; if missing, attempt download or hub load.
+
+    Priority:
+    1) SILERO_VAD_PATH env var
+    2) ./silero_vad.jit (repo root)
+    3) ~/.cache/stream-whisperer/silero_vad.jit (download)
+    4) torch.hub.load('snakers4/silero-vad', 'silero_vad')
+    """
+    # 1) Explicit env override
+    env_path = os.environ.get("SILERO_VAD_PATH")
+    if env_path and os.path.exists(env_path):
+        try:
+            return init_jit_model(env_path)
+        except Exception:
+            pass
+
+    # 2) Project local file
+    project_local = Path(__file__).resolve().parent / "silero_vad.jit"
+    if project_local.exists():
+        try:
+            return init_jit_model(str(project_local))
+        except Exception:
+            pass
+
+    # 3) Cached download to user cache dir
+    cache_path = Path(os.path.expanduser("~/.cache/stream-whisperer/silero_vad.jit"))
+    if cache_path.exists():
+        try:
+            return init_jit_model(str(cache_path))
+        except Exception:
+            pass
+
+    # Attempt download
+    if _download_silero_vad_jit(cache_path):
+        try:
+            return init_jit_model(str(cache_path))
+        except Exception:
+            pass
+
+    # 4) Fallback to torch.hub (works without the JIT file)
+    try:
+        try:
+            model, _utils = torch.hub.load(
+                repo_or_dir="snakers4/silero-vad",
+                model="silero_vad",
+                trust_repo=True,
+            )
+        except TypeError:
+            # Older torch without trust_repo
+            model, _utils = torch.hub.load(
+                repo_or_dir="snakers4/silero-vad",
+                model="silero_vad",
+            )
+        return model
+    except Exception:
+        return None
+
+
 class VAD:
     def __init__(self):
-        self.model = init_jit_model("silero_vad.jit")
+        # Keep VAD on CPU for maximum compatibility
+        self.model = _load_local_or_download_model()
 
     def no_speech(self, audio):
+        # If VAD model is unavailable, do not block processing (graceful disable)
+        if self.model is None:
+            return False
         speech = get_speech_timestamps(torch.Tensor(audio), self.model, return_seconds=True)
-        # print(speech)
         return len(speech) == 0
 
 

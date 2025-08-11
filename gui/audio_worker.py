@@ -8,6 +8,9 @@ import sys
 import signal
 import time
 from datetime import datetime
+import json
+import urllib.request
+import urllib.error
 from PySide6.QtCore import QThread, Signal, QTimer
 import numpy as np
 
@@ -55,6 +58,8 @@ class AudioWorker(QThread):
     reconnection_attempt = Signal(int, int)  # attempt_number, max_attempts
     reconnection_success = Signal()  # successful reconnection
     reconnection_failed = Signal(str)  # final reconnection failure
+    twitch_status_changed = Signal(str)  # twitch token usage/status updates
+    debug_log = Signal(str)  # debug messages for Advanced tab
     
     def __init__(self, config):
         super().__init__()
@@ -62,6 +67,11 @@ class AudioWorker(QThread):
         self.should_stop = False
         self.ffmpeg_process = None
         self.streamlink_process = None
+        self._writer_thread = None
+        self._rolling_audio = None
+        self._rolling_max_samples = 0
+        self.current_device = None
+        self.whisper_model_name = None
         
         # Auto-reconnection settings
         self.auto_reconnect_enabled = config.get('auto_reconnect_enabled', True)
@@ -132,6 +142,11 @@ class AudioWorker(QThread):
                 'decode_options': {k: v for k, v in self.config.items() 
                                  if k in ['beam_size', 'best_of', 'task']}
             }
+
+            # Prepare rolling buffer parameters (history + current interval)
+            self._rolling_audio = np.zeros(0, dtype=np.float32)
+            # include current interval + history seconds
+            self._rolling_max_samples = int((interval + max(0, history_buffer_size)) * 16000)
             
             # Clean URL for streamlink compatibility
             original_url = url
@@ -155,6 +170,18 @@ class AudioWorker(QThread):
                 if not self.is_reconnecting:
                     self.stream_status_changed.emit(f"Using URL as-is: {url}")
             
+            # Preflight: validate Twitch token if applicable (non-blocking-ish)
+            try:
+                if 'twitch.tv/' in url and not direct_url:
+                    token = self.config.get('twitch_auth_token')
+                    if token:
+                        self._validate_twitch_token(token)
+                    else:
+                        self.twitch_status_changed.emit('No Twitch token set (optional)')
+            except Exception:
+                # Don’t block on validation issues
+                pass
+
             # Load model (only on first connection or if not cached)
             if not hasattr(self, 'model') or not hasattr(self, 'vad'):
                 self.stream_status_changed.emit("Loading model...")
@@ -165,7 +192,7 @@ class AudioWorker(QThread):
                     from faster_whisper import WhisperModel
                     import torch
 
-                    # Determine device from config (auto -> cuda if available)
+                    # Determine device from config for faster-whisper
                     device_setting = self.config.get('device', 'auto')
                     if device_setting == 'auto':
                         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -185,15 +212,38 @@ class AudioWorker(QThread):
                     import whisper
                     import torch
                     
-                    # Determine device from config
+                    # Determine device from config with MPS support
                     device_setting = self.config.get('device', 'auto')
                     if device_setting == 'auto':
-                        device = "cuda" if torch.cuda.is_available() else "cpu"
+                        # Prefer CUDA, then MPS on macOS, then CPU
+                        if torch.cuda.is_available():
+                            device = "cuda"
+                        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                            os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+                            device = "mps"
+                        else:
+                            device = "cpu"
+                    elif device_setting == 'cpu':
+                        device = 'cpu'
                     else:
                         device = device_setting
-                    
-                    self.model = whisper.load_model(model_name, device=device)
-                    self.stream_status_changed.emit(f"Loaded Whisper model '{model_name}' on device: {device}")
+                    # Load Whisper with automatic CPU fallback if MPS fails
+                    # Load with explicit MPS blocklist for known-problem ops (safety net remains CPU fallback)
+                    try:
+                        self.model = whisper.load_model(model_name, device=device)
+                        self.current_device = device
+                        self.whisper_model_name = model_name
+                        self.stream_status_changed.emit(f"Loaded Whisper model '{model_name}' on device: {device}")
+                    except Exception:
+                        if device == "mps":
+                            # Fallback to CPU seamlessly
+                            self.stream_status_changed.emit("MPS op unsupported; falling back to CPU for Whisper…")
+                            self.model = whisper.load_model(model_name, device="cpu")
+                            self.current_device = "cpu"
+                            self.whisper_model_name = model_name
+                            self.stream_status_changed.emit(f"Loaded Whisper model '{model_name}' on device: cpu")
+                        else:
+                            raise
                 
                 if not self.is_reconnecting:
                     self.model_loading_progress.emit(60)
@@ -241,6 +291,32 @@ class AudioWorker(QThread):
             else:
                 self.error_occurred.emit(f"Connection failed: {str(e)}")
             return False
+
+    def _validate_twitch_token(self, token: str) -> bool:
+        """Attempt to validate a Twitch OAuth token and emit status."""
+        try:
+            req = urllib.request.Request(
+                'https://id.twitch.tv/oauth2/validate',
+                headers={'Authorization': f'OAuth {token}'}
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode('utf-8'))
+                    login = data.get('login')
+                    if login:
+                        self.twitch_status_changed.emit(f'Token valid (user: {login})')
+                    else:
+                        self.twitch_status_changed.emit('Token valid')
+                    return True
+        except urllib.error.HTTPError as he:
+            if he.code == 401:
+                self.twitch_status_changed.emit('Token invalid or expired')
+            else:
+                self.twitch_status_changed.emit(f'Token validation failed (HTTP {he.code})')
+        except Exception:
+            # Some tokens may not validate via this endpoint; still proceed
+            self.twitch_status_changed.emit('Token validation unavailable')
+        return False
     
     def _process_audio_stream(self):
         """Process the audio stream with the established connection"""
@@ -286,6 +362,17 @@ class AudioWorker(QThread):
                     continue
                     
                 audio_buffer.append(audio)
+                # Update rolling buffer for Whisper path (reduces repeated concatenations)
+                try:
+                    if self._rolling_audio.size == 0:
+                        self._rolling_audio = audio
+                    else:
+                        self._rolling_audio = np.concatenate((self._rolling_audio, audio))
+                    if self._rolling_audio.size > self._rolling_max_samples:
+                        self._rolling_audio = self._rolling_audio[-self._rolling_max_samples:]
+                except Exception:
+                    # Fallback: reset rolling buffer on any failure
+                    self._rolling_audio = audio
 
                 # Process audio through model
                 if faster_whisper_args:
@@ -304,13 +391,33 @@ class AudioWorker(QThread):
                     new_prefix = decoded_text
                     
                 else:
-                    result = self.model.transcribe(
-                        np.concatenate(audio_buffer.get_all()),
-                        prefix="".join(previous_text.get_all()),
-                        language=language,
-                        without_timestamps=True,
-                        **decode_options
-                    )
+                    # Use rolling window (history + current interval)
+                    input_audio = self._rolling_audio if history_buffer_size > 0 else audio
+                    try:
+                        result = self.model.transcribe(
+                            input_audio,
+                            prefix="".join(previous_text.get_all()),
+                            language=language,
+                            without_timestamps=True,
+                            **decode_options
+                        )
+                    except Exception:
+                        # Auto-fallback at runtime: if on MPS and hit unsupported op, reload on CPU and retry once
+                        if self.current_device == "mps":
+                            self.stream_status_changed.emit("Encountered MPS op error; switching Whisper to CPU…")
+                            import whisper as _whisper
+                            reload_name = self.whisper_model_name or self.config.get('model', 'small')
+                            self.model = _whisper.load_model(reload_name, device="cpu")
+                            self.current_device = "cpu"
+                            result = self.model.transcribe(
+                                input_audio,
+                                prefix="".join(previous_text.get_all()),
+                                language=language,
+                                without_timestamps=True,
+                                **decode_options
+                            )
+                        else:
+                            raise
                     
                     decoded_language = "" if language else result.get("language", "")
                     decoded_text = result.get("text", "")
@@ -329,6 +436,7 @@ class AudioWorker(QThread):
                 if previous_text.has_repetition():
                     audio_buffer.clear()
                     previous_text.clear()
+                    self._rolling_audio = np.zeros(0, dtype=np.float32)
                     
                 # Emit transcript
                 timestamp = datetime.now().strftime("%H:%M:%S")
@@ -347,9 +455,9 @@ class AudioWorker(QThread):
     
     def _should_attempt_reconnection(self):
         """Determine if we should attempt reconnection"""
+        # Allow reconnection attempts even if the first connection hasn't succeeded yet
         return (self.auto_reconnect_enabled and 
-                self.reconnect_attempts < self.max_reconnect_attempts and
-                self.initial_connection_successful)
+                self.reconnect_attempts < self.max_reconnect_attempts)
     
     def _attempt_reconnection(self):
         """Attempt to reconnect with exponential backoff"""
@@ -383,6 +491,11 @@ class AudioWorker(QThread):
         import ffmpeg
         
         if direct_url:
+            # Token cannot be applied in direct_url mode
+            try:
+                self.twitch_status_changed.emit("Direct URL mode: Twitch token not used")
+            except Exception:
+                pass
             try:
                 process = (
                     ffmpeg.input(stream, loglevel="panic")
@@ -465,6 +578,27 @@ class AudioWorker(QThread):
             if proxy_type in ['https']:
                 cmd.extend(['--https-proxy', proxy_url])
         
+        # Twitch-specific options: auth token header and ad suppression
+        try:
+            if 'twitch.tv/' in stream:
+                # Apply user-provided token if present
+                token = self.config.get('twitch_auth_token') if hasattr(self, 'config') else None
+                if token:
+                    cmd.append(f'--twitch-api-header=Authorization=OAuth {token}')
+                    self.debug_log.emit('Applied Twitch OAuth header to Streamlink command')
+                    self.twitch_status_changed.emit('Twitch token applied to Streamlink request')
+                # Attempt to disable ads via Streamlink plugin
+                cmd.append('--twitch-disable-ads')
+                self.debug_log.emit('Enabled Streamlink --twitch-disable-ads')
+                if not token:
+                    self.twitch_status_changed.emit('No Twitch token set (using ad-skip filter only)')
+            else:
+                self.twitch_status_changed.emit('Not a Twitch URL: token not used')
+        except Exception:
+            # Non-fatal; proceed without twitch-specific flags
+            pass
+
+        self.debug_log.emit(f"Launching Streamlink: {' '.join(cmd[:-1])} -O")
         streamlink_process = subprocess.Popen(cmd, stdout=subprocess.PIPE)
     
         try:
@@ -476,8 +610,9 @@ class AudioWorker(QThread):
         except ffmpeg.Error as e:
             raise RuntimeError(f"Failed to load audio: {e.stderr.decode()}") from e
     
-        thread = threading.Thread(target=writer, args=(streamlink_process, ffmpeg_process))
+        thread = threading.Thread(target=writer, args=(streamlink_process, ffmpeg_process), daemon=True)
         thread.start()
+        self._writer_thread = thread
         return ffmpeg_process, streamlink_process
     
     def stop_processing(self):
@@ -504,13 +639,28 @@ class AudioWorker(QThread):
         
     def cleanup(self):
         """Clean up processes and resources"""
-        if self.ffmpeg_process:
-            try:
-                self.ffmpeg_process.kill()
-            except:
-                pass
-        if self.streamlink_process:
-            try:
-                self.streamlink_process.kill()
-            except:
-                pass
+        try:
+            # Close ffmpeg stdin to signal end of stream
+            if self.ffmpeg_process and self.ffmpeg_process.stdin:
+                try:
+                    self.ffmpeg_process.stdin.close()
+                except Exception:
+                    pass
+            # Join writer thread
+            if self._writer_thread and self._writer_thread.is_alive():
+                self._writer_thread.join(timeout=1.0)
+        finally:
+            if self.ffmpeg_process:
+                try:
+                    self.ffmpeg_process.kill()
+                except Exception:
+                    pass
+                finally:
+                    self.ffmpeg_process = None
+            if self.streamlink_process:
+                try:
+                    self.streamlink_process.kill()
+                except Exception:
+                    pass
+                finally:
+                    self.streamlink_process = None

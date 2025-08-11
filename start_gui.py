@@ -144,8 +144,12 @@ def launch_gui(python_exe):
         print("\n" + "=" * 50)
         print("Starting application...")
         
-        # Launch the GUI application
-        result = subprocess.run([str(python_exe), str(gui_script)])
+        # Launch the GUI application with MPS fallback on macOS (avoid unsupported op crashes)
+        env = os.environ.copy()
+        if platform.system() == "Darwin":
+            env.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
+        result = subprocess.run([str(python_exe), str(gui_script)], env=env)
         
         if result.returncode != 0:
             print(f"\n❌ Application exited with error code: {result.returncode}")

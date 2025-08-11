@@ -209,7 +209,6 @@ class ModelManager(QObject):
 
             config['faster_whisper_args'] = {
                 'model_id': model_id,
-                'device': 'cuda',
                 'compute_type': get_optimal_compute_type()
             }
         else:

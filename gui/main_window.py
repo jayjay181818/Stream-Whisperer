@@ -248,7 +248,8 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.audio_worker = None
-        self.settings = QSettings('StreamWhisperer', 'GUI')
+        # Align with application identifiers set in gui_translator.py
+        self.settings = QSettings('StreamWhisperer', 'Stream Whisperer')
         self.transcript_data = []  # Store for export
         self.model_manager = ModelManager()
         self.export_manager = ExportManager(self)
@@ -272,6 +273,7 @@ class MainWindow(QMainWindow):
         self.setup_shortcuts()
         self.load_settings()
         self.apply_dark_theme()
+        # Note: debug log connections are set when worker is created
 
     def init_ui(self):
         """Initialize the user interface"""
@@ -441,11 +443,11 @@ class MainWindow(QMainWindow):
 
         # Create tabs
         basic_tab = self.create_basic_settings_tab()
-        proxy_tab = self.create_proxy_settings_tab()
+        advanced_tab = self.create_advanced_tab()
 
         # Add tabs to widget
         self.config_tabs.addTab(basic_tab, "Basic Settings")
-        self.config_tabs.addTab(proxy_tab, "Proxy Settings")
+        self.config_tabs.addTab(advanced_tab, "Advanced")
 
         layout.addWidget(self.config_tabs)
 
@@ -614,8 +616,8 @@ class MainWindow(QMainWindow):
 
         return tab
 
-    def create_proxy_settings_tab(self):
-        """Create the proxy settings tab"""
+    def create_advanced_tab(self):
+        """Create the advanced settings tab including Proxy, Twitch token, and Debug Log"""
         tab = QWidget()
         layout = QVBoxLayout(tab)
 
@@ -668,11 +670,36 @@ class MainWindow(QMainWindow):
         self.proxy_status_label = QLabel("Proxy: Not configured")
         self.proxy_status_label.setWordWrap(True)
 
+        # Twitch Token group
+        twitch_group = QGroupBox("Twitch Authentication")
+        twitch_layout = QGridLayout(twitch_group)
+        twitch_layout.addWidget(QLabel("Auth Token:"), 0, 0)
+        self.twitch_token_input = QLineEdit()
+        self.twitch_token_input.setPlaceholderText("Paste your Twitch auth-token value here (optional)")
+        self.twitch_token_input.setEchoMode(QLineEdit.EchoMode.Password)
+        twitch_layout.addWidget(self.twitch_token_input, 0, 1)
+        # Inline status indicator
+        self.twitch_token_status = QLabel("Status: Not used")
+        twitch_layout.addWidget(self.twitch_token_status, 0, 2)
+        twitch_help = QLabel("Used to request ad-free HLS when your account is entitled (Turbo/sub). Stored locally.")
+        twitch_help.setWordWrap(True)
+        twitch_layout.addWidget(twitch_help, 1, 0, 1, 2)
+
+        # Debug Log group (not transcript)
+        log_group = QGroupBox("Debug Log")
+        log_layout = QVBoxLayout(log_group)
+        self.debug_log_view = QTextEdit()
+        self.debug_log_view.setReadOnly(True)
+        self.debug_log_view.setMinimumHeight(120)
+        log_layout.addWidget(self.debug_log_view)
+
         # Add widgets to layout
         layout.addWidget(proxy_group)
         layout.addWidget(auth_group)
         layout.addWidget(self.proxy_test_btn)
         layout.addWidget(self.proxy_status_label)
+        layout.addWidget(twitch_group)
+        layout.addWidget(log_group)
         layout.addStretch()
 
         # Connect signals
@@ -681,6 +708,8 @@ class MainWindow(QMainWindow):
         self.proxy_host_input.textChanged.connect(self.update_proxy_status)
         self.proxy_port_spin.valueChanged.connect(self.update_proxy_status)
         self.proxy_test_btn.clicked.connect(self.test_proxy_connection)
+
+        # Hook worker debug signal later when worker is created
 
         # Initialize proxy controls state
         self.on_proxy_enabled_changed(False)
@@ -847,6 +876,12 @@ class MainWindow(QMainWindow):
         if model_config:
             config.update(model_config)
 
+        # Add Twitch auth token (optional, stored locally)
+        if hasattr(self, 'twitch_token_input'):
+            token_val = self.twitch_token_input.text().strip()
+            if token_val:
+                config['twitch_auth_token'] = token_val
+
         return config
 
     def start_transcription(self):
@@ -903,6 +938,12 @@ class MainWindow(QMainWindow):
             self.audio_worker.reconnection_attempt.connect(self.on_reconnection_attempt)
             self.audio_worker.reconnection_success.connect(self.on_reconnection_success)
             self.audio_worker.reconnection_failed.connect(self.on_reconnection_failed)
+            # Connect debug log if Advanced tab is present
+            if hasattr(self, 'debug_log_view'):
+                self.audio_worker.debug_log.connect(self.on_debug_log)
+            # Twitch token status updates
+            if hasattr(self, 'twitch_token_status'):
+                self.audio_worker.twitch_status_changed.connect(self.on_twitch_status_changed)
 
     def on_transcript_ready(self, text, timestamp, language):
         """Handle new transcript text"""
@@ -1092,11 +1133,16 @@ class MainWindow(QMainWindow):
             # Update proxy status after loading settings
             self.on_proxy_enabled_changed(self.proxy_enabled_check.isChecked())
 
+        # Load Twitch auth token
+        if hasattr(self, 'twitch_token_input'):
+            self.twitch_token_input.setText(self.settings.value('twitch_auth_token', ''))
+
         # Load overlay settings
-        if hasattr(self, 'transparency_slider'):
+        # Save/restore transparency on the detached window slider
+        if hasattr(self, 'detached_window') and hasattr(self.detached_window, 'transparency_slider'):
             transparency = self.settings.value('transparency', 100, type=int)
-            self.transparency_slider.setValue(transparency)
-            self.on_transparency_changed(transparency)
+            self.detached_window.transparency_slider.setValue(transparency)
+            self.detached_window.on_transparency_changed(transparency)
 
         if hasattr(self, 'always_on_top_btn'):
             always_on_top = self.settings.value('always_on_top', False, type=bool)
@@ -1110,6 +1156,13 @@ class MainWindow(QMainWindow):
             self.max_attempts_spin.setValue(self.settings.value('max_reconnect_attempts', 5, type=int))
             self.reconnect_delay_spin.setValue(self.settings.value('reconnect_delay', 10, type=int))
             self.exponential_backoff_check.setChecked(self.settings.value('exponential_backoff', True, type=bool))
+
+        # Load Non-English color preference
+        if hasattr(self, 'non_english_color_combo'):
+            saved_color = self.settings.value('non_english_color', 'Default', type=str)
+            index = self.non_english_color_combo.findText(saved_color)
+            if index >= 0:
+                self.non_english_color_combo.setCurrentIndex(index)
 
         # Load device preference
         if hasattr(self, 'device_combo'):
@@ -1134,10 +1187,16 @@ class MainWindow(QMainWindow):
             self.settings.setValue('proxy_password', self.proxy_password_input.text())
 
         # Save overlay settings
-        if hasattr(self, 'transparency_slider'):
-            self.settings.setValue('transparency', self.transparency_slider.value())
+        if hasattr(self, 'detached_window') and hasattr(self.detached_window, 'transparency_slider'):
+            self.settings.setValue('transparency', self.detached_window.transparency_slider.value())
         if hasattr(self, 'always_on_top_btn'):
             self.settings.setValue('always_on_top', self.always_on_top_btn.isChecked())
+        # Save Twitch token
+        if hasattr(self, 'twitch_token_input'):
+            self.settings.setValue('twitch_auth_token', self.twitch_token_input.text())
+        # Save Non-English color preference
+        if hasattr(self, 'non_english_color_combo'):
+            self.settings.setValue('non_english_color', self.non_english_color_combo.currentText())
 
         # Save auto-reconnection settings
         if hasattr(self, 'auto_reconnect_check'):
@@ -1235,6 +1294,22 @@ class MainWindow(QMainWindow):
             host = self.proxy_host_input.text().strip()
             port = self.proxy_port_spin.value()
             self.proxy_status_label.setText(f"Proxy: {proxy_type} - {host}:{port}")
+
+    def on_debug_log(self, message: str):
+        """Append debug message to the Advanced tab log window"""
+        try:
+            if hasattr(self, 'debug_log_view'):
+                self.debug_log_view.append(message)
+        except Exception:
+            pass
+
+    def on_twitch_status_changed(self, message: str):
+        """Update Twitch token inline status label"""
+        try:
+            if hasattr(self, 'twitch_token_status') and self.twitch_token_status is not None:
+                self.twitch_token_status.setText(f"Status: {message}")
+        except Exception:
+            pass
 
     def test_proxy_connection(self):
         """Test proxy connection"""
