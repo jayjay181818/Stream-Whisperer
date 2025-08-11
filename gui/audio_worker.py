@@ -20,6 +20,12 @@ parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
+# Import shared utilities
+from core.utils import get_optimal_compute_type
+from core.states import ConnectionState, ProcessingState, ReconnectionStrategy
+from core.auto_save import create_auto_save_manager
+from core.config import AutoSaveConfig
+
 try:
     from translator import RingBuffer, open_stream
     from vad import VAD
@@ -32,15 +38,6 @@ except ImportError as e:
     VAD = vad.VAD
 
 
-def get_optimal_compute_type():
-    """
-    Determine the optimal compute type for faster-whisper based on the platform.
-    macOS doesn't support efficient float16 computation, so we use int8 instead.
-    """
-    if sys.platform == 'darwin':  # macOS
-        return 'int8'
-    else:
-        return 'float16'
 
 class AudioWorker(QThread):
     """
@@ -65,24 +62,82 @@ class AudioWorker(QThread):
         super().__init__()
         self.config = config
         self.should_stop = False
+        
+        # Process management
         self.ffmpeg_process = None
         self.streamlink_process = None
         self._writer_thread = None
+        
+        # Audio processing state
         self._rolling_audio = None
         self._rolling_max_samples = 0
         self.current_device = None
         self.whisper_model_name = None
         
+        # State management using enums
+        self.connection_state = ConnectionState.DISCONNECTED
+        self.processing_state = ProcessingState.IDLE
+        
         # Auto-reconnection settings
         self.auto_reconnect_enabled = config.get('auto_reconnect_enabled', True)
         self.max_reconnect_attempts = config.get('max_reconnect_attempts', 5)
         self.reconnect_delay = config.get('reconnect_delay', 10)  # seconds
+        self.reconnection_strategy = (ReconnectionStrategy.EXPONENTIAL_BACKOFF 
+                                    if config.get('exponential_backoff', True) 
+                                    else ReconnectionStrategy.LINEAR_BACKOFF)
+        
+        # Reconnection tracking
+        self.reconnect_attempts = 0
+        self.initial_connection_successful = False
+        self.is_reconnecting = False  # Legacy compatibility
+        
+        # Legacy compatibility attributes
         self.exponential_backoff = config.get('exponential_backoff', True)
         
-        # Reconnection state
-        self.reconnect_attempts = 0
-        self.is_reconnecting = False
-        self.initial_connection_successful = False
+        # Initialize auto-save manager
+        try:
+            auto_save_config = AutoSaveConfig(
+                save_transcripts=config.get('save_transcripts', False),
+                transcript_folder=config.get('transcript_folder', './transcripts'),
+                transcript_format=config.get('transcript_format', 'txt'),
+                save_logs=config.get('save_logs', False),
+                log_folder=config.get('log_folder', './logs'),
+                log_level=config.get('log_level', 'INFO')
+            )
+            self.auto_save_manager = create_auto_save_manager(auto_save_config)
+        except Exception as e:
+            # Fallback if auto-save can't be initialized
+            self.auto_save_manager = None
+            print(f"Warning: Could not initialize auto-save: {e}")
+    
+    def _set_connection_state(self, state: ConnectionState):
+        """Update connection state and emit status signals"""
+        self.connection_state = state
+        
+        # Emit appropriate signals based on state
+        if state == ConnectionState.CONNECTING:
+            self.stream_status_changed.emit("Connecting to stream...")
+        elif state == ConnectionState.CONNECTED:
+            self.stream_status_changed.emit("Connected - Processing audio")
+        elif state == ConnectionState.RECONNECTING:
+            self.stream_status_changed.emit(f"Reconnecting... (attempt {self.reconnect_attempts + 1}/{self.max_reconnect_attempts})")
+            self.reconnection_attempt.emit(self.reconnect_attempts + 1, self.max_reconnect_attempts)
+        elif state == ConnectionState.FAILED:
+            self.stream_status_changed.emit("Connection failed")
+        elif state == ConnectionState.DISCONNECTED:
+            self.stream_status_changed.emit("Disconnected")
+        elif state == ConnectionState.STOPPING:
+            self.stream_status_changed.emit("Stopping...")
+    
+    def _set_processing_state(self, state: ProcessingState):
+        """Update processing state"""
+        self.processing_state = state
+        
+        # Emit progress signals for model loading
+        if state == ProcessingState.LOADING_MODEL:
+            self.model_loading_progress.emit(50)  # Intermediate progress
+        elif state == ProcessingState.PROCESSING_AUDIO:
+            self.model_loading_progress.emit(100)  # Complete
         
     def run(self):
         """Main processing loop with auto-reconnection support"""
@@ -282,6 +337,13 @@ class AudioWorker(QThread):
             else:
                 self.stream_status_changed.emit("Connected - Processing audio...")
                 self.initial_connection_successful = True
+                
+                # Start a new auto-save session for new connections (not reconnections)
+                if self.auto_save_manager:
+                    try:
+                        self.auto_save_manager.start_new_session()
+                    except Exception as e:
+                        print(f"Warning: Could not start auto-save session: {e}")
             
             return True
             
@@ -441,6 +503,16 @@ class AudioWorker(QThread):
                 # Emit transcript
                 timestamp = datetime.now().strftime("%H:%M:%S")
                 self.transcript_ready.emit(decoded_text, timestamp, decoded_language)
+                
+                # Auto-save transcript if enabled
+                if self.auto_save_manager and decoded_text.strip():
+                    try:
+                        self.auto_save_manager.add_transcript_entry(
+                            decoded_text, timestamp, decoded_language
+                        )
+                    except Exception as e:
+                        # Don't fail transcription if auto-save fails
+                        print(f"Warning: Auto-save failed: {e}")
                 
             except Exception as e:
                 consecutive_errors += 1
@@ -639,6 +711,15 @@ class AudioWorker(QThread):
         
     def cleanup(self):
         """Clean up processes and resources"""
+        # Finalize auto-save session if this is a final cleanup (not reconnection)
+        if self.auto_save_manager and not self.is_reconnecting:
+            try:
+                saved_file = self.auto_save_manager.finalize_session()
+                if saved_file:
+                    self.stream_status_changed.emit(f"Transcript saved to: {saved_file}")
+            except Exception as e:
+                print(f"Warning: Could not finalize auto-save session: {e}")
+        
         try:
             # Close ffmpeg stdin to signal end of stream
             if self.ffmpeg_process and self.ffmpeg_process.stdin:

@@ -14,6 +14,12 @@ import numpy as np
 import whisper
 from whisper.audio import SAMPLE_RATE
 
+# Import shared utilities
+from core.utils import get_optimal_compute_type
+from core.logging_config import setup_logging, get_logger, TranscriptLogger
+from core.auto_save import create_auto_save_manager
+from core.config import AutoSaveConfig
+
 
 class RingBuffer:
     def __init__(self, size):
@@ -110,21 +116,192 @@ def open_stream(stream, direct_url, preferred_quality):
     return ffmpeg_process, streamlink_process
 
 
-def get_optimal_compute_type():
+
+def setup_models(model_name, faster_whisper_args=None, use_vad=True):
     """
-    Determine the optimal compute type for faster-whisper based on the platform.
-    macOS doesn't support efficient float16 computation, so we use int8 instead.
+    Set up Whisper model and VAD detector.
+    
+    Returns:
+        tuple: (model_obj, vad_obj) where vad_obj is None if use_vad is False
     """
-    if sys.platform == 'darwin':  # macOS
-        return 'int8'
+    logger = get_logger(__name__)
+    logger.info("Loading model...")
+    
+    if faster_whisper_args:
+        from faster_whisper import WhisperModel
+        model_obj = WhisperModel(faster_whisper_args["model_path"],
+                               device=faster_whisper_args["device"], 
+                               compute_type=faster_whisper_args["compute_type"])
+        logger.info(f"Loaded faster-whisper model from '{faster_whisper_args['model_path']}' on device: {faster_whisper_args['device']}")
     else:
-        return 'float16'
+        import torch
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model_obj = whisper.load_model(model_name, device=device)
+        logger.info(f"Loaded Whisper model '{model_name}' on device: {device}")
+    
+    vad_obj = None
+    if use_vad:
+        from vad import VAD
+        vad_obj = VAD()
+        logger.info("VAD (Voice Activity Detection) enabled")
+    
+    return model_obj, vad_obj
+
+
+def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, faster_whisper_args, auto_save_manager=None):
+    """
+    Handle audio stream processing and transcription.
+    
+    Args:
+        ffmpeg_process: The ffmpeg process reading audio
+        model_obj: Loaded Whisper model
+        vad_obj: VAD detector (can be None)
+        processing_config: Dict with interval, history_buffer_size, language, decode_options
+        faster_whisper_args: faster-whisper configuration (can be None)
+    """
+    from whisper.audio import SAMPLE_RATE
+    
+    logger = get_logger(__name__)
+    transcript_logger = TranscriptLogger()
+    
+    interval = processing_config['interval']
+    history_buffer_size = processing_config['history_buffer_size']
+    language = processing_config['language']
+    decode_options = processing_config['decode_options']
+    
+    # Initialize buffers
+    n_bytes = interval * SAMPLE_RATE * 2  # Factor 2 comes from reading the int16 stream as bytes
+    audio_buffer = RingBuffer((history_buffer_size // interval) + 1)
+    previous_text = RingBuffer(history_buffer_size // interval)
+    
+    consecutive_errors = 0
+    max_consecutive_errors = 5
+    
+    while ffmpeg_process.poll() is None:
+        # Read audio from ffmpeg stream
+        in_bytes = ffmpeg_process.stdout.read(n_bytes)
+        if not in_bytes:
+            if ffmpeg_process.poll() is not None:
+                break  # Stream ended
+            else:
+                consecutive_errors += 1
+                if consecutive_errors >= max_consecutive_errors:
+                    raise RuntimeError("Multiple consecutive read failures - connection may be lost")
+                continue
+
+        consecutive_errors = 0  # Reset on successful read
+        audio = np.frombuffer(in_bytes, np.int16).flatten().astype(np.float32) / 32768.0
+        
+        if vad_obj and vad_obj.no_speech(audio):
+            transcript_logger.log_transcript(datetime.now().strftime("%H:%M:%S"), "", "")
+            continue
+        audio_buffer.append(audio)
+
+        # Decode the audio
+        clear_buffers = False
+        if faster_whisper_args:
+            segments, info = model_obj.transcribe(audio,
+                                              language=language,
+                                              **decode_options)
+            
+            decoded_language = "" if language else "(" + info.language + ")"
+            decoded_text = ""
+            previous_segment = ""
+            for segment in segments:
+                if segment.text != previous_segment:
+                    decoded_text += segment.text
+                    previous_segment = segment.text
+                    
+            new_prefix = decoded_text
+    
+        else:
+            result = model_obj.transcribe(np.concatenate(audio_buffer.get_all()),
+                                      prefix="".join(previous_text.get_all()),
+                                      language=language,
+                                      without_timestamps=True,
+                                      **decode_options)
+            
+            decoded_language = "" if language else "(" + result.get("language") + ")"
+            decoded_text = result.get("text")
+            new_prefix = ""
+            for segment in result["segments"]:
+                if segment["temperature"] < 0.5 and segment["no_speech_prob"] < 0.6:
+                    new_prefix += segment["text"]
+                else:
+                    # Clear history if the translation is unreliable, otherwise prompting on this leads to
+                    # repetition and getting stuck.
+                    clear_buffers = True
+
+        previous_text.append(new_prefix)
+
+        if clear_buffers or previous_text.has_repetition():
+            audio_buffer.clear()
+            previous_text.clear()
+            
+        timestamp_str = datetime.now().strftime("%H:%M:%S")
+        transcript_logger.log_transcript(timestamp_str, decoded_language, decoded_text)
+        
+        # Auto-save transcript if enabled
+        if auto_save_manager and decoded_text.strip():
+            try:
+                auto_save_manager.add_transcript_entry(
+                    decoded_text, timestamp_str, decoded_language.strip("()")
+                )
+            except Exception as e:
+                logger.warning(f"Auto-save failed: {e}")
+
+
+def calculate_reconnection_delay(attempt, base_delay, exponential_backoff):
+    """
+    Calculate delay for reconnection attempt.
+    
+    Args:
+        attempt: Current attempt number (1-based)
+        base_delay: Base delay in seconds
+        exponential_backoff: Whether to use exponential backoff
+    
+    Returns:
+        float: Delay in seconds, capped at 120 seconds
+    """
+    if exponential_backoff:
+        delay = base_delay * (2 ** (attempt - 1))
+        return min(delay, 120)  # Cap at 2 minutes
+    else:
+        return base_delay
 
 
 def main(url, model="small", language=None, interval=5, history_buffer_size=0, preferred_quality="audio_only",
          use_vad=True, direct_url=False, faster_whisper_args=None, auto_reconnect=True, 
-         max_reconnect_attempts=5, reconnect_delay=10, exponential_backoff=True, **decode_options):
+         max_reconnect_attempts=5, reconnect_delay=10, exponential_backoff=True,
+         save_transcripts=False, transcript_folder="./transcripts", transcript_format="txt",
+         save_logs=False, log_folder="./logs", log_level="INFO", **decode_options):
 
+    # Initialize auto-save configuration
+    auto_save_config = AutoSaveConfig(
+        save_transcripts=save_transcripts,
+        transcript_folder=transcript_folder,
+        transcript_format=transcript_format,
+        save_logs=save_logs,
+        log_folder=log_folder,
+        log_level=log_level
+    )
+    
+    # Initialize logging with auto-save support
+    setup_logging(auto_save_config=auto_save_config)
+    logger = get_logger(__name__)
+    
+    # Initialize auto-save manager
+    auto_save_manager = None
+    if save_transcripts:
+        try:
+            auto_save_manager = create_auto_save_manager(auto_save_config)
+            auto_save_manager.start_new_session()
+            logger.info(f"Auto-save enabled: transcripts will be saved to {transcript_folder}")
+        except Exception as e:
+            logger.warning(f"Could not initialize auto-save: {e}")
+    else:
+        logger.info("Auto-save disabled")
+    
     # Auto-reconnection state
     reconnect_attempts = 0
     should_exit = False
@@ -132,110 +309,36 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
     def handler(signum, frame):
         nonlocal should_exit
         should_exit = True
+        logger.info("Received interrupt signal, shutting down...")
         sys.exit(0)
         
     signal.signal(signal.SIGINT, handler)
     
     # Load model once (cached for reconnections)
-    print("Loading model...")
-    if faster_whisper_args:
-        from faster_whisper import WhisperModel
-        model_obj = WhisperModel(faster_whisper_args["model_path"],
-                             device=faster_whisper_args["device"], 
-                             compute_type=faster_whisper_args["compute_type"])
-    else:
-        import torch
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        model_obj = whisper.load_model(model, device=device)
-        print(f"Loaded Whisper model '{model}' on device: {device}")
-        
-    if use_vad:
-        from vad import VAD
-        vad_obj = VAD()
+    model_obj, vad_obj = setup_models(model, faster_whisper_args, use_vad)
+    
+    # Prepare processing configuration
+    processing_config = {
+        'interval': interval,
+        'history_buffer_size': history_buffer_size,
+        'language': language,
+        'decode_options': decode_options
+    }
     
     # Main loop with auto-reconnection
     while not should_exit:
         try:
-            print("Opening stream...")
+            logger.info("Opening stream...")
             ffmpeg_process, streamlink_process = open_stream(url, direct_url, preferred_quality)
             
-            # Initialize or re-initialize buffers
-            n_bytes = interval * SAMPLE_RATE * 2  # Factor 2 comes from reading the int16 stream as bytes
-            audio_buffer = RingBuffer((history_buffer_size // interval) + 1)
-            previous_text = RingBuffer(history_buffer_size // interval)
-            
-            consecutive_errors = 0
-            max_consecutive_errors = 5
-            
             if reconnect_attempts > 0:
-                print(f"Reconnected successfully after {reconnect_attempts} attempts")
+                logger.info(f"Reconnected successfully after {reconnect_attempts} attempts")
                 reconnect_attempts = 0  # Reset on successful connection
             
             try:
-                while ffmpeg_process.poll() is None and not should_exit:
-                    # Read audio from ffmpeg stream
-                    in_bytes = ffmpeg_process.stdout.read(n_bytes)
-                    if not in_bytes:
-                        if ffmpeg_process.poll() is not None:
-                            break  # Stream ended
-                        else:
-                            consecutive_errors += 1
-                            if consecutive_errors >= max_consecutive_errors:
-                                raise RuntimeError("Multiple consecutive read failures - connection may be lost")
-                            continue
-
-                    consecutive_errors = 0  # Reset on successful read
-                    audio = np.frombuffer(in_bytes, np.int16).flatten().astype(np.float32) / 32768.0
-                    
-                    if use_vad and vad_obj.no_speech(audio):
-                        print(f'{datetime.now().strftime("%H:%M:%S")}')
-                        continue
-                    audio_buffer.append(audio)
-
-                    # Decode the audio
-                    clear_buffers = False
-                    if faster_whisper_args:
-                        segments, info = model_obj.transcribe(audio,
-                                                          language=language,
-                                                          **decode_options)
-                        
-                        decoded_language = "" if language else "(" + info.language + ")"
-                        decoded_text = ""
-                        previous_segment = ""
-                        for segment in segments:
-                            if segment.text != previous_segment:
-                                decoded_text += segment.text
-                                previous_segment = segment.text
-                                
-                        new_prefix = decoded_text
-            
-                    else:
-                        result = model_obj.transcribe(np.concatenate(audio_buffer.get_all()),
-                                                  prefix="".join(previous_text.get_all()),
-                                                  language=language,
-                                                  without_timestamps=True,
-                                                  **decode_options)
-                        
-                        decoded_language = "" if language else "(" + result.get("language") + ")"
-                        decoded_text = result.get("text")
-                        new_prefix = ""
-                        for segment in result["segments"]:
-                            if segment["temperature"] < 0.5 and segment["no_speech_prob"] < 0.6:
-                                new_prefix += segment["text"]
-                            else:
-                                # Clear history if the translation is unreliable, otherwise prompting on this leads to
-                                # repetition and getting stuck.
-                                clear_buffers = True
-
-                    previous_text.append(new_prefix)
-
-                    if clear_buffers or previous_text.has_repetition():
-                        audio_buffer.clear()
-                        previous_text.clear()
-                        
-                    print(f'{datetime.now().strftime("%H:%M:%S")} {decoded_language} {decoded_text}')
-
-                print("Stream ended")
+                # Handle audio stream processing
+                handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, faster_whisper_args, auto_save_manager)
+                logger.info("Stream ended")
                 break  # Exit main loop if stream ends naturally
                 
             finally:
@@ -246,25 +349,21 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
                     streamlink_process.kill()
                     
         except Exception as e:
-            print(f"Connection error: {str(e)}")
+            logger.error(f"Connection error: {str(e)}", exc_info=True)
             
             if not auto_reconnect or should_exit:
                 break
                 
             if reconnect_attempts >= max_reconnect_attempts:
-                print(f"Maximum reconnection attempts ({max_reconnect_attempts}) reached. Exiting.")
+                logger.warning(f"Maximum reconnection attempts ({max_reconnect_attempts}) reached. Exiting.")
                 break
                 
             reconnect_attempts += 1
             
-            # Calculate delay with exponential backoff
-            if exponential_backoff:
-                delay = reconnect_delay * (2 ** (reconnect_attempts - 1))
-                delay = min(delay, 120)  # Cap at 2 minutes
-            else:
-                delay = reconnect_delay
+            # Calculate delay using extracted function
+            delay = calculate_reconnection_delay(reconnect_attempts, reconnect_delay, exponential_backoff)
             
-            print(f"Attempting to reconnect in {delay} seconds... (attempt {reconnect_attempts}/{max_reconnect_attempts})")
+            logger.info(f"Attempting to reconnect in {delay} seconds... (attempt {reconnect_attempts}/{max_reconnect_attempts})")
             
             import time
             try:
@@ -272,6 +371,15 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
             except KeyboardInterrupt:
                 should_exit = True
                 break
+    
+    # Finalize auto-save session
+    if auto_save_manager:
+        try:
+            saved_file = auto_save_manager.finalize_session()
+            if saved_file:
+                logger.info(f"Transcript saved to: {saved_file}")
+        except Exception as e:
+            logger.warning(f"Could not finalize auto-save session: {e}")
 
 
 def cli():
@@ -325,6 +433,20 @@ def cli():
                         help='Delay in seconds between reconnection attempts (default: 10).')
     parser.add_argument('--disable_exponential_backoff', action='store_true',
                         help='Disable exponential backoff for reconnection delays.')
+    
+    # Auto-save options
+    parser.add_argument('--save_transcripts', action='store_true',
+                        help='Enable automatic saving of transcripts to files.')
+    parser.add_argument('--transcript_folder', type=str, default='./transcripts',
+                        help='Folder to save transcript files to (default: ./transcripts).')
+    parser.add_argument('--transcript_format', type=str, choices=['txt', 'srt', 'json', 'csv'], default='txt',
+                        help='Format for saved transcript files (default: txt).')
+    parser.add_argument('--save_logs', action='store_true',
+                        help='Enable automatic saving of logs to files.')
+    parser.add_argument('--log_folder', type=str, default='./logs',
+                        help='Folder to save log files to (default: ./logs).')
+    parser.add_argument('--log_level', type=str, choices=['DEBUG', 'INFO', 'WARNING', 'ERROR'], default='INFO',
+                        help='Minimum log level to save (default: INFO).')
 
     args = parser.parse_args().__dict__
     url = args.pop("URL")

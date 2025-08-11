@@ -443,10 +443,12 @@ class MainWindow(QMainWindow):
 
         # Create tabs
         basic_tab = self.create_basic_settings_tab()
+        auto_save_tab = self.create_auto_save_tab()
         advanced_tab = self.create_advanced_tab()
 
         # Add tabs to widget
         self.config_tabs.addTab(basic_tab, "Basic Settings")
+        self.config_tabs.addTab(auto_save_tab, "Auto-Save")
         self.config_tabs.addTab(advanced_tab, "Advanced")
 
         layout.addWidget(self.config_tabs)
@@ -614,6 +616,92 @@ class MainWindow(QMainWindow):
         layout.addWidget(reconnect_group)
         layout.addStretch()  # Push everything to top
 
+        return tab
+
+    def create_auto_save_tab(self):
+        """Create the auto-save settings tab"""
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        
+        # Transcript auto-save group
+        transcript_group = QGroupBox("Transcript Auto-Save")
+        transcript_layout = QVBoxLayout(transcript_group)
+        
+        # Enable transcript saving
+        self.save_transcripts_check = QCheckBox("Enable automatic transcript saving")
+        self.save_transcripts_check.setToolTip("Save transcripts to files automatically during each session")
+        transcript_layout.addWidget(self.save_transcripts_check)
+        
+        # Transcript folder selection
+        folder_row = QHBoxLayout()
+        folder_row.addWidget(QLabel("Save to:"))
+        self.transcript_folder_input = QLineEdit()
+        self.transcript_folder_input.setText("./transcripts")
+        self.transcript_folder_input.setPlaceholderText("Enter folder path for transcript files")
+        folder_row.addWidget(self.transcript_folder_input)
+        
+        self.transcript_folder_btn = QPushButton("📁 Browse")
+        self.transcript_folder_btn.clicked.connect(self.browse_transcript_folder)
+        folder_row.addWidget(self.transcript_folder_btn)
+        transcript_layout.addLayout(folder_row)
+        
+        # Transcript format selection
+        format_row = QHBoxLayout()
+        format_row.addWidget(QLabel("Format:"))
+        self.transcript_format_combo = QComboBox()
+        self.transcript_format_combo.addItems(['txt', 'srt', 'json', 'csv'])
+        self.transcript_format_combo.setCurrentText('txt')
+        self.transcript_format_combo.setToolTip("Choose the format for saved transcript files")
+        format_row.addWidget(self.transcript_format_combo)
+        format_row.addStretch()
+        transcript_layout.addLayout(format_row)
+        
+        layout.addWidget(transcript_group)
+        
+        # Log file auto-save group  
+        log_group = QGroupBox("Log File Management")
+        log_layout = QVBoxLayout(log_group)
+        
+        # Enable log saving
+        self.save_logs_check = QCheckBox("Enable automatic log file saving")
+        self.save_logs_check.setToolTip("Save application logs to files (new file created on each app launch)")
+        log_layout.addWidget(self.save_logs_check)
+        
+        # Log folder selection
+        log_folder_row = QHBoxLayout()
+        log_folder_row.addWidget(QLabel("Save to:"))
+        self.log_folder_input = QLineEdit()
+        self.log_folder_input.setText("./logs")
+        self.log_folder_input.setPlaceholderText("Enter folder path for log files")
+        log_folder_row.addWidget(self.log_folder_input)
+        
+        self.log_folder_btn = QPushButton("📁 Browse")
+        self.log_folder_btn.clicked.connect(self.browse_log_folder)
+        log_folder_row.addWidget(self.log_folder_btn)
+        log_layout.addLayout(log_folder_row)
+        
+        # Log level selection
+        log_level_row = QHBoxLayout()
+        log_level_row.addWidget(QLabel("Log Level:"))
+        self.log_level_combo = QComboBox()
+        self.log_level_combo.addItems(['DEBUG', 'INFO', 'WARNING', 'ERROR'])
+        self.log_level_combo.setCurrentText('INFO')
+        self.log_level_combo.setToolTip("Choose the minimum level of messages to log")
+        log_level_row.addWidget(self.log_level_combo)
+        log_level_row.addStretch()
+        log_layout.addLayout(log_level_row)
+        
+        layout.addWidget(log_group)
+        
+        # Connect signals
+        self.save_transcripts_check.toggled.connect(self.on_auto_save_settings_changed)
+        self.transcript_folder_input.textChanged.connect(self.on_auto_save_settings_changed)
+        self.transcript_format_combo.currentTextChanged.connect(self.on_auto_save_settings_changed)
+        self.save_logs_check.toggled.connect(self.on_auto_save_settings_changed)
+        self.log_folder_input.textChanged.connect(self.on_auto_save_settings_changed)
+        self.log_level_combo.currentTextChanged.connect(self.on_auto_save_settings_changed)
+        
+        layout.addStretch()  # Push everything to top
         return tab
 
     def create_advanced_tab(self):
@@ -876,6 +964,28 @@ class MainWindow(QMainWindow):
         if model_config:
             config.update(model_config)
 
+        # Add auto-save configuration
+        if hasattr(self, 'save_transcripts_check'):
+            auto_save_config = {
+                'save_transcripts': self.save_transcripts_check.isChecked(),
+                'transcript_folder': self.transcript_folder_input.text().strip() or './transcripts',
+                'transcript_format': self.transcript_format_combo.currentText(),
+                'save_logs': self.save_logs_check.isChecked(),
+                'log_folder': self.log_folder_input.text().strip() or './logs',
+                'log_level': self.log_level_combo.currentText(),
+            }
+            config.update(auto_save_config)
+        else:
+            # Default values if UI not yet initialized
+            config.update({
+                'save_transcripts': False,
+                'transcript_folder': './transcripts',
+                'transcript_format': 'txt',
+                'save_logs': False,
+                'log_folder': './logs',
+                'log_level': 'INFO',
+            })
+
         # Add Twitch auth token (optional, stored locally)
         if hasattr(self, 'twitch_token_input'):
             token_val = self.twitch_token_input.text().strip()
@@ -1076,6 +1186,42 @@ class MainWindow(QMainWindow):
             # Disable button temporarily
             self.force_reconnect_btn.setEnabled(False)
 
+    def browse_transcript_folder(self):
+        """Browse for transcript save folder"""
+        from PySide6.QtWidgets import QFileDialog
+        folder = QFileDialog.getExistingDirectory(
+            self, "Select Transcript Save Folder", 
+            self.transcript_folder_input.text()
+        )
+        if folder:
+            self.transcript_folder_input.setText(folder)
+    
+    def browse_log_folder(self):
+        """Browse for log save folder"""
+        from PySide6.QtWidgets import QFileDialog
+        folder = QFileDialog.getExistingDirectory(
+            self, "Select Log Save Folder", 
+            self.log_folder_input.text()
+        )
+        if folder:
+            self.log_folder_input.setText(folder)
+    
+    def on_auto_save_settings_changed(self):
+        """Handle changes to auto-save settings"""
+        # Validate folder paths if auto-save is enabled
+        if self.save_transcripts_check.isChecked():
+            folder = self.transcript_folder_input.text().strip()
+            if not folder:
+                self.transcript_folder_input.setText("./transcripts")
+        
+        if self.save_logs_check.isChecked():
+            folder = self.log_folder_input.text().strip()
+            if not folder:
+                self.log_folder_input.setText("./logs")
+        
+        # Save settings
+        self.save_settings()
+
     def clear_transcript(self):
         """Clear transcript display"""
         # Clear main transcript display
@@ -1170,6 +1316,15 @@ class MainWindow(QMainWindow):
             index = self.device_combo.findText(saved_device)
             if index >= 0:
                 self.device_combo.setCurrentIndex(index)
+        
+        # Load auto-save settings
+        if hasattr(self, 'save_transcripts_check'):
+            self.save_transcripts_check.setChecked(self.settings.value('save_transcripts', False, type=bool))
+            self.transcript_folder_input.setText(self.settings.value('transcript_folder', './transcripts'))
+            self.transcript_format_combo.setCurrentText(self.settings.value('transcript_format', 'txt'))
+            self.save_logs_check.setChecked(self.settings.value('save_logs', False, type=bool))
+            self.log_folder_input.setText(self.settings.value('log_folder', './logs'))
+            self.log_level_combo.setCurrentText(self.settings.value('log_level', 'INFO'))
 
     def save_settings(self):
         """Save current settings"""
@@ -1191,6 +1346,15 @@ class MainWindow(QMainWindow):
             self.settings.setValue('transparency', self.detached_window.transparency_slider.value())
         if hasattr(self, 'always_on_top_btn'):
             self.settings.setValue('always_on_top', self.always_on_top_btn.isChecked())
+        # Save auto-save settings
+        if hasattr(self, 'save_transcripts_check'):
+            self.settings.setValue('save_transcripts', self.save_transcripts_check.isChecked())
+            self.settings.setValue('transcript_folder', self.transcript_folder_input.text())
+            self.settings.setValue('transcript_format', self.transcript_format_combo.currentText())
+            self.settings.setValue('save_logs', self.save_logs_check.isChecked())
+            self.settings.setValue('log_folder', self.log_folder_input.text())
+            self.settings.setValue('log_level', self.log_level_combo.currentText())
+        
         # Save Twitch token
         if hasattr(self, 'twitch_token_input'):
             self.settings.setValue('twitch_auth_token', self.twitch_token_input.text())

@@ -188,19 +188,16 @@ When using `--use_faster_whisper`, the code switches to the faster-whisper libra
 # Test GUI components individually
 python test_gui.py
 
-# Test stream connection
-python test_stream_connection.py
+# Quick GUI functionality test
+python quick_gui_test.py
 
-# Test URL processing
-python test_url_processing.py
-
-# Debug GUI issues
-python debug_gui.py
+# Debug device detection issues
+python debug_device_detection.py
 ```
 
 ### Installation and Setup
 ```bash
-# Check and install GUI dependencies
+# Check and install GUI dependencies (RECOMMENDED FIRST STEP)
 python install_gui.py
 
 # Create virtual environment
@@ -211,13 +208,37 @@ pip install -r requirements.txt         # CLI only
 pip install -r requirements-gui.txt     # GUI + CLI
 ```
 
-## RingBuffer Implementation Details
+### Debugging and Troubleshooting
+```bash
+# Check Python compatibility and dependency status
+python install_gui.py
 
-The `RingBuffer` class in `translator.py:12-50` is crucial for preventing repetition loops:
+# Debug CUDA/device detection issues
+python debug_device_detection.py
+
+# Test specific components
+python quick_gui_test.py
+```
+
+## Core Implementation Details
+
+### RingBuffer Implementation
+The `RingBuffer` class in `translator.py:18-56` is crucial for preventing repetition loops:
 - Maintains circular buffer of audio chunks and text history
 - Detects repetition patterns with `has_repetition()` method
 - Automatically clears when unreliable segments detected (high temperature/no_speech_prob)
 - Size controlled by `--history_buffer_size` parameter
+
+### QThread Architecture (GUI)
+- **AudioWorker**: Main processing thread that runs audio pipeline without blocking GUI
+- **DetachableTranscriptWindow**: Overlay-capable window with transparency and always-on-top features
+- **ModelManager**: Handles Whisper model loading and switching between OpenAI/faster-whisper
+- **ExportManager**: Multi-format transcript export (TXT, SRT, JSON, CSV)
+
+### Cross-Platform Compatibility
+- **macOS**: Automatic compute type optimization (`int8` instead of `float16` for faster-whisper)
+- **CUDA Detection**: Automatic fallback to CPU when CUDA unavailable
+- **Dependencies**: Separate requirement files for CLI-only vs GUI applications
 
 ## Signal Handling and Process Management
 
@@ -261,11 +282,27 @@ python translator.py twitch.tv/channel --disable_auto_reconnect
 
 See `AUTO_RECONNECTION.md` for detailed configuration and usage information.
 
-## Common Issues
+## Common Issues and Debugging
 
-- **CUDA errors**: Ensure proper CUDA installation and PyTorch CUDA support
+### Installation Issues
+- **Missing dependencies**: Always run `python install_gui.py` first for dependency checking
+- **Virtual environment**: Always activate `.venv` before running - startup scripts handle this automatically
+- **PySide6 issues**: GUI requires PySide6 >= 6.9.0; CLI works without it
+
+### Runtime Issues
+- **CUDA errors**: Use `python debug_device_detection.py` to check GPU availability
 - **Stream access**: Some streams may require specific quality settings via `--preferred_quality`
 - **Repetition loops**: Increase beam_size or reduce history_buffer_size if stuck in loops
 - **Performance**: Use faster-whisper for real-time processing on lower-end hardware
 - **Connection drops**: Auto-reconnection feature now handles temporary network issues automatically
-- **Virtual environment**: Always activate `.venv` before running - startup scripts handle this automatically
+
+### Platform-Specific Issues
+- **macOS GPU**: Automatic MPS fallback and compute type optimization
+- **Windows paths**: Use `start_gui.bat` instead of shell scripts
+- **Linux audio**: May require additional ALSA/PulseAudio packages
+
+### Development Workflow
+1. **Setup**: `python install_gui.py` → activate venv → install requirements
+2. **Testing**: Use `quick_gui_test.py` for rapid component testing
+3. **Debugging**: Use `debug_device_detection.py` for hardware issues
+4. **Running**: Prefer startup scripts (`start_gui.sh`, `start_gui.py`, `start_gui.bat`)
