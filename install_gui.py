@@ -36,7 +36,7 @@ def check_dependencies():
         'PySide6': 'GUI framework',
         'numpy': 'Numerical processing',
         'torch': 'PyTorch for AI models',
-        'whisper': 'OpenAI Whisper',
+        # Whisper is optional on Windows now (Faster-Whisper primary). Import lazily elsewhere.
         'streamlink': 'Stream extraction',
         'ffmpeg': 'Audio processing'
     }
@@ -149,8 +149,9 @@ def smart_install_pytorch_and_models(prefer_cuda: Optional[bool] = None) -> None
         run_pip("install", "--upgrade", "faster-whisper")
 
     # Ensure OpenAI Whisper is present (idempotent; requirements may have handled it already)
-    print("\n📝 Ensuring OpenAI Whisper is installed…")
-    run_pip("install", "--upgrade", "git+https://github.com/openai/whisper.git")
+    if sys.platform != 'win32':
+        print("\n📝 Ensuring OpenAI Whisper is installed…")
+        run_pip("install", "--upgrade", "git+https://github.com/openai/whisper.git")
 
 def install_dependencies(missing_deps):
     """Install missing Python dependencies"""

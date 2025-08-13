@@ -1,10 +1,12 @@
-numpy
+numpy>=2.1; sys_platform == "win32"
+numpy<2.3; sys_platform != "win32"
 tqdm
 more-itertools
-transformers>=4.19.0
+transformers>=4.19.0,<4.40
+tokenizers>=0.14,<0.19
 ffmpeg-python==0.2.0
-openai-whisper==20250625
+openai-whisper==20250625; sys_platform != "win32"
 torch>=2.2,<2.8
-faster-whisper==1.0.0
-ctranslate2==4.4.0
+faster-whisper==1.2.0
+ctranslate2==4.6.0
 streamlink==7.4.0

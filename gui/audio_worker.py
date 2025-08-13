@@ -22,7 +22,12 @@ if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
 # Import shared utilities
-from core.utils import get_optimal_compute_type
+from core.utils import (
+    get_optimal_compute_type,
+    add_torch_lib_to_dll_search_path,
+    get_faster_whisper_compute_type_for_device,
+    add_windows_cuda_search_paths,
+)
 from core.states import ConnectionState, ProcessingState, ReconnectionStrategy
 from core.auto_save import create_auto_save_manager
 from core.config import AutoSaveConfig
@@ -247,9 +252,24 @@ class AudioWorker(QThread):
                 if not self.is_reconnecting:
                     self.model_loading_progress.emit(20)
                 
+                # Ensure Torch + (optionally) CUDA/cuDNN DLLs are discoverable on Windows (best-effort)
+                try:
+                    add_torch_lib_to_dll_search_path()
+                except Exception:
+                    pass
+                try:
+                    add_windows_cuda_search_paths()
+                except Exception:
+                    pass
+
                 if faster_whisper_args:
-                    from faster_whisper import WhisperModel
                     import torch
+                    # Import inside a try so failures don't crash the process (we'll fallback to Whisper CPU)
+                    try:
+                        from faster_whisper import WhisperModel
+                    except Exception as e:
+                        self.stream_status_changed.emit(f"faster-whisper unavailable ({e}); using Whisper instead…")
+                        faster_whisper_args = None
 
                     # Determine device from config for faster-whisper
                     device_setting = self.config.get('device', 'auto')
@@ -258,15 +278,43 @@ class AudioWorker(QThread):
                     else:
                         device = device_setting
 
+                    # On Windows: allow explicit CUDA testing if user requests, after best-effort path setup.
+                    # Note: This is experimental and may still fail depending on local CUDA/cuDNN installs.
+
                     model_id = (
                         faster_whisper_args.get("model_id")
                         or faster_whisper_args.get("model_path")
                         or model_name
                     )
-                    compute_type = faster_whisper_args.get("compute_type", get_optimal_compute_type())
+                    # Choose compute type appropriate to the resolved device. If a value was
+                    # provided explicitly, respect it; otherwise, pick a safe default.
+                    compute_type = faster_whisper_args.get("compute_type")
+                    if not compute_type:
+                        compute_type = get_faster_whisper_compute_type_for_device(device)
+                    # Guard against incompatible combos (e.g., float16 on CPU)
+                    if device == "cpu" and compute_type == "float16":
+                        compute_type = get_faster_whisper_compute_type_for_device("cpu")
 
-                    self.model = WhisperModel(model_id, device=device, compute_type=compute_type)
-                    self.stream_status_changed.emit(f"Loaded Faster-Whisper '{model_id}' on device: {device}")
+                    if faster_whisper_args:
+                        try:
+                            self.model = WhisperModel(model_id, device=device, compute_type=compute_type)
+                            self.stream_status_changed.emit(f"Loaded Faster-Whisper '{model_id}' on device: {device}")
+                            self.current_device = device
+                        except Exception:
+                            # Graceful CPU fallback when CUDA/cuDNN libs are missing or initialization fails
+                            if device == "cuda":
+                                self.stream_status_changed.emit("CUDA initialization failed; falling back to CPU for Faster-Whisper…")
+                                cpu_compute = get_faster_whisper_compute_type_for_device('cpu')
+                                try:
+                                    self.model = WhisperModel(model_id, device="cpu", compute_type=cpu_compute)
+                                    self.current_device = "cpu"
+                                    self.stream_status_changed.emit(f"Loaded Faster-Whisper '{model_id}' on device: cpu")
+                                except Exception:
+                                    # If even CPU path fails, fall back to standard Whisper
+                                    faster_whisper_args = None
+                            else:
+                                # If it wasn't a CUDA issue but loading still failed, fall back to standard Whisper
+                                faster_whisper_args = None
                 else:
                     import whisper
                     import torch
@@ -286,17 +334,23 @@ class AudioWorker(QThread):
                         device = 'cpu'
                     else:
                         device = device_setting
-                    # Load Whisper with automatic CPU fallback if MPS fails
+                    # Load Whisper with automatic CPU fallback if MPS/CUDA fails
                     # Load with explicit MPS blocklist for known-problem ops (safety net remains CPU fallback)
                     try:
                         self.model = whisper.load_model(model_name, device=device)
                         self.current_device = device
                         self.whisper_model_name = model_name
                         self.stream_status_changed.emit(f"Loaded Whisper model '{model_name}' on device: {device}")
-                    except Exception:
+                    except Exception as e:
                         if device == "mps":
                             # Fallback to CPU seamlessly
                             self.stream_status_changed.emit("MPS op unsupported; falling back to CPU for Whisper…")
+                            self.model = whisper.load_model(model_name, device="cpu")
+                            self.current_device = "cpu"
+                            self.whisper_model_name = model_name
+                            self.stream_status_changed.emit(f"Loaded Whisper model '{model_name}' on device: cpu")
+                        elif device == "cuda":
+                            self.stream_status_changed.emit("CUDA initialization failed; falling back to CPU for Whisper…")
                             self.model = whisper.load_model(model_name, device="cpu")
                             self.current_device = "cpu"
                             self.whisper_model_name = model_name
@@ -587,7 +641,8 @@ class AudioWorker(QThread):
     
     def open_stream_with_proxy(self, stream, direct_url, preferred_quality, proxy_config=None):
         """Open stream with optional proxy support - adapted from translator.py"""
-        from whisper.audio import SAMPLE_RATE
+        # Fixed sample rate used by Whisper paths (avoid importing whisper at module import time)
+        SAMPLE_RATE = 16000
         import ffmpeg
         
         if direct_url:

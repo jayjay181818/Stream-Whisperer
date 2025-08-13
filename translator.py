@@ -12,11 +12,18 @@ import subprocess
 
 import ffmpeg
 import numpy as np
-import whisper
-from whisper.audio import SAMPLE_RATE
+
+# Avoid importing openai-whisper at module import time to prevent pulling numba on
+# platforms where we only use faster-whisper. Whisper uses a fixed 16 kHz sample rate.
+SAMPLE_RATE = 16000
 
 # Import shared utilities
-from core.utils import get_optimal_compute_type
+from core.utils import (
+    get_optimal_compute_type,
+    add_torch_lib_to_dll_search_path,
+    get_faster_whisper_compute_type_for_device,
+    add_windows_cuda_search_paths,
+)
 from core.logging_config import setup_logging, get_logger, TranscriptLogger
 from core.auto_save import create_auto_save_manager
 from core.config import AutoSaveConfig
@@ -142,6 +149,16 @@ def setup_models(model_name, faster_whisper_args=None, use_vad=True):
     logger = get_logger(__name__)
     logger.info("Loading model...")
     
+    # Best-effort Windows DLL resolution for Torch lib folder
+    try:
+        add_torch_lib_to_dll_search_path()
+    except Exception:
+        pass
+    try:
+        add_windows_cuda_search_paths()
+    except Exception:
+        pass
+
     if faster_whisper_args:
         from faster_whisper import WhisperModel
         # Resolve identifier: prefer explicit model_id, then local model_path, then selected model_name
@@ -150,15 +167,48 @@ def setup_models(model_name, faster_whisper_args=None, use_vad=True):
             or faster_whisper_args.get("model_path")
             or model_name
         )
-        compute_type = faster_whisper_args.get("compute_type", get_optimal_compute_type())
         device = faster_whisper_args.get("device", "auto")
-        model_obj = WhisperModel(model_identifier, device=device, compute_type=compute_type)
-        logger.info(f"Loaded faster-whisper model '{model_identifier}' on device: {device}")
+        # Resolve 'auto' to a concrete device for compatibility decisions
+        try:
+            import torch as _torch
+            device_resolved = "cuda" if (device == 'auto' and _torch.cuda.is_available()) else (device if device != 'auto' else 'cpu')
+        except Exception:
+            device_resolved = 'cpu' if device == 'auto' else device
+
+        # Avoid faster-whisper CUDA on Windows (missing DLLs / unsupported). Fallback to Whisper or CPU.
+        # On Windows, permit experimental CUDA by attempting to use local CUDA/cuDNN if present
+
+        compute_type = faster_whisper_args.get("compute_type")
+        if not compute_type:
+            compute_type = get_faster_whisper_compute_type_for_device(device_resolved)
+        if device_resolved == 'cpu' and compute_type == 'float16':
+            compute_type = get_faster_whisper_compute_type_for_device('cpu')
+
+        try:
+            model_obj = WhisperModel(model_identifier, device=device_resolved, compute_type=compute_type)
+            logger.info(f"Loaded faster-whisper model '{model_identifier}' on device: {device}")
+        except Exception as e:
+            if device_resolved == 'cuda':
+                cpu_compute = get_faster_whisper_compute_type_for_device('cpu')
+                logger.warning("CUDA init failed for faster-whisper; retrying on CPU…")
+                model_obj = WhisperModel(model_identifier, device='cpu', compute_type=cpu_compute)
+                logger.info(f"Loaded faster-whisper model '{model_identifier}' on device: cpu")
+            else:
+                raise
     else:
         import torch
+        import whisper  # Import only when using the original Whisper path
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        model_obj = whisper.load_model(model_name, device=device)
-        logger.info(f"Loaded Whisper model '{model_name}' on device: {device}")
+        try:
+            model_obj = whisper.load_model(model_name, device=device)
+            logger.info(f"Loaded Whisper model '{model_name}' on device: {device}")
+        except Exception as e:
+            if device == 'cuda':
+                logger.warning("CUDA init failed for Whisper; retrying on CPU…")
+                model_obj = whisper.load_model(model_name, device='cpu')
+                logger.info(f"Loaded Whisper model '{model_name}' on device: cpu")
+            else:
+                raise
     
     vad_obj = None
     if use_vad:

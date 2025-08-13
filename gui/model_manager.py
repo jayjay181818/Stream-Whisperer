@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
+import importlib.util
 
 # Add parent directory for imports
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -62,31 +63,29 @@ class ModelManager(QObject):
         except ImportError:
             pass
             
-        # Check faster-whisper models (auto-download supported)
-        try:
-            from faster_whisper import WhisperModel  # noqa: F401 - import validates availability
+        # Check faster-whisper presence without importing it (avoids DLL load on Windows)
+        if importlib.util.find_spec('faster_whisper') is not None:
+            try:
+                # Modern faster-whisper can auto-download standard Whisper models from HF.
+                # So expose the same list as OpenAI Whisper by default.
+                detected['faster_whisper'] = self.WHISPER_MODELS.copy()
 
-            # Modern faster-whisper can auto-download standard Whisper models from HF.
-            # So expose the same list as OpenAI Whisper by default.
-            detected['faster_whisper'] = self.WHISPER_MODELS.copy()
-
-            # Additionally, if the user has local CT2-converted models, include them as well.
-            model_paths = [
-                'whisper-tiny-ct2/',
-                'whisper-small-ct2/',
-                'whisper-medium-ct2/',
-                'whisper-large-v2-ct2/',
-                'whisper-large-v3-ct2/'
-            ]
-            for model_path in model_paths:
-                if os.path.exists(model_path) and os.path.isdir(model_path):
-                    model_name = model_path.replace('-ct2/', '').replace('whisper-', '')
-                    if model_name not in detected['faster_whisper']:
-                        detected['faster_whisper'].append(model_name)
-
-        except ImportError:
-            # faster-whisper not installed – keep list empty so UI hides it
-            pass
+                # Additionally, if the user has local CT2-converted models, include them as well.
+                model_paths = [
+                    'whisper-tiny-ct2/',
+                    'whisper-small-ct2/',
+                    'whisper-medium-ct2/',
+                    'whisper-large-v2-ct2/',
+                    'whisper-large-v3-ct2/'
+                ]
+                for model_path in model_paths:
+                    if os.path.exists(model_path) and os.path.isdir(model_path):
+                        model_name = model_path.replace('-ct2/', '').replace('whisper-', '')
+                        if model_name not in detected['faster_whisper']:
+                            detected['faster_whisper'].append(model_name)
+            except Exception:
+                # Any error during probing should not break the app startup
+                detected['faster_whisper'] = []
             
         self.available_models = detected
         self.models_detected.emit(detected)
@@ -202,9 +201,10 @@ class ModelManager(QObject):
             if model_id is None:
                 model_id = model_name  # Let faster-whisper auto-download
 
+            # Do not force a compute_type here; the worker will select a
+            # compatible default based on the chosen device (CPU/GPU).
             config['faster_whisper_args'] = {
                 'model_id': model_id,
-                'compute_type': get_optimal_compute_type()
             }
         else:
             config['faster_whisper_args'] = None
@@ -212,25 +212,58 @@ class ModelManager(QObject):
         return config
     
     def get_available_model_list(self):
-        """Get formatted list of available models for UI display"""
+        """Get formatted list of available models for UI display with OS-specific labels.
+
+        - Windows: show Faster-Whisper only
+        - macOS: show both; label Whisper as '(Whisper - RECOMMENDED GPU/MPS(Metal))'
+                 and Faster as '(Faster - FOR CPU)'
+        - Other (e.g., Linux): show both with simple labels for clarity
+        """
         models = []
-        
+
+        # Windows → Faster only
+        if sys.platform.startswith('win'):
+            for model in self.available_models.get('faster_whisper', []):
+                models.append(f"{model} (Faster-Whisper)")
+            return models
+
+        # macOS → both with guidance labels
+        if sys.platform == 'darwin':
+            for model in self.available_models.get('whisper', []):
+                models.append(f"{model} (Whisper - RECOMMENDED GPU/MPS(Metal))")
+            for model in self.available_models.get('faster_whisper', []):
+                models.append(f"{model} (Faster - FOR CPU)")
+            return models
+
+        # Other OS (e.g., Linux) → keep both with simple labels
         for model in self.available_models.get('whisper', []):
             models.append(f"{model} (Whisper)")
-            
         for model in self.available_models.get('faster_whisper', []):
             models.append(f"{model} (Faster)")
-            
         return models
     
     def parse_model_selection(self, selection_text):
-        """Parse model selection from UI text"""
+        """Parse model selection from UI text.
+
+        Handles legacy labels ' (Whisper)' / ' (Faster)' and OS-specific labels like
+        ' (Whisper - RECOMMENDED GPU/MPS(Metal))', ' (Faster - FOR CPU)', and
+        ' (Faster-Whisper)'.
+        """
+        text_lower = selection_text.lower()
+        # Detect label start generically by the first ' (' occurrence
+        label_start = text_lower.find(' (whisper')
+        if label_start != -1:
+            return selection_text[:label_start], 'whisper'
+        label_start = text_lower.find(' (faster')
+        if label_start != -1:
+            return selection_text[:label_start], 'faster_whisper'
+        label_start = text_lower.find(' (faster-whisper)')
+        if label_start != -1:
+            return selection_text[:label_start], 'faster_whisper'
+        # Legacy exact labels as a fallback
         if ' (Whisper)' in selection_text:
-            model_name = selection_text.replace(' (Whisper)', '')
-            return model_name, 'whisper'
-        elif ' (Faster)' in selection_text:
-            model_name = selection_text.replace(' (Faster)', '')
-            return model_name, 'faster_whisper'
-        else:
-            # Default to whisper
-            return selection_text, 'whisper'
+            return selection_text.replace(' (Whisper)', ''), 'whisper'
+        if ' (Faster)' in selection_text:
+            return selection_text.replace(' (Faster)', ''), 'faster_whisper'
+        # Default to whisper if no label is present
+        return selection_text, 'whisper'

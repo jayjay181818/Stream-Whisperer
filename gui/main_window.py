@@ -594,6 +594,14 @@ class MainWindow(QMainWindow):
             self.device_combo.addItems(["cpu"])
             self.device_combo.setCurrentText("cpu")
             device_label.setToolTip(f"Device detection error: {e}")
+
+        # Experimental note for Windows users selecting CUDA with Faster mode
+        try:
+            import sys as _sys
+            if _sys.platform.startswith('win'):
+                self.device_combo.setToolTip("CUDA with Faster-Whisper is experimental on Windows and may require a local CUDA Toolkit + cuDNN installation.")
+        except Exception:
+            pass
         
         device_layout.addWidget(device_label)
         device_layout.addWidget(self.device_combo)

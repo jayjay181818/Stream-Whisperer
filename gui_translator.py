@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 if sys.platform == 'darwin':
     os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
+from core.utils import add_torch_lib_to_dll_search_path
 from gui.main_window import MainWindow
 
 
@@ -34,6 +35,12 @@ def main():
     # Set application icon (if available)
     # app.setWindowIcon(QIcon("icon.png"))
     
+    # Ensure Windows can resolve Torch-shipped CUDA/cuDNN DLLs when present
+    try:
+        add_torch_lib_to_dll_search_path()
+    except Exception:
+        pass
+
     # Create and show main window
     window = MainWindow()
     window.show()
