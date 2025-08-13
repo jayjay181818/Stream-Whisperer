@@ -138,7 +138,8 @@ class StreamConnectionManager:
         safe_url = self._sanitize_url(stream_url)
         
         # Build base command - use list format to prevent shell injection
-        cmd = ['streamlink']
+        # Place output option before URL to comply with argparse
+        cmd = ['streamlink', '-O']
         
         # Add proxy configuration
         cmd.extend(self._build_proxy_args())
@@ -146,14 +147,14 @@ class StreamConnectionManager:
         # Add Twitch-specific options
         if 'twitch.tv/' in safe_url.lower():
             if twitch_token:
-                # Pass token directly (streamlink handles it securely)
-                cmd.extend(['--twitch-oauth-token', twitch_token])
+                # Use API header form for compatibility across Streamlink versions
+                cmd.extend(['--twitch-api-header', f'Authorization=OAuth {twitch_token}'])
             
             # Enable ad suppression
             cmd.append('--twitch-disable-ads')
         
         # Add stream URL and quality (already sanitized)
-        cmd.extend([safe_url, quality, '-O'])
+        cmd.extend([safe_url, quality])
         
         return cmd
 
