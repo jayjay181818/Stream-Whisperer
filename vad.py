@@ -1,6 +1,8 @@
 import os
 import urllib.request
 from pathlib import Path
+import hashlib
+import time
 
 from typing import Optional
 
@@ -10,20 +12,65 @@ import warnings
 warnings.filterwarnings("ignore")
 
 
+def _fetch_remote_sha256(url: str) -> str:
+    """Attempt to fetch a remote .sha256 sidecar file; return hex digest or empty string."""
+    sha_url = url + ".sha256"
+    try:
+        with urllib.request.urlopen(sha_url, timeout=10) as resp:
+            content = resp.read().decode("utf-8", errors="ignore").strip()
+            # Accept either just the hex or formats like "<hex>  <filename>"
+            return content.split()[0]
+    except Exception:
+        return ""
+
+
 def _download_silero_vad_jit(dest_path: Path) -> bool:
-    """Download Silero VAD JIT model to the given destination path.
+    """Download Silero VAD JIT model with SHA256 verification and retries.
 
     Returns True on success, False otherwise.
     """
-    try:
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        url = "https://models.silero.ai/vad_models/v3/en/en_v3.jit"
-        tmp_path = dest_path.with_suffix(".tmp")
-        urllib.request.urlretrieve(url, tmp_path)  # nosec - trusted official host
-        tmp_path.replace(dest_path)
-        return True
-    except Exception:
-        return False
+    url = "https://models.silero.ai/vad_models/v3/en/en_v3.jit"
+    expected_sha256 = os.environ.get("SILERO_VAD_SHA256", "").strip()
+    if not expected_sha256:
+        expected_sha256 = _fetch_remote_sha256(url)
+
+    max_retries = int(os.environ.get("SILERO_VAD_RETRIES", "3"))
+    backoff_seconds = 1.0
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.with_suffix(".tmp")
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            # Stream download to temp file and compute hash on the fly
+            with urllib.request.urlopen(url, timeout=30) as resp, open(tmp_path, "wb") as fout:
+                hasher = hashlib.sha256()
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    fout.write(chunk)
+                    hasher.update(chunk)
+
+            # Verify checksum if available
+            if expected_sha256:
+                actual = hasher.hexdigest()
+                if actual.lower() != expected_sha256.lower():
+                    try:
+                        tmp_path.unlink()
+                    except Exception:
+                        pass
+                    raise ValueError(
+                        f"Silero VAD checksum mismatch (expected {expected_sha256}, got {actual})"
+                    )
+
+            tmp_path.replace(dest_path)
+            return True
+        except Exception:
+            if attempt >= max_retries:
+                return False
+            time.sleep(backoff_seconds)
+            backoff_seconds = min(backoff_seconds * 2.0, 10.0)
 
 
 def _load_local_or_download_model() -> Optional[torch.nn.Module]:

@@ -12,6 +12,7 @@ import json
 import urllib.request
 import urllib.error
 from PySide6.QtCore import QThread, Signal, QTimer
+import subprocess
 import numpy as np
 
 # Import existing modules from parent directory
@@ -645,15 +646,29 @@ class AudioWorker(QThread):
                 option = quality
                 break
         if option is None:
-            # Fallback
-            option = next(iter(stream_options.values()))
+            # Fallback to the first available quality name (string), not a Stream object
+            option = next(iter(stream_options.keys()))
     
         def writer(streamlink_proc, ffmpeg_proc):
-            while (not streamlink_proc.poll()) and (not ffmpeg_proc.poll()):
+            try:
+                while (not streamlink_proc.poll()) and (not ffmpeg_proc.poll()):
+                    try:
+                        chunk = streamlink_proc.stdout.read(65536)
+                        if not chunk:
+                            break
+                        ffmpeg_proc.stdin.write(chunk)
+                    except (BrokenPipeError, OSError):
+                        break
+            finally:
                 try:
-                    chunk = streamlink_proc.stdout.read(1024)
-                    ffmpeg_proc.stdin.write(chunk)
-                except (BrokenPipeError, OSError):
+                    if ffmpeg_proc.stdin:
+                        ffmpeg_proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    if streamlink_proc.stdout:
+                        streamlink_proc.stdout.close()
+                except Exception:
                     pass
     
         # Build streamlink command with proxy support
@@ -702,9 +717,9 @@ class AudioWorker(QThread):
     
         try:
             ffmpeg_process = (
-                ffmpeg.input("pipe:", loglevel="panic")
-                .output("pipe:", format="s16le", acodec="pcm_s16le", ac=1, ar=SAMPLE_RATE)
-                .run_async(pipe_stdin=True, pipe_stdout=True)
+            	ffmpeg.input("pipe:", loglevel="panic")
+            	.output("pipe:", format="s16le", acodec="pcm_s16le", ac=1, ar=SAMPLE_RATE)
+            	.run_async(pipe_stdin=True, pipe_stdout=True)
             )
         except ffmpeg.Error as e:
             raise RuntimeError(f"Failed to load audio: {e.stderr.decode()}") from e
@@ -788,17 +803,24 @@ class AudioWorker(QThread):
             if self._writer_thread and self._writer_thread.is_alive():
                 self._writer_thread.join(timeout=1.0)
         finally:
-            if self.ffmpeg_process:
+            for proc in (self.ffmpeg_process, self.streamlink_process):
+                if not proc:
+                    continue
                 try:
-                    self.ffmpeg_process.kill()
+                    # Close any open pipes first
+                    for pipe_name in ("stdin", "stdout", "stderr"):
+                        try:
+                            pipe = getattr(proc, pipe_name, None)
+                            if pipe:
+                                pipe.close()
+                        except Exception:
+                            pass
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
                 except Exception:
                     pass
-                finally:
-                    self.ffmpeg_process = None
-            if self.streamlink_process:
-                try:
-                    self.streamlink_process.kill()
-                except Exception:
-                    pass
-                finally:
-                    self.streamlink_process = None
+            self.ffmpeg_process = None
+            self.streamlink_process = None

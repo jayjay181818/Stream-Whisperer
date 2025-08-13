@@ -8,6 +8,7 @@ import argparse
 import sys
 import signal
 from datetime import datetime
+import subprocess
 
 import ffmpeg
 import numpy as np
@@ -88,15 +89,29 @@ def open_stream(stream, direct_url, preferred_quality):
             option = quality
             break
     if option is None:
-        # Fallback
-        option = next(iter(stream_options.values()))
+        # Fallback to the first available quality name (string), not a Stream object
+        option = next(iter(stream_options.keys()))
 
     def writer(streamlink_proc, ffmpeg_proc):
-        while (not streamlink_proc.poll()) and (not ffmpeg_proc.poll()):
+        try:
+            while (not streamlink_proc.poll()) and (not ffmpeg_proc.poll()):
+                try:
+                    chunk = streamlink_proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    ffmpeg_proc.stdin.write(chunk)
+                except (BrokenPipeError, OSError):
+                    break
+        finally:
             try:
-                chunk = streamlink_proc.stdout.read(1024)
-                ffmpeg_proc.stdin.write(chunk)
-            except (BrokenPipeError, OSError):
+                if ffmpeg_proc.stdin:
+                    ffmpeg_proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                if streamlink_proc.stdout:
+                    streamlink_proc.stdout.close()
+            except Exception:
                 pass
 
     cmd = ['streamlink', stream, option, "-O"]
@@ -111,7 +126,7 @@ def open_stream(stream, direct_url, preferred_quality):
     except ffmpeg.Error as e:
         raise RuntimeError(f"Failed to load audio: {e.stderr.decode()}") from e
 
-    thread = threading.Thread(target=writer, args=(streamlink_process, ffmpeg_process))
+    thread = threading.Thread(target=writer, args=(streamlink_process, ffmpeg_process), daemon=True)
     thread.start()
     return ffmpeg_process, streamlink_process
 
@@ -343,10 +358,25 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
                 
             finally:
                 # Cleanup current connection
-                if ffmpeg_process:
-                    ffmpeg_process.kill()
-                if streamlink_process:
-                    streamlink_process.kill()
+                for proc in (ffmpeg_process, streamlink_process):
+                    if not proc:
+                        continue
+                    try:
+                        # Close any open pipes first
+                        for pipe_name in ("stdin", "stdout", "stderr"):
+                            try:
+                                pipe = getattr(proc, pipe_name, None)
+                                if pipe:
+                                    pipe.close()
+                            except Exception:
+                                pass
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
                     
         except Exception as e:
             logger.error(f"Connection error: {str(e)}", exc_info=True)
