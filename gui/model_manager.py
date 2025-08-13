@@ -32,7 +32,7 @@ class ModelManager(QObject):
     # Standard Whisper model sizes
     WHISPER_MODELS = [
         'tiny', 'tiny.en', 'small', 'small.en', 
-        'medium', 'medium.en', 'large'
+        'medium', 'medium.en', 'large', 'large-v3'
     ]
     
     def __init__(self):
@@ -115,10 +115,11 @@ class ModelManager(QObject):
             'small.en': '244 MB',
             'medium': '769 MB',
             'medium.en': '769 MB',
-            'large': '1550 MB'
+            'large': '1550 MB',
+            'large-v3': '~1550 MB'
         }
         
-        info['size'] = size_estimates.get(model_name.replace('-v2', '').replace('-v3', ''), 'unknown')
+        info['size'] = size_estimates.get(model_name, size_estimates.get(model_name.replace('-v2', '').replace('-v3', ''), 'unknown'))
         
         return info
     

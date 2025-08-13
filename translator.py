@@ -144,10 +144,16 @@ def setup_models(model_name, faster_whisper_args=None, use_vad=True):
     
     if faster_whisper_args:
         from faster_whisper import WhisperModel
-        model_obj = WhisperModel(faster_whisper_args["model_path"],
-                               device=faster_whisper_args["device"], 
-                               compute_type=faster_whisper_args["compute_type"])
-        logger.info(f"Loaded faster-whisper model from '{faster_whisper_args['model_path']}' on device: {faster_whisper_args['device']}")
+        # Resolve identifier: prefer explicit model_id, then local model_path, then selected model_name
+        model_identifier = (
+            faster_whisper_args.get("model_id")
+            or faster_whisper_args.get("model_path")
+            or model_name
+        )
+        compute_type = faster_whisper_args.get("compute_type", get_optimal_compute_type())
+        device = faster_whisper_args.get("device", "auto")
+        model_obj = WhisperModel(model_identifier, device=device, compute_type=compute_type)
+        logger.info(f"Loaded faster-whisper model '{model_identifier}' on device: {device}")
     else:
         import torch
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -416,7 +422,7 @@ def cli():
     parser = argparse.ArgumentParser(description="Parameters for translator.py")
     parser.add_argument('URL', type=str, help='Stream website and channel name, e.g. twitch.tv/forsen')
     parser.add_argument('--model', type=str,
-                        choices=['tiny', 'tiny.en', 'small', 'small.en', 'medium', 'medium.en', 'large'],
+                        choices=['tiny', 'tiny.en', 'small', 'small.en', 'medium', 'medium.en', 'large', 'large-v3'],
                         default='small',
                         help='Model to be used for generating audio transcription. Smaller models are faster and use '
                              'less VRAM, but are also less accurate. .en models are more accurate but only work on '
@@ -447,7 +453,7 @@ def cli():
     parser.add_argument('--use_faster_whisper', action='store_true',
                         help='Set this flag to use faster-whisper implementation instead of the original OpenAI '
                              'implementation.')
-    parser.add_argument('--faster_whisper_model_path', type=str, default='whisper-large-v2-ct2/',
+    parser.add_argument('--faster_whisper_model_path', type=str, default='whisper-large-v3-ct2/',
                         help='Path to a directory containing a Whisper model in the CTranslate2 format.')
     parser.add_argument('--faster_whisper_device', type=str, choices=['cuda', 'cpu', 'auto'], default='cuda',
                         help='Set the device to run faster-whisper on.')
