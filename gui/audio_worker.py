@@ -47,7 +47,7 @@ class AudioWorker(QThread):
     """
     
     # Signals for GUI communication
-    transcript_ready = Signal(str, str, str)  # text, timestamp, language
+    transcript_ready = Signal(str, str, str, str, str)  # text, timestamp, language, original_text, translated_text
     stream_status_changed = Signal(str)  # status message
     error_occurred = Signal(str)  # error message
     model_loading_progress = Signal(int)  # progress percentage
@@ -93,6 +93,9 @@ class AudioWorker(QThread):
         
         # Legacy compatibility attributes
         self.exponential_backoff = config.get('exponential_backoff', True)
+        
+        # Dual processing configuration
+        self.enable_dual_processing = config.get('enable_dual_processing', True)  # Enable by default when needed
         
         # Initialize auto-save manager
         try:
@@ -420,7 +423,7 @@ class AudioWorker(QThread):
                 # Check for speech using VAD
                 if use_vad and hasattr(self, 'vad') and self.vad.no_speech(audio):
                     timestamp = datetime.now().strftime("%H:%M:%S")
-                    self.transcript_ready.emit("", timestamp, "")
+                    self.transcript_ready.emit("", timestamp, "", "", "")
                     continue
                     
                 audio_buffer.append(audio)
@@ -437,9 +440,12 @@ class AudioWorker(QThread):
                     self._rolling_audio = audio
 
                 # Process audio through model
+                # Use rolling window (history + current interval) for both paths
+                input_audio = self._rolling_audio if history_buffer_size > 0 else audio
+                
                 if faster_whisper_args:
                     segments, info = self.model.transcribe(
-                        audio, language=language, **decode_options
+                        input_audio, language=language, **decode_options
                     )
                     
                     decoded_language = "" if language else info.language
@@ -453,8 +459,6 @@ class AudioWorker(QThread):
                     new_prefix = decoded_text
                     
                 else:
-                    # Use rolling window (history + current interval)
-                    input_audio = self._rolling_audio if history_buffer_size > 0 else audio
                     try:
                         result = self.model.transcribe(
                             input_audio,
@@ -500,9 +504,32 @@ class AudioWorker(QThread):
                     previous_text.clear()
                     self._rolling_audio = np.zeros(0, dtype=np.float32)
                     
-                # Emit transcript
+                # Perform dual processing if needed and enabled
                 timestamp = datetime.now().strftime("%H:%M:%S")
-                self.transcript_ready.emit(decoded_text, timestamp, decoded_language)
+                original_text = ""
+                translated_text = ""
+                
+                # Check if we need dual processing (translate mode + non-English detected + dual processing enabled)
+                current_task = decode_options.get('task', 'transcribe')
+                needs_dual_processing = (
+                    self.enable_dual_processing and 
+                    current_task == 'translate' and 
+                    decoded_language and 
+                    decoded_language.lower() != 'en'
+                )
+                
+                if needs_dual_processing:
+                    # We already have the translated text in decoded_text
+                    translated_text = decoded_text
+                    
+                    # Now get the original text by transcribing (not translating)
+                    try:
+                        original_text = self._get_original_text(input_audio, decoded_language, faster_whisper_args, decode_options)
+                    except Exception as e:
+                        self.debug_log.emit(f"Dual processing failed, using single result: {e}")
+                        original_text = ""
+                
+                self.transcript_ready.emit(decoded_text, timestamp, decoded_language, original_text, translated_text)
                 
                 # Auto-save transcript if enabled
                 if self.auto_save_manager and decoded_text.strip():
@@ -686,6 +713,36 @@ class AudioWorker(QThread):
         thread.start()
         self._writer_thread = thread
         return ffmpeg_process, streamlink_process
+    
+    def _get_original_text(self, input_audio, detected_language, faster_whisper_args, decode_options):
+        """Get original text by transcribing (not translating) the audio"""
+        # Create transcribe-only options (remove translate task)
+        transcribe_options = decode_options.copy()
+        transcribe_options['task'] = 'transcribe'
+        
+        if faster_whisper_args:
+            # Use faster-whisper for transcription
+            segments, info = self.model.transcribe(
+                input_audio, language=detected_language, **transcribe_options
+            )
+            
+            original_text = ""
+            previous_segment = ""
+            for segment in segments:
+                if segment.text != previous_segment:
+                    original_text += segment.text
+                    previous_segment = segment.text
+        else:
+            # Use regular Whisper for transcription
+            result = self.model.transcribe(
+                input_audio,
+                language=detected_language,
+                without_timestamps=True,
+                **transcribe_options
+            )
+            original_text = result.get("text", "")
+        
+        return original_text.strip()
     
     def stop_processing(self):
         """Request graceful shutdown"""

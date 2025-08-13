@@ -251,6 +251,7 @@ class MainWindow(QMainWindow):
         # Align with application identifiers set in gui_translator.py
         self.settings = QSettings('StreamWhisperer', 'Stream Whisperer')
         self.transcript_data = []  # Store for export
+        self.all_transcript_entries = []  # Store all entries including hidden ones
         self.model_manager = ModelManager()
         self.export_manager = ExportManager(self)
 
@@ -398,6 +399,32 @@ class MainWindow(QMainWindow):
         color_row.addStretch()
         transcript_layout.addLayout(color_row)
 
+        # Language filtering options
+        filter_row = QHBoxLayout()
+        
+        # Hide native English messages toggle
+        self.hide_english_check = QCheckBox("Hide Native English Messages")
+        self.hide_english_check.setToolTip("Hide messages that are originally spoken in English. Translated messages will still be shown. Previously hidden messages will reappear when unchecked.")
+        filter_row.addWidget(self.hide_english_check)
+        
+        # Language display mode dropdown
+        filter_row.addWidget(QLabel("Display Mode:"))
+        self.language_display_combo = QComboBox()
+        self.language_display_combo.addItems([
+            "Translated Only",      # Show only translated text (default)
+            "Both Languages",       # Show both original and translated
+            "Original Only"         # Show only original language text
+        ])
+        self.language_display_combo.setCurrentText("Translated Only")
+        self.language_display_combo.setToolTip("Choose how to display translations:\n"
+                                             "• Translated Only: Show only English translations\n"
+                                             "• Both Languages: Show both original and translated text\n"
+                                             "• Original Only: Show only original language text")
+        filter_row.addWidget(self.language_display_combo)
+        
+        filter_row.addStretch()
+        transcript_layout.addLayout(filter_row)
+
         # Window controls
         controls_row = QHBoxLayout()
 
@@ -430,6 +457,10 @@ class MainWindow(QMainWindow):
         
         # Connect detachable window signals
         self.detached_window.attach_btn.clicked.connect(self.toggle_detach_transcript)
+        
+        # Connect language filter signals
+        self.hide_english_check.toggled.connect(self.on_language_filter_changed)
+        self.language_display_combo.currentTextChanged.connect(self.on_language_filter_changed)
 
         return panel
 
@@ -531,6 +562,13 @@ class MainWindow(QMainWindow):
 
         self.direct_url_check = QCheckBox("Direct URL")
         advanced_layout.addWidget(self.direct_url_check)
+
+        self.dual_processing_check = QCheckBox("Enable Dual Processing")
+        self.dual_processing_check.setChecked(True)
+        self.dual_processing_check.setToolTip("When translating, also transcribe the original language to show both texts.\n"
+                                            "Provides better support for 'Both Languages' and 'Original Only' display modes.\n"
+                                            "Slightly slower but gives access to both original and translated text.")
+        advanced_layout.addWidget(self.dual_processing_check)
 
         # Device selection for GPU acceleration
         device_layout = QHBoxLayout()
@@ -918,6 +956,7 @@ class MainWindow(QMainWindow):
             'best_of': self.best_spin.value(),
             'use_vad': self.vad_check.isChecked(),
             'direct_url': self.direct_url_check.isChecked(),
+            'enable_dual_processing': self.dual_processing_check.isChecked(),
             'device': self.device_combo.currentText() if hasattr(self, 'device_combo') else 'auto',
             'history_buffer_size': 0,  # Start with 0 for simplicity
         }
@@ -1055,24 +1094,44 @@ class MainWindow(QMainWindow):
             if hasattr(self, 'twitch_token_status'):
                 self.audio_worker.twitch_status_changed.connect(self.on_twitch_status_changed)
 
-    def on_transcript_ready(self, text, timestamp, language):
+    def on_transcript_ready(self, text, timestamp, language, original_text="", translated_text=""):
         """Handle new transcript text"""
         if text.strip():  # Only add non-empty transcripts
-            lang_tag = f"({language}) " if language else ""
-            display_text = f"[{timestamp}] {lang_tag}{text}"
+            # Create transcript entry with current task mode
+            task_mode = self.task_combo.currentText()
+            entry = {
+                'timestamp': timestamp,
+                'language': language,
+                'original_text': text,
+                'translated_text': translated_text if translated_text else None,
+                'original_non_english_text': original_text if original_text else None,
+                'task_mode': task_mode  # Store the mode when this entry was created
+            }
+            
+            # Determine if this is a translation or original text
+            # If task is 'translate', this text is a translation to English
+            if task_mode == 'translate':
+                entry['translated_text'] = text
+                # If we have original_text from dual processing, use it
+                if original_text:
+                    entry['original_non_english_text'] = original_text
+                
+            # Store all entries (including those that might be filtered out)
+            self.all_transcript_entries.append(entry)
+            
+            # Check if this entry should be displayed based on current filters
+            if self._should_display_entry(entry):
+                display_text = self._format_display_text(entry)
+                
+                # Add to appropriate display based on detached state
+                if self.is_transcript_detached:
+                    colored_text = self.get_colored_text(display_text, language)
+                    self.detached_window.append_text(colored_text)
+                else:
+                    colored_text = self.get_colored_text(display_text, language)
+                    self.transcript_display.append(colored_text)
 
-            # Add to appropriate display based on detached state
-            if self.is_transcript_detached:
-                # Add to detached window with color coding
-                colored_text = self.get_colored_text(display_text, language)
-                self.detached_window.append_text(colored_text)
-            else:
-                # Add to main transcript display with color coding
-                colored_text = self.get_colored_text(display_text, language)
-                # All text is now HTML formatted, so just append
-                self.transcript_display.append(colored_text)
-
-            # Store for export
+            # Store for export (always store, regardless of display filters)
             self.transcript_data.append({
                 'timestamp': timestamp,
                 'language': language,
@@ -1111,6 +1170,113 @@ class MainWindow(QMainWindow):
         
         color = color_map.get(color_name.lower(), "green")  # Default to green
         return f'<span style="color: {color};">{text}</span>'
+
+    def _seems_english(self, text):
+        """Simple heuristic to determine if text appears to be in English"""
+        # This is a basic heuristic - in a production system you might want more sophisticated detection
+        english_words = {'the', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'with', 'by', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been', 'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would', 'could', 'should', 'may', 'might', 'can', 'this', 'that', 'these', 'those', 'i', 'you', 'he', 'she', 'it', 'we', 'they'}
+        words = text.lower().split()
+        if not words:
+            return False
+        english_count = sum(1 for word in words[:10] if word.strip('.,!?";:()[]{}') in english_words)  # Check first 10 words
+        return english_count >= len(words[:10]) * 0.3  # If 30% or more are common English words
+
+    def _should_display_entry(self, entry):
+        """Determine if an entry should be displayed based on current filters"""
+        if not self.hide_english_check.isChecked():
+            return True  # Show all if not hiding native English
+            
+        # Only hide if this is NATIVE English
+        entry_task_mode = entry.get('task_mode', 'transcribe')  # Default to transcribe for older entries
+        
+        if entry_task_mode == 'translate':
+            # In translate mode, hide if it's likely native English that didn't need translation
+            # This happens when Whisper detects English language but we're in translate mode
+            is_likely_native_english = (
+                (entry['language'] and entry['language'].lower() == 'en') or
+                (not entry['language'] and self._seems_english(entry['original_text']))
+            )
+            return not is_likely_native_english
+        else:
+            # In transcribe mode, hide if the original content is English
+            is_native_english = (not entry['language'] or 
+                               entry['language'].lower() == 'en' or 
+                               self._seems_english(entry['original_text']))
+            return not is_native_english
+
+    def _format_display_text(self, entry):
+        """Format the display text based on current settings"""
+        timestamp = entry['timestamp']
+        language = entry['language']
+        original_text = entry['original_text']
+        translated_text = entry.get('translated_text')
+        entry_task_mode = entry.get('task_mode', 'transcribe')
+        
+        # Get display mode
+        display_mode = self.language_display_combo.currentText()
+        
+        # Base format with timestamp and language
+        lang_tag = f"({language}) " if language else ""
+        
+        if display_mode == "Both Languages" and entry_task_mode == 'translate' and language and language.lower() != 'en':
+            # Show both original and translated as separate lines
+            original_non_english = entry.get('original_non_english_text')
+            if translated_text and original_non_english:
+                # If we have both original and translated text
+                original_line = f"[{timestamp}] {lang_tag}{original_non_english}"
+                translated_line = f"[{timestamp}] (EN) {translated_text if translated_text else original_text}"
+                return f"{original_line}<br>{translated_line}"
+            else:
+                # For now, show what we have with indication that it's translated
+                return f"[{timestamp}] {lang_tag}→EN: {original_text}"
+                
+        elif display_mode == "Original Only" and entry_task_mode == 'translate':
+            # Show only original language text (if we have it)
+            original_non_english = entry.get('original_non_english_text')
+            if original_non_english:
+                return f"[{timestamp}] {lang_tag}{original_non_english}"
+            else:
+                # If we don't have original, show message indicating this
+                return f"[{timestamp}] {lang_tag}[Original not available] {original_text}"
+                
+        else:
+            # Default: Translated Only or standard display
+            if entry_task_mode == 'translate':
+                return f"[{timestamp}] {lang_tag}→EN: {original_text}"
+            else:
+                return f"[{timestamp}] {lang_tag}{original_text}"
+
+    def on_language_filter_changed(self):
+        """Handle changes to language filter settings"""
+        # Rebuild the entire transcript display based on current filters
+        self._rebuild_transcript_display()
+        
+        # Save the new filter settings
+        self.save_settings()
+
+    def _rebuild_transcript_display(self):
+        """Rebuild the entire transcript display based on current filter settings"""
+        # Clear both displays
+        self.transcript_display.clear()
+        if hasattr(self, 'detached_window'):
+            self.detached_window.clear_text()
+        
+        # Re-add all entries that should be displayed
+        for entry in self.all_transcript_entries:
+            if self._should_display_entry(entry):
+                display_text = self._format_display_text(entry)
+                colored_text = self.get_colored_text(display_text, entry['language'])
+                
+                if self.is_transcript_detached:
+                    self.detached_window.append_text(colored_text)
+                else:
+                    self.transcript_display.append(colored_text)
+        
+        # Auto-scroll to bottom
+        if not self.is_transcript_detached:
+            cursor = self.transcript_display.textCursor()
+            cursor.movePosition(cursor.MoveOperation.End)
+            self.transcript_display.setTextCursor(cursor)
 
     def on_status_changed(self, status):
         """Handle status updates"""
@@ -1231,6 +1397,8 @@ class MainWindow(QMainWindow):
             self.detached_window.clear_text()
         # Clear transcript data
         self.transcript_data.clear()
+        # Clear all entries storage
+        self.all_transcript_entries.clear()
         
     def toggle_detach_transcript(self):
         """Toggle between attached and detached transcript window"""
@@ -1310,12 +1478,25 @@ class MainWindow(QMainWindow):
             if index >= 0:
                 self.non_english_color_combo.setCurrentIndex(index)
 
+        # Load language filter preferences
+        if hasattr(self, 'hide_english_check'):
+            self.hide_english_check.setChecked(self.settings.value('hide_native_english_messages', False, type=bool))
+        if hasattr(self, 'language_display_combo'):
+            saved_mode = self.settings.value('language_display_mode', 'Translated Only', type=str)
+            index = self.language_display_combo.findText(saved_mode)
+            if index >= 0:
+                self.language_display_combo.setCurrentIndex(index)
+
         # Load device preference
         if hasattr(self, 'device_combo'):
             saved_device = self.settings.value('device', 'auto', type=str)
             index = self.device_combo.findText(saved_device)
             if index >= 0:
                 self.device_combo.setCurrentIndex(index)
+        
+        # Load dual processing preference
+        if hasattr(self, 'dual_processing_check'):
+            self.dual_processing_check.setChecked(self.settings.value('enable_dual_processing', True, type=bool))
         
         # Load auto-save settings
         if hasattr(self, 'save_transcripts_check'):
@@ -1362,6 +1543,12 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'non_english_color_combo'):
             self.settings.setValue('non_english_color', self.non_english_color_combo.currentText())
 
+        # Save language filter preferences
+        if hasattr(self, 'hide_english_check'):
+            self.settings.setValue('hide_native_english_messages', self.hide_english_check.isChecked())
+        if hasattr(self, 'language_display_combo'):
+            self.settings.setValue('language_display_mode', self.language_display_combo.currentText())
+
         # Save auto-reconnection settings
         if hasattr(self, 'auto_reconnect_check'):
             self.settings.setValue('auto_reconnect_enabled', self.auto_reconnect_check.isChecked())
@@ -1372,6 +1559,10 @@ class MainWindow(QMainWindow):
         # Save device preference
         if hasattr(self, 'device_combo'):
             self.settings.setValue('device', self.device_combo.currentText())
+        
+        # Save dual processing preference
+        if hasattr(self, 'dual_processing_check'):
+            self.settings.setValue('enable_dual_processing', self.dual_processing_check.isChecked())
 
     def closeEvent(self, event):
         """Handle window close"""
