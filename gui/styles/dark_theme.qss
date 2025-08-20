@@ -302,3 +302,84 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
     border: none;
     background: none;
 }
+
+/* Search and Filter Styling */
+QLineEdit[placeholder-text*="Search"] {
+    background-color: #3a3a3a;
+    border: 2px solid #555555;
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 14px;
+}
+
+QLineEdit[placeholder-text*="Search"]:focus {
+    border-color: #007acc;
+    background-color: #404040;
+}
+
+/* Search result highlighting */
+QTextEdit::selection {
+    background-color: rgba(255, 255, 0, 100);
+    color: black;
+}
+
+/* Filter buttons */
+QPushButton[text*="🔧"], QPushButton[text*="🔍"] {
+    background-color: #505050;
+    border: 1px solid #666666;
+    border-radius: 4px;
+    padding: 4px;
+    min-width: 25px;
+    max-width: 30px;
+    font-size: 12px;
+}
+
+QPushButton[text*="🔧"]:checked, QPushButton[text*="🔍"]:checked {
+    background-color: #007acc;
+    border-color: #0099ff;
+}
+
+QPushButton[text*="⬆"], QPushButton[text*="⬇"] {
+    background-color: #454545;
+    border: 1px solid #606060;
+    border-radius: 3px;
+    padding: 2px;
+    min-width: 25px;
+    max-width: 30px;
+    font-size: 11px;
+}
+
+QPushButton[text*="⬆"]:hover, QPushButton[text*="⬇"]:hover {
+    background-color: #555555;
+}
+
+/* Search results label */
+QLabel[text*="/"] {
+    color: #cccccc;
+    font-size: 12px;
+    font-weight: bold;
+    padding: 2px 6px;
+    background-color: #404040;
+    border-radius: 3px;
+}
+
+/* Advanced filters widget */
+QWidget[objectName*="advanced_filters"] {
+    background-color: rgba(45, 45, 45, 230);
+    border-radius: 6px;
+    margin: 2px;
+}
+
+/* Filter combo boxes */
+QComboBox[toolTip*="Filter"] {
+    background-color: #3a3a3a;
+    border: 1px solid #555555;
+    border-radius: 4px;
+    padding: 4px 8px;
+    min-width: 100px;
+}
+
+QComboBox[toolTip*="Filter"]:hover {
+    border-color: #007acc;
+    background-color: #404040;
+}

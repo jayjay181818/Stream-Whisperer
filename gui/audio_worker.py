@@ -31,6 +31,8 @@ from core.utils import (
 from core.states import ConnectionState, ProcessingState, ReconnectionStrategy
 from core.auto_save import create_auto_save_manager
 from core.config import AutoSaveConfig
+from core.performance_monitor import PerformanceMonitor
+from core.process_manager import ProcessManager
 
 try:
     from translator import RingBuffer, open_stream
@@ -63,6 +65,7 @@ class AudioWorker(QThread):
     reconnection_failed = Signal(str)  # final reconnection failure
     twitch_status_changed = Signal(str)  # twitch token usage/status updates
     debug_log = Signal(str)  # debug messages for Advanced tab
+    performance_metrics = Signal(dict)  # performance metrics updates
     
     def __init__(self, config):
         super().__init__()
@@ -73,6 +76,7 @@ class AudioWorker(QThread):
         self.ffmpeg_process = None
         self.streamlink_process = None
         self._writer_thread = None
+        self.process_manager = ProcessManager(timeout=5)  # 5 second timeout for cleanup
         
         # Audio processing state
         self._rolling_audio = None
@@ -97,6 +101,9 @@ class AudioWorker(QThread):
         self.initial_connection_successful = False
         self.is_reconnecting = False  # Legacy compatibility
         
+        # Performance monitoring
+        self.performance_monitor = PerformanceMonitor()
+        
         # Legacy compatibility attributes
         self.exponential_backoff = config.get('exponential_backoff', True)
         
@@ -114,10 +121,20 @@ class AudioWorker(QThread):
                 log_level=config.get('log_level', 'INFO')
             )
             self.auto_save_manager = create_auto_save_manager(auto_save_config)
+            
+            # Debug logging for auto-save setup
+            if auto_save_config.save_transcripts:
+                self.debug_log.emit(f"Auto-save enabled: folder='{auto_save_config.transcript_folder}', format='{auto_save_config.transcript_format}'")
+            else:
+                self.debug_log.emit("Auto-save is disabled in configuration")
+                
         except Exception as e:
-            # Fallback if auto-save can't be initialized
+            # More detailed error reporting
             self.auto_save_manager = None
-            print(f"Warning: Could not initialize auto-save: {e}")
+            error_msg = f"Failed to initialize auto-save: {str(e)}"
+            print(error_msg)
+            self.debug_log.emit(error_msg)
+            # Still continue without auto-save rather than failing completely
     
     def _set_connection_state(self, state: ConnectionState):
         """Update connection state and emit status signals"""
@@ -448,6 +465,9 @@ class AudioWorker(QThread):
         faster_whisper_args = self.processing_config['faster_whisper_args']
         decode_options = self.processing_config['decode_options']
         
+        # Set target interval for performance monitor
+        self.performance_monitor.target_interval = interval
+        
         n_bytes = interval * 16000 * 2  # 16kHz sample rate, 2 bytes per sample
         audio_buffer = RingBuffer((history_buffer_size // interval) + 1)
         previous_text = RingBuffer(history_buffer_size // interval)
@@ -455,9 +475,22 @@ class AudioWorker(QThread):
         consecutive_errors = 0
         max_consecutive_errors = 5
         
+        # Performance metrics update timer
+        last_metrics_update = time.time()
+        metrics_update_interval = 1.0  # Update metrics every second
+        
         # Main processing loop
         while not self.should_stop and self.ffmpeg_process.poll() is None:
             try:
+                # Update performance metrics periodically
+                current_time = time.time()
+                if current_time - last_metrics_update >= metrics_update_interval:
+                    self.performance_metrics.emit(self.performance_monitor.get_metrics_summary())
+                    last_metrics_update = current_time
+                
+                # Mark start of processing for performance monitoring
+                self.performance_monitor.start_processing()
+                
                 # Read audio from ffmpeg stream
                 in_bytes = self.ffmpeg_process.stdout.read(n_bytes)
                 if not in_bytes:
@@ -475,10 +508,15 @@ class AudioWorker(QThread):
                 consecutive_errors = 0  # Reset error counter on successful read
                 audio = np.frombuffer(in_bytes, np.int16).flatten().astype(np.float32) / 32768.0
                 
+                # Record audio timestamp for backlog tracking
+                self.performance_monitor.add_audio_timestamp(current_time)
+                
                 # Check for speech using VAD
                 if use_vad and hasattr(self, 'vad') and self.vad.no_speech(audio):
                     timestamp = datetime.now().strftime("%H:%M:%S")
                     self.transcript_ready.emit("", timestamp, "", "", "")
+                    # Record processing time for performance monitoring
+                    self.performance_monitor.end_processing(len(in_bytes))
                     continue
                     
                 audio_buffer.append(audio)
@@ -586,15 +624,29 @@ class AudioWorker(QThread):
                 
                 self.transcript_ready.emit(decoded_text, timestamp, decoded_language, original_text, translated_text)
                 
+                # Record processing time for performance monitoring
+                self.performance_monitor.end_processing(len(in_bytes))
+                
                 # Auto-save transcript if enabled
                 if self.auto_save_manager and decoded_text.strip():
                     try:
                         self.auto_save_manager.add_transcript_entry(
                             decoded_text, timestamp, decoded_language
                         )
+                        # Emit debug info about successful save (only occasionally to avoid spam)
+                        entry_count = len(self.auto_save_manager.transcript_entries)
+                        if entry_count % 10 == 1:  # Log every 10th entry
+                            self.debug_log.emit(f"Auto-saved {entry_count} transcript entries")
                     except Exception as e:
-                        # Don't fail transcription if auto-save fails
-                        print(f"Warning: Auto-save failed: {e}")
+                        # Don't fail transcription if auto-save fails, but provide better error info
+                        error_msg = f"Auto-save failed: {str(e)}"
+                        print(f"Warning: {error_msg}")
+                        self.debug_log.emit(error_msg)
+                elif self.auto_save_manager is None and decoded_text.strip():
+                    # Log when auto-save manager is missing but transcription is happening
+                    if not hasattr(self, '_auto_save_warning_logged'):
+                        self.debug_log.emit("Auto-save manager not initialized - transcripts will not be saved")
+                        self._auto_save_warning_logged = True
                 
             except Exception as e:
                 consecutive_errors += 1
@@ -847,35 +899,23 @@ class AudioWorker(QThread):
             except Exception as e:
                 print(f"Warning: Could not finalize auto-save session: {e}")
         
+        # Register processes with process manager
+        if self.ffmpeg_process:
+            self.process_manager.register_process(self.ffmpeg_process)
+        if self.streamlink_process:
+            self.process_manager.register_process(self.streamlink_process)
+            
+        # Clean up all processes using process manager
+        self.process_manager.cleanup_all(force_termination=True)
+        
+        # Clean up writer thread
         try:
-            # Close ffmpeg stdin to signal end of stream
-            if self.ffmpeg_process and self.ffmpeg_process.stdin:
-                try:
-                    self.ffmpeg_process.stdin.close()
-                except Exception:
-                    pass
-            # Join writer thread
             if self._writer_thread and self._writer_thread.is_alive():
                 self._writer_thread.join(timeout=1.0)
-        finally:
-            for proc in (self.ffmpeg_process, self.streamlink_process):
-                if not proc:
-                    continue
-                try:
-                    # Close any open pipes first
-                    for pipe_name in ("stdin", "stdout", "stderr"):
-                        try:
-                            pipe = getattr(proc, pipe_name, None)
-                            if pipe:
-                                pipe.close()
-                        except Exception:
-                            pass
-                    proc.kill()
-                    try:
-                        proc.wait(timeout=5)
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
-            self.ffmpeg_process = None
-            self.streamlink_process = None
+        except Exception as e:
+            pass
+            
+        # Clear process references
+        self.ffmpeg_process = None
+        self.streamlink_process = None
+        self._writer_thread = None

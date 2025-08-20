@@ -9,6 +9,7 @@ import sys
 import signal
 from datetime import datetime
 import subprocess
+import time
 
 import ffmpeg
 import numpy as np
@@ -27,6 +28,8 @@ from core.utils import (
 from core.logging_config import setup_logging, get_logger, TranscriptLogger
 from core.auto_save import create_auto_save_manager
 from core.config import AutoSaveConfig
+from core.performance_monitor import PerformanceMonitor
+from core.process_manager import ProcessManager
 
 
 class RingBuffer:
@@ -240,6 +243,10 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
     language = processing_config['language']
     decode_options = processing_config['decode_options']
     
+    # Initialize performance monitor
+    performance_monitor = PerformanceMonitor()
+    performance_monitor.target_interval = interval
+    
     # Initialize buffers
     n_bytes = interval * SAMPLE_RATE * 2  # Factor 2 comes from reading the int16 stream as bytes
     audio_buffer = RingBuffer((history_buffer_size // interval) + 1)
@@ -248,7 +255,39 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
     consecutive_errors = 0
     max_consecutive_errors = 5
     
+    # Performance metrics update timer
+    last_metrics_log = time.time()
+    metrics_log_interval = 10.0  # Log metrics every 10 seconds
+    
     while ffmpeg_process.poll() is None:
+        # Mark start of processing for performance monitoring
+        performance_monitor.start_processing()
+        
+        # Log performance metrics periodically
+        current_time = time.time()
+        if current_time - last_metrics_log >= metrics_log_interval:
+            metrics = performance_monitor.get_metrics_summary()
+            # Format time values
+            current_delay = metrics['current_delay']
+            avg_processing_time = metrics['average_processing_time']
+            
+            # Format as milliseconds if under 1 second, otherwise as seconds with 1 decimal
+            if current_delay < 1.0:
+                delay_str = f"{current_delay*1000:.0f}ms"
+            else:
+                delay_str = f"{current_delay:.1f}s"
+                
+            if avg_processing_time < 1.0:
+                processing_str = f"{avg_processing_time*1000:.0f}ms"
+            else:
+                processing_str = f"{avg_processing_time:.1f}s"
+            
+            logger.info(f"Performance - Overall: {metrics['performance_score']}%, "
+                       f"Delay: {delay_str}, "
+                       f"Processing: {processing_str}, "
+                       f"Queue: {metrics['queue_size']}")
+            last_metrics_log = current_time
+        
         # Read audio from ffmpeg stream
         in_bytes = ffmpeg_process.stdout.read(n_bytes)
         if not in_bytes:
@@ -263,8 +302,13 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
         consecutive_errors = 0  # Reset on successful read
         audio = np.frombuffer(in_bytes, np.int16).flatten().astype(np.float32) / 32768.0
         
+        # Record audio timestamp for backlog tracking
+        performance_monitor.add_audio_timestamp(current_time)
+        
         if vad_obj and vad_obj.no_speech(audio):
             transcript_logger.log_transcript(datetime.now().strftime("%H:%M:%S"), "", "")
+            # Record processing time for performance monitoring
+            performance_monitor.end_processing(len(in_bytes))
             continue
         audio_buffer.append(audio)
 
@@ -311,6 +355,9 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
             
         timestamp_str = datetime.now().strftime("%H:%M:%S")
         transcript_logger.log_transcript(timestamp_str, decoded_language, decoded_text)
+        
+        # Record processing time for performance monitoring
+        performance_monitor.end_processing(len(in_bytes))
         
         # Auto-save transcript if enabled
         if auto_save_manager and decoded_text.strip():
@@ -397,10 +444,21 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
     }
     
     # Main loop with auto-reconnection
+    process_manager = ProcessManager(timeout=5)  # 5 second timeout for cleanup
+    
     while not should_exit:
+        ffmpeg_process = None
+        streamlink_process = None
+        
         try:
             logger.info("Opening stream...")
             ffmpeg_process, streamlink_process = open_stream(url, direct_url, preferred_quality)
+            
+            # Register processes with process manager
+            if ffmpeg_process:
+                process_manager.register_process(ffmpeg_process)
+            if streamlink_process:
+                process_manager.register_process(streamlink_process)
             
             if reconnect_attempts > 0:
                 logger.info(f"Reconnected successfully after {reconnect_attempts} attempts")
@@ -413,29 +471,20 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
                 break  # Exit main loop if stream ends naturally
                 
             finally:
-                # Cleanup current connection
-                for proc in (ffmpeg_process, streamlink_process):
-                    if not proc:
-                        continue
-                    try:
-                        # Close any open pipes first
-                        for pipe_name in ("stdin", "stdout", "stderr"):
-                            try:
-                                pipe = getattr(proc, pipe_name, None)
-                                if pipe:
-                                    pipe.close()
-                            except Exception:
-                                pass
-                        proc.kill()
-                        try:
-                            proc.wait(timeout=5)
-                        except Exception:
-                            pass
-                    except Exception:
-                        pass
-                    
+                # Cleanup current connection using process manager
+                process_manager.cleanup_all(force_termination=True)
+                
         except Exception as e:
             logger.error(f"Connection error: {str(e)}", exc_info=True)
+            
+            # Register processes with process manager for cleanup
+            if ffmpeg_process:
+                process_manager.register_process(ffmpeg_process)
+            if streamlink_process:
+                process_manager.register_process(streamlink_process)
+                
+            # Cleanup processes
+            process_manager.cleanup_all(force_termination=True)
             
             if not auto_reconnect or should_exit:
                 break
@@ -457,6 +506,9 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
             except KeyboardInterrupt:
                 should_exit = True
                 break
+    
+    # Final cleanup
+    process_manager.cleanup_all(force_termination=True)
     
     # Finalize auto-save session
     if auto_save_manager:

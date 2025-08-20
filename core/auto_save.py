@@ -48,10 +48,16 @@ class AutoSaveManager:
     def _ensure_directory_exists(self, folder_path: str) -> None:
         """Create directory if it doesn't exist"""
         try:
-            Path(folder_path).mkdir(parents=True, exist_ok=True)
-            logger.debug(f"Ensured directory exists: {folder_path}")
-        except Exception as e:
+            # Convert relative paths to absolute paths
+            abs_path = Path(folder_path).resolve()
+            abs_path.mkdir(parents=True, exist_ok=True)
+            logger.debug(f"Ensured directory exists: {abs_path}")
+        except OSError as e:
+            # More specific error handling for permission/path issues
             logger.error(f"Failed to create directory {folder_path}: {e}")
+            raise OSError(f"Cannot create directory '{folder_path}': {e}") from e
+        except Exception as e:
+            logger.error(f"Unexpected error creating directory {folder_path}: {e}")
             raise
     
     def add_transcript_entry(self, text: str, timestamp: str, language: str = "", confidence: float = 0.0) -> None:
@@ -82,7 +88,7 @@ class AutoSaveManager:
         # Generate filename with session ID
         timestamp_str = datetime.now().strftime('%Y%m%d_%H%M%S')
         filename = f"transcript_{self.current_session_id}.{self.config.transcript_format}"
-        filepath = Path(self.config.transcript_folder) / filename
+        filepath = Path(self.config.transcript_folder).resolve() / filename
         
         try:
             if self.config.transcript_format == "txt":

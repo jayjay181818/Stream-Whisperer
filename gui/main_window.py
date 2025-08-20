@@ -9,10 +9,13 @@ from PySide6.QtWidgets import (
     QTextEdit, QLineEdit, QPushButton, QLabel, QStatusBar,
     QGroupBox, QComboBox, QSpinBox, QCheckBox, QProgressBar,
     QSplitter, QMessageBox, QTabWidget, QGridLayout, QSlider,
-    QSizePolicy, QSpacerItem, QFormLayout, QDialogButtonBox, QFrame
+    QSizePolicy, QSpacerItem, QFormLayout, QDialogButtonBox, QFrame,
+    QToolButton, QButtonGroup
 )
-from PySide6.QtCore import Qt, QSettings, QRect, QTimer
-from PySide6.QtGui import QFont, QShortcut, QKeySequence, QPainter, QColor
+from PySide6.QtCore import Qt, QSettings, QRect, QTimer, QPropertyAnimation, QEasingCurve, Signal
+from PySide6.QtGui import QFont, QShortcut, QKeySequence, QPainter, QColor, QTextCharFormat, QTextCursor
+import re
+import datetime
 
 
 class DetachableTranscriptWindow(QMainWindow):
@@ -55,8 +58,58 @@ class DetachableTranscriptWindow(QMainWindow):
         
         main_layout.addWidget(self.header_widget)
         
+        # Add search bar with slide animation
+        self.search_widget = QWidget()
+        self.search_widget.setMaximumHeight(0)  # Start collapsed
+        search_layout = QHBoxLayout(self.search_widget)
+        search_layout.setContentsMargins(5, 0, 5, 0)
+        
+        # Search input
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("🔍 Search transcripts...")
+        self.search_input.textChanged.connect(self.on_search_changed)
+        search_layout.addWidget(self.search_input)
+        
+        # Search controls
+        self.search_prev_btn = QPushButton("⬆")
+        self.search_prev_btn.setFixedSize(25, 25)
+        self.search_prev_btn.setToolTip("Previous match")
+        self.search_prev_btn.clicked.connect(self.search_previous)
+        search_layout.addWidget(self.search_prev_btn)
+        
+        self.search_next_btn = QPushButton("⬇")
+        self.search_next_btn.setFixedSize(25, 25)
+        self.search_next_btn.setToolTip("Next match")
+        self.search_next_btn.clicked.connect(self.search_next)
+        search_layout.addWidget(self.search_next_btn)
+        
+        self.search_results_label = QLabel("0/0")
+        self.search_results_label.setMinimumWidth(40)
+        search_layout.addWidget(self.search_results_label)
+        
+        self.search_toggle_btn = QPushButton("🔍")
+        self.search_toggle_btn.setFixedSize(25, 25)
+        self.search_toggle_btn.setToolTip("Toggle search")
+        self.search_toggle_btn.setCheckable(True)
+        self.search_toggle_btn.clicked.connect(self.toggle_search)
+        
+        # Add search animation
+        self.search_animation = QPropertyAnimation(self.search_widget, b"maximumHeight")
+        self.search_animation.setDuration(200)
+        self.search_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        
+        # Search state
+        self.search_matches = []
+        self.current_match_index = -1
+        self.is_search_visible = False
+        
+        main_layout.addWidget(self.search_widget)
+        
         # Add transparency controls below header
         controls_layout = QHBoxLayout()
+        
+        # Add search toggle to controls
+        controls_layout.addWidget(self.search_toggle_btn)
         
         # Transparency slider
         controls_layout.addWidget(QLabel("Transparency:"))
@@ -90,6 +143,25 @@ class DetachableTranscriptWindow(QMainWindow):
         # Enable HTML formatting for colored text
         self.transcript_display.setAcceptRichText(True)
         main_layout.addWidget(self.transcript_display)
+        
+        # Add scroll position indicator for detached window
+        self.scroll_indicator = QLabel("📌 Scroll paused - scroll to bottom to resume auto-scroll")
+        self.scroll_indicator.setObjectName("scroll_indicator_detached")
+        self.scroll_indicator.setStyleSheet("""
+            QLabel#scroll_indicator_detached {
+                background-color: rgba(255, 165, 0, 200);
+                color: black;
+                padding: 4px 8px;
+                border-radius: 3px;
+                font-weight: bold;
+                font-size: 10px;
+            }
+        """)
+        self.scroll_indicator.setVisible(False)
+        main_layout.addWidget(self.scroll_indicator)
+        
+        # Connect scroll bar to monitor scrolling
+        self.transcript_display.verticalScrollBar().valueChanged.connect(self._on_scroll_changed)
         
         # Initialize drag functionality
         self.drag_position = None
@@ -223,10 +295,39 @@ class DetachableTranscriptWindow(QMainWindow):
         # Always append text on a new line (all text is HTML formatted now)
         self.transcript_display.append(text)
         
-        # Auto-scroll to bottom
-        cursor = self.transcript_display.textCursor()
-        cursor.movePosition(cursor.MoveOperation.End)
-        self.transcript_display.setTextCursor(cursor)
+        # Smart auto-scroll - only scroll if user is already at bottom
+        self._smart_auto_scroll()
+    
+    def _should_auto_scroll(self):
+        """
+        Check if we should auto-scroll to bottom based on current scroll position.
+        Only auto-scroll if user is already at or near the bottom.
+        """
+        scrollbar = self.transcript_display.verticalScrollBar()
+        # Check if we're within 50 pixels of the bottom (allows for some tolerance)
+        max_value = scrollbar.maximum()
+        current_value = scrollbar.value()
+        return max_value - current_value <= 50
+    
+    def _smart_auto_scroll(self):
+        """
+        Intelligently auto-scroll to bottom only if user is already at bottom.
+        This prevents disrupting the user when they're reading earlier messages.
+        """
+        if self._should_auto_scroll():
+            cursor = self.transcript_display.textCursor()
+            cursor.movePosition(cursor.MoveOperation.End)
+            self.transcript_display.setTextCursor(cursor)
+            # Hide scroll indicator when auto-scrolling
+            if hasattr(self, 'scroll_indicator'):
+                self.scroll_indicator.setVisible(False)
+    
+    def _on_scroll_changed(self):
+        """Handle scroll position changes to show/hide scroll indicator"""
+        if hasattr(self, 'scroll_indicator'):
+            # Show indicator when user is not at bottom (auto-scroll is paused)
+            at_bottom = self._should_auto_scroll()
+            self.scroll_indicator.setVisible(not at_bottom)
         
     def clear_text(self):
         """Clear transcript display"""
@@ -235,6 +336,142 @@ class DetachableTranscriptWindow(QMainWindow):
     def set_transcript_text(self, text):
         """Set the complete transcript text"""
         self.transcript_display.setHtml(text)
+    
+    def toggle_search(self):
+        """Toggle search bar visibility with smooth animation"""
+        if self.is_search_visible:
+            # Hide search
+            self.search_animation.setStartValue(self.search_widget.maximumHeight())
+            self.search_animation.setEndValue(0)
+            self.search_animation.finished.connect(lambda: setattr(self.search_widget, 'maximumHeight', 0))
+            self.search_toggle_btn.setChecked(False)
+            self.is_search_visible = False
+            self.clear_search_highlighting()
+        else:
+            # Show search
+            self.search_animation.setStartValue(0)
+            self.search_animation.setEndValue(35)  # Height for search bar
+            self.search_widget.setMaximumHeight(16777215)  # Remove constraint temporarily
+            self.search_toggle_btn.setChecked(True)
+            self.is_search_visible = True
+            # Focus on search input after animation
+            self.search_animation.finished.connect(lambda: self.search_input.setFocus())
+            
+        self.search_animation.start()
+    
+    def on_search_changed(self, text):
+        """Handle search text changes"""
+        if not text:
+            self.clear_search_highlighting()
+            self.search_results_label.setText("0/0")
+            return
+            
+        self.search_matches = []
+        self.current_match_index = -1
+        
+        # Search in plain text to get accurate positions
+        plain_text = self.transcript_display.toPlainText()
+        pattern = re.escape(text)
+        
+        # Find all matches (case insensitive)
+        for match in re.finditer(pattern, plain_text, re.IGNORECASE):
+            self.search_matches.append((match.start(), match.end()))
+        
+        # Update UI
+        total_matches = len(self.search_matches)
+        if total_matches > 0:
+            self.current_match_index = 0
+            self.search_results_label.setText(f"1/{total_matches}")
+            self.highlight_search_matches(text)
+            self.scroll_to_current_match()
+        else:
+            self.search_results_label.setText("0/0")
+            self.clear_search_highlighting()
+    
+    def search_next(self):
+        """Navigate to next search match"""
+        if not self.search_matches:
+            return
+            
+        self.current_match_index = (self.current_match_index + 1) % len(self.search_matches)
+        self.search_results_label.setText(f"{self.current_match_index + 1}/{len(self.search_matches)}")
+        self.scroll_to_current_match()
+    
+    def search_previous(self):
+        """Navigate to previous search match"""
+        if not self.search_matches:
+            return
+            
+        self.current_match_index = (self.current_match_index - 1) % len(self.search_matches)
+        self.search_results_label.setText(f"{self.current_match_index + 1}/{len(self.search_matches)}")
+        self.scroll_to_current_match()
+    
+    def highlight_search_matches(self, search_text):
+        """Highlight all search matches in the transcript"""
+        if not search_text:
+            return
+            
+        cursor = self.transcript_display.textCursor()
+        cursor.setPosition(0)
+        
+        # Create highlight format
+        highlight_format = QTextCharFormat()
+        highlight_format.setBackground(QColor(255, 255, 0, 180))  # Yellow highlight
+        highlight_format.setForeground(QColor(0, 0, 0))  # Black text
+        
+        current_match_format = QTextCharFormat()
+        current_match_format.setBackground(QColor(255, 165, 0, 200))  # Orange for current
+        current_match_format.setForeground(QColor(0, 0, 0))
+        
+        # Clear previous highlighting
+        self.clear_search_highlighting()
+        
+        # Apply highlighting to all matches
+        for i, (start, end) in enumerate(self.search_matches):
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            
+            # Use different color for current match
+            if i == self.current_match_index:
+                cursor.setCharFormat(current_match_format)
+            else:
+                cursor.setCharFormat(highlight_format)
+    
+    def clear_search_highlighting(self):
+        """Clear all search highlighting"""
+        cursor = self.transcript_display.textCursor()
+        cursor.select(QTextCursor.SelectionType.Document)
+        
+        # Reset format to default
+        default_format = QTextCharFormat()
+        default_format.setBackground(QColor(0, 0, 0, 0))  # Transparent
+        default_format.setForeground(QColor(255, 255, 255))  # White text
+        cursor.setCharFormat(default_format)
+        
+        # Move cursor to beginning
+        cursor.setPosition(0)
+        self.transcript_display.setTextCursor(cursor)
+    
+    def scroll_to_current_match(self):
+        """Scroll to the current search match with smooth animation"""
+        if self.current_match_index < 0 or not self.search_matches:
+            return
+            
+        start, end = self.search_matches[self.current_match_index]
+        
+        # Move cursor to match
+        cursor = self.transcript_display.textCursor()
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        self.transcript_display.setTextCursor(cursor)
+        
+        # Ensure the match is visible
+        self.transcript_display.ensureCursorVisible()
+        
+        # Re-apply highlighting after cursor movement
+        search_text = self.search_input.text()
+        if search_text:
+            self.highlight_search_matches(search_text)
 
 
 from .audio_worker import AudioWorker
@@ -351,6 +588,102 @@ class MainWindow(QMainWindow):
         # Transcript display - dual system (main window + overlay)
         transcript_group = QGroupBox("Live Transcript")
         transcript_layout = QVBoxLayout(transcript_group)
+        
+        # Search and filter bar
+        search_filter_widget = QWidget()
+        search_filter_layout = QHBoxLayout(search_filter_widget)
+        search_filter_layout.setContentsMargins(0, 0, 0, 0)
+        
+        # Search controls
+        self.main_search_input = QLineEdit()
+        self.main_search_input.setPlaceholderText("🔍 Search transcripts...")
+        self.main_search_input.textChanged.connect(self.on_main_search_changed)
+        search_filter_layout.addWidget(self.main_search_input)
+        
+        self.main_search_prev_btn = QPushButton("⬆")
+        self.main_search_prev_btn.setFixedSize(30, 25)
+        self.main_search_prev_btn.setToolTip("Previous match (Shift+F3)")
+        self.main_search_prev_btn.clicked.connect(self.main_search_previous)
+        search_filter_layout.addWidget(self.main_search_prev_btn)
+        
+        self.main_search_next_btn = QPushButton("⬇")
+        self.main_search_next_btn.setFixedSize(30, 25)
+        self.main_search_next_btn.setToolTip("Next match (F3)")
+        self.main_search_next_btn.clicked.connect(self.main_search_next)
+        search_filter_layout.addWidget(self.main_search_next_btn)
+        
+        self.main_search_results_label = QLabel("0/0")
+        self.main_search_results_label.setMinimumWidth(50)
+        search_filter_layout.addWidget(self.main_search_results_label)
+        
+        # Filter controls
+        search_filter_layout.addWidget(QLabel("| Filter:"))
+        
+        self.time_filter_combo = QComboBox()
+        self.time_filter_combo.addItems([
+            "All Time", "Last 5min", "Last 10min", "Last 30min", "Last 1hr", "Last 2hr"
+        ])
+        self.time_filter_combo.setToolTip("Filter by time range")
+        self.time_filter_combo.currentTextChanged.connect(self.apply_filters)
+        search_filter_layout.addWidget(self.time_filter_combo)
+        
+        self.language_filter_combo = QComboBox()
+        self.language_filter_combo.addItems([
+            "All Languages", "English Only", "Non-English Only", "Detected Language"
+        ])
+        self.language_filter_combo.setToolTip("Filter by language")
+        self.language_filter_combo.currentTextChanged.connect(self.apply_filters)
+        search_filter_layout.addWidget(self.language_filter_combo)
+        
+        # Filter toggle
+        self.show_filters_btn = QPushButton("🔧")
+        self.show_filters_btn.setFixedSize(30, 25)
+        self.show_filters_btn.setToolTip("Toggle advanced filters")
+        self.show_filters_btn.setCheckable(True)
+        self.show_filters_btn.clicked.connect(self.toggle_advanced_filters)
+        search_filter_layout.addWidget(self.show_filters_btn)
+        
+        search_filter_layout.addStretch()
+        transcript_layout.addWidget(search_filter_widget)
+        
+        # Advanced filters (initially hidden)
+        self.advanced_filters_widget = QWidget()
+        self.advanced_filters_widget.setVisible(False)
+        advanced_layout = QHBoxLayout(self.advanced_filters_widget)
+        advanced_layout.setContentsMargins(20, 0, 0, 0)
+        
+        # Confidence filter
+        advanced_layout.addWidget(QLabel("Confidence:"))
+        self.confidence_filter_combo = QComboBox()
+        self.confidence_filter_combo.addItems([
+            "All", "High (>90%)", "Medium (>70%)", "Low (>50%)", "Very Low (>30%)"
+        ])
+        self.confidence_filter_combo.setToolTip("Filter by confidence level")
+        self.confidence_filter_combo.currentTextChanged.connect(self.apply_filters)
+        advanced_layout.addWidget(self.confidence_filter_combo)
+        
+        # Contains filter
+        advanced_layout.addWidget(QLabel("Contains:"))
+        self.contains_filter_input = QLineEdit()
+        self.contains_filter_input.setPlaceholderText("Keywords (comma separated)")
+        self.contains_filter_input.setMaximumWidth(200)
+        self.contains_filter_input.textChanged.connect(self.apply_filters)
+        advanced_layout.addWidget(self.contains_filter_input)
+        
+        # Clear filters button
+        self.clear_filters_btn = QPushButton("Clear Filters")
+        self.clear_filters_btn.clicked.connect(self.clear_all_filters)
+        advanced_layout.addWidget(self.clear_filters_btn)
+        
+        advanced_layout.addStretch()
+        transcript_layout.addWidget(self.advanced_filters_widget)
+        
+        # Initialize search state for main window
+        self.main_search_matches = []
+        self.main_current_match_index = -1
+        
+        # Initialize filtered entries list
+        self.filtered_transcript_entries = []
 
         # Create main window transcript display (used at 100% opacity)
         self.main_transcript_display = QTextEdit()
@@ -365,6 +698,25 @@ class MainWindow(QMainWindow):
         
         # For compatibility, use main display as primary transcript display
         self.transcript_display = self.main_transcript_display
+        
+        # Add scroll position indicator
+        self.scroll_indicator = QLabel("📌 Scroll paused - scroll to bottom to resume auto-scroll")
+        self.scroll_indicator.setObjectName("scroll_indicator")
+        self.scroll_indicator.setStyleSheet("""
+            QLabel#scroll_indicator {
+                background-color: rgba(255, 165, 0, 200);
+                color: black;
+                padding: 4px 8px;
+                border-radius: 3px;
+                font-weight: bold;
+                font-size: 10px;
+            }
+        """)
+        self.scroll_indicator.setVisible(False)
+        transcript_layout.addWidget(self.scroll_indicator)
+        
+        # Connect scroll bar to monitor scrolling
+        self.transcript_display.verticalScrollBar().valueChanged.connect(self._on_scroll_changed)
 
         # Export and transcript controls
         export_row = QHBoxLayout()
@@ -463,6 +815,38 @@ class MainWindow(QMainWindow):
         self.language_display_combo.currentTextChanged.connect(self.on_language_filter_changed)
 
         return panel
+    
+    def _should_auto_scroll(self, text_edit):
+        """
+        Check if we should auto-scroll to bottom based on current scroll position.
+        Only auto-scroll if user is already at or near the bottom.
+        """
+        scrollbar = text_edit.verticalScrollBar()
+        # Check if we're within 50 pixels of the bottom (allows for some tolerance)
+        # This prevents auto-scroll when user has manually scrolled up to read earlier messages
+        max_value = scrollbar.maximum()
+        current_value = scrollbar.value()
+        return max_value - current_value <= 50
+    
+    def _smart_auto_scroll(self, text_edit):
+        """
+        Intelligently auto-scroll to bottom only if user is already at bottom.
+        This prevents disrupting the user when they're reading earlier messages.
+        """
+        if self._should_auto_scroll(text_edit):
+            cursor = text_edit.textCursor()
+            cursor.movePosition(cursor.MoveOperation.End)
+            text_edit.setTextCursor(cursor)
+            # Hide scroll indicator when auto-scrolling
+            if hasattr(self, 'scroll_indicator'):
+                self.scroll_indicator.setVisible(False)
+    
+    def _on_scroll_changed(self):
+        """Handle scroll position changes to show/hide scroll indicator"""
+        if hasattr(self, 'scroll_indicator'):
+            # Show indicator when user is not at bottom (auto-scroll is paused)
+            at_bottom = self._should_auto_scroll(self.transcript_display)
+            self.scroll_indicator.setVisible(not at_bottom)
 
     def create_config_panel(self):
         """Create the configuration panel"""
@@ -827,6 +1211,59 @@ class MainWindow(QMainWindow):
         self.debug_log_view.setMinimumHeight(120)
         log_layout.addWidget(self.debug_log_view)
 
+        # Performance Metrics group
+        perf_group = QGroupBox("Performance Metrics")
+        perf_layout = QGridLayout(perf_group)
+        
+        # Current delay
+        perf_layout.addWidget(QLabel("Current Delay:"), 0, 0)
+        self.current_delay_label = QLabel("0.00s")
+        perf_layout.addWidget(self.current_delay_label, 0, 1)
+        
+        # Delay score
+        perf_layout.addWidget(QLabel("Delay Score:"), 0, 2)
+        self.delay_score_bar = QProgressBar()
+        self.delay_score_bar.setRange(0, 100)
+        self.delay_score_bar.setValue(100)
+        self.delay_score_bar.setFixedWidth(100)
+        self.delay_score_bar.setStyleSheet(
+            "QProgressBar::chunk { background-color: #4CAF50; }"
+            "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
+        )
+        perf_layout.addWidget(self.delay_score_bar, 0, 3)
+        
+        # Average processing time
+        perf_layout.addWidget(QLabel("Processing Time:"), 1, 0)
+        self.processing_time_label = QLabel("0.00s")
+        perf_layout.addWidget(self.processing_time_label, 1, 1)
+        
+        # Processing time score
+        perf_layout.addWidget(QLabel("Processing Score:"), 1, 2)
+        self.processing_score_bar = QProgressBar()
+        self.processing_score_bar.setRange(0, 100)
+        self.processing_score_bar.setValue(100)
+        self.processing_score_bar.setFixedWidth(100)
+        self.processing_score_bar.setStyleSheet(
+            "QProgressBar::chunk { background-color: #4CAF50; }"
+            "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
+        )
+        perf_layout.addWidget(self.processing_score_bar, 1, 3)
+        
+        # Overall performance
+        perf_layout.addWidget(QLabel("Overall Performance:"), 2, 0)
+        self.performance_score_label = QLabel("100%")
+        perf_layout.addWidget(self.performance_score_label, 2, 1)
+        
+        # Queue size
+        perf_layout.addWidget(QLabel("Queue Size:"), 3, 0)
+        self.queue_size_label = QLabel("0")
+        perf_layout.addWidget(self.queue_size_label, 3, 1)
+        
+        # Processing rate
+        perf_layout.addWidget(QLabel("Processing Rate:"), 4, 0)
+        self.processing_rate_label = QLabel("0.00 chunks/sec")
+        perf_layout.addWidget(self.processing_rate_label, 4, 1)
+
         # Add widgets to layout
         layout.addWidget(proxy_group)
         layout.addWidget(auth_group)
@@ -834,6 +1271,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.proxy_status_label)
         layout.addWidget(twitch_group)
         layout.addWidget(log_group)
+        layout.addWidget(perf_group)
         layout.addStretch()
 
         # Connect signals
@@ -854,6 +1292,41 @@ class MainWindow(QMainWindow):
         """Create status bar"""
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
+        
+        # Add performance metrics labels to status bar
+        self.status_delay_label = QLabel("Delay: 0ms")
+        self.status_processing_time_label = QLabel("Processing: 0ms")
+        self.status_queue_size_label = QLabel("Queue: 0")
+        self.status_processing_rate_label = QLabel("Rate: 0.00/sec")
+        
+        # Set fixed widths for consistent sizing (increased widths to accommodate larger values)
+        self.status_delay_label.setFixedWidth(100)
+        self.status_processing_time_label.setFixedWidth(120)
+        self.status_queue_size_label.setFixedWidth(80)
+        self.status_processing_rate_label.setFixedWidth(100)
+        
+        # Add metrics labels to status bar
+        self.status_bar.addPermanentWidget(self.status_delay_label)
+        self.status_bar.addPermanentWidget(self.status_processing_time_label)
+        self.status_bar.addPermanentWidget(self.status_queue_size_label)
+        self.status_bar.addPermanentWidget(self.status_processing_rate_label)
+        
+        # Add performance bar to status bar
+        self.performance_bar = QProgressBar()
+        self.performance_bar.setVisible(True)
+        self.performance_bar.setRange(0, 100)
+        self.performance_bar.setValue(100)
+        self.performance_bar.setFixedWidth(100)
+        self.performance_bar.setStyleSheet(
+            "QProgressBar::chunk { background-color: #4CAF50; }"
+            "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
+        )
+        self.performance_bar.setToolTip("Performance indicator: 100 = real-time, lower = falling behind")
+        
+        # Add performance bar to status bar
+        self.status_bar.addPermanentWidget(QLabel("Performance:"))
+        self.status_bar.addPermanentWidget(self.performance_bar)
+        
         self.status_bar.showMessage("Ready")
 
     def setup_model_manager(self):
@@ -908,6 +1381,20 @@ class MainWindow(QMainWindow):
         # Toggle minimal mode shortcut
         minimal_shortcut = QShortcut(QKeySequence("Ctrl+M"), self)
         minimal_shortcut.activated.connect(self.toggle_minimal_mode)
+        
+        # Search shortcuts
+        search_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
+        search_shortcut.activated.connect(self.focus_search)
+        
+        search_next_shortcut = QShortcut(QKeySequence("F3"), self)
+        search_next_shortcut.activated.connect(self.main_search_next)
+        
+        search_prev_shortcut = QShortcut(QKeySequence("Shift+F3"), self)
+        search_prev_shortcut.activated.connect(self.main_search_previous)
+        
+        # Clear filters shortcut
+        clear_filters_shortcut = QShortcut(QKeySequence("Ctrl+Shift+C"), self)
+        clear_filters_shortcut.activated.connect(self.clear_all_filters)
 
     def on_escape_pressed(self):
         """Handle escape key press"""
@@ -1089,6 +1576,7 @@ class MainWindow(QMainWindow):
             self.audio_worker.stream_status_changed.connect(self.on_status_changed)
             self.audio_worker.error_occurred.connect(self.on_error)
             self.audio_worker.model_loading_progress.connect(self.on_progress)
+            self.audio_worker.performance_metrics.connect(self.on_performance_metrics)
             
             # Connect auto-reconnection signals
             self.audio_worker.connection_lost.connect(self.on_connection_lost)
@@ -1126,8 +1614,16 @@ class MainWindow(QMainWindow):
                 
             # Store all entries (including those that might be filtered out)
             self.all_transcript_entries.append(entry)
+            # Add timestamp object for time filtering
+            entry['timestamp_obj'] = datetime.datetime.now()
             
-            # Check if this entry should be displayed based on current filters
+            # Update filtered entries if no active filters, or reapply all filters
+            if self._has_active_filters():
+                self.apply_filters()
+            else:
+                self.filtered_transcript_entries = self.all_transcript_entries.copy()
+            
+            # Check if this entry should be displayed based on current filters  
             if self._should_display_entry(entry):
                 display_text = self._format_display_text(entry)
                 
@@ -1146,11 +1642,9 @@ class MainWindow(QMainWindow):
                 'text': text
             })
 
-            # Auto-scroll to bottom (for main window when not detached)
+            # Smart auto-scroll to bottom (for main window when not detached)
             if not self.is_transcript_detached:
-                cursor = self.transcript_display.textCursor()
-                cursor.movePosition(cursor.MoveOperation.End)
-                self.transcript_display.setTextCursor(cursor)
+                self._smart_auto_scroll(self.transcript_display)
 
     def get_colored_text(self, text, language):
         """Apply color formatting to text based on language"""
@@ -1280,11 +1774,9 @@ class MainWindow(QMainWindow):
                 else:
                     self.transcript_display.append(colored_text)
         
-        # Auto-scroll to bottom
+        # Smart auto-scroll to bottom
         if not self.is_transcript_detached:
-            cursor = self.transcript_display.textCursor()
-            cursor.movePosition(cursor.MoveOperation.End)
-            self.transcript_display.setTextCursor(cursor)
+            self._smart_auto_scroll(self.transcript_display)
 
     def on_status_changed(self, status):
         """Handle status updates"""
@@ -1341,6 +1833,411 @@ class MainWindow(QMainWindow):
                            f"Failed to reconnect after multiple attempts:\n{error_msg}\n\n"
                            "You can try to reconnect manually using the 'Force Reconnect' button.")
     
+    def on_performance_metrics(self, metrics):
+        """Handle performance metrics updates"""
+        if hasattr(self, 'performance_bar'):
+            # Update performance bar (100 = real-time, lower = falling behind)
+            performance_score = metrics.get('performance_score', 100)
+            self.performance_bar.setValue(performance_score)
+            
+            # Update tooltip with detailed metrics
+            tooltip = (
+                f"Overall Performance: {performance_score}%\n"
+                f"Delay Score: {metrics.get('delay_score', 100)}%\n"
+                f"Processing Score: {metrics.get('processing_time_score', 100)}%\n"
+                f"Current Delay: {metrics.get('current_delay', 0):.2f}s\n"
+                f"Average Processing Time: {metrics.get('average_processing_time', 0):.2f}s\n"
+                f"Queue Size: {metrics.get('queue_size', 0)}\n"
+                f"Processing Rate: {metrics.get('processing_rate', 0):.2f} chunks/sec"
+            )
+            self.performance_bar.setToolTip(tooltip)
+            
+            # Change color based on performance
+            if performance_score >= 80:
+                # Green for good performance
+                self.performance_bar.setStyleSheet(
+                    "QProgressBar::chunk { background-color: #4CAF50; }"
+                    "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
+                )
+            elif performance_score >= 50:
+                # Yellow for moderate performance
+                self.performance_bar.setStyleSheet(
+                    "QProgressBar::chunk { background-color: #FFC107; }"
+                    "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
+                )
+            else:
+                # Red for poor performance
+                self.performance_bar.setStyleSheet(
+                    "QProgressBar::chunk { background-color: #F44336; }"
+                    "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
+                )
+            
+            # Update detailed metrics in Advanced tab if available
+            if hasattr(self, 'current_delay_label'):
+                delay = metrics.get('current_delay', 0)
+                # Format as milliseconds if under 1 second, otherwise as seconds with 1 decimal
+                if delay < 1.0:
+                    self.current_delay_label.setText(f"{delay*1000:.0f}ms")
+                else:
+                    self.current_delay_label.setText(f"{delay:.1f}s")
+            
+            if hasattr(self, 'processing_time_label'):
+                # Use direct processing time from metrics
+                processing_time = metrics.get('average_processing_time', 0)
+                # Format as milliseconds if under 1 second, otherwise as seconds with 1 decimal
+                if processing_time < 1.0:
+                    self.processing_time_label.setText(f"{processing_time*1000:.0f}ms")
+                else:
+                    self.processing_time_label.setText(f"{processing_time:.1f}s")
+            
+            if hasattr(self, 'queue_size_label'):
+                self.queue_size_label.setText(str(metrics.get('queue_size', 0)))
+                
+            if hasattr(self, 'processing_rate_label'):
+                self.processing_rate_label.setText(f"{metrics.get('processing_rate', 0):.2f} chunks/sec")
+                
+            if hasattr(self, 'performance_score_label'):
+                self.performance_score_label.setText(f"{performance_score}%")
+                
+            # Update delay score bar
+            if hasattr(self, 'delay_score_bar'):
+                delay_score = metrics.get('delay_score', 100)
+                self.delay_score_bar.setValue(delay_score)
+                # Change color based on delay score
+                if delay_score >= 80:
+                    self.delay_score_bar.setStyleSheet(
+                        "QProgressBar::chunk { background-color: #4CAF50; }"
+                        "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
+                    )
+                elif delay_score >= 50:
+                    self.delay_score_bar.setStyleSheet(
+                        "QProgressBar::chunk { background-color: #FFC107; }"
+                        "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
+                    )
+                else:
+                    self.delay_score_bar.setStyleSheet(
+                        "QProgressBar::chunk { background-color: #F44336; }"
+                        "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
+                    )
+                    
+            # Update processing time score bar
+            if hasattr(self, 'processing_score_bar'):
+                processing_score = metrics.get('processing_time_score', 100)
+                self.processing_score_bar.setValue(processing_score)
+                # Change color based on processing score
+                if processing_score >= 80:
+                    self.processing_score_bar.setStyleSheet(
+                        "QProgressBar::chunk { background-color: #4CAF50; }"
+                        "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
+                    )
+                elif processing_score >= 50:
+                    self.processing_score_bar.setStyleSheet(
+                        "QProgressBar::chunk { background-color: #FFC107; }"
+                        "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
+                    )
+                else:
+                    self.processing_score_bar.setStyleSheet(
+                        "QProgressBar::chunk { background-color: #F44336; }"
+                        "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
+                    )
+            
+            # Update status bar metrics labels
+            if hasattr(self, 'status_delay_label'):
+                delay = metrics.get('current_delay', 0)
+                # Format as milliseconds if under 1 second, otherwise as seconds with 1 decimal
+                if delay < 1.0:
+                    self.status_delay_label.setText(f"Delay: {delay*1000:.0f}ms")
+                else:
+                    self.status_delay_label.setText(f"Delay: {delay:.1f}s")
+                    
+            if hasattr(self, 'status_processing_time_label'):
+                # Use direct processing time from metrics
+                processing_time = metrics.get('average_processing_time', 0)
+                # Format as milliseconds if under 1 second, otherwise as seconds with 1 decimal
+                if processing_time < 1.0:
+                    self.status_processing_time_label.setText(f"Processing: {processing_time*1000:.0f}ms")
+                else:
+                    self.status_processing_time_label.setText(f"Processing: {processing_time:.1f}s")
+                    
+            if hasattr(self, 'status_queue_size_label'):
+                self.status_queue_size_label.setText(f"Queue: {metrics.get('queue_size', 0)}")
+                
+            if hasattr(self, 'status_processing_rate_label'):
+                self.status_processing_rate_label.setText(f"Rate: {metrics.get('processing_rate', 0):.2f}/sec")
+    
+    # Search and Filter Methods
+    def on_main_search_changed(self, text):
+        """Handle search text changes for main transcript"""
+        if not text:
+            self.clear_main_search_highlighting()
+            self.main_search_results_label.setText("0/0")
+            return
+            
+        self.main_search_matches = []
+        self.main_current_match_index = -1
+        
+        # Search in plain text to get accurate positions
+        plain_text = self.transcript_display.toPlainText()
+        pattern = re.escape(text)
+        
+        # Find all matches (case insensitive)
+        for match in re.finditer(pattern, plain_text, re.IGNORECASE):
+            self.main_search_matches.append((match.start(), match.end()))
+        
+        # Update UI
+        total_matches = len(self.main_search_matches)
+        if total_matches > 0:
+            self.main_current_match_index = 0
+            self.main_search_results_label.setText(f"1/{total_matches}")
+            self.highlight_main_search_matches(text)
+            self.scroll_to_main_match()
+        else:
+            self.main_search_results_label.setText("0/0")
+            self.clear_main_search_highlighting()
+    
+    def main_search_next(self):
+        """Navigate to next search match in main transcript"""
+        if not self.main_search_matches:
+            return
+            
+        self.main_current_match_index = (self.main_current_match_index + 1) % len(self.main_search_matches)
+        self.main_search_results_label.setText(f"{self.main_current_match_index + 1}/{len(self.main_search_matches)}")
+        self.scroll_to_main_match()
+    
+    def main_search_previous(self):
+        """Navigate to previous search match in main transcript"""
+        if not self.main_search_matches:
+            return
+            
+        self.main_current_match_index = (self.main_current_match_index - 1) % len(self.main_search_matches)
+        self.main_search_results_label.setText(f"{self.main_current_match_index + 1}/{len(self.main_search_matches)}")
+        self.scroll_to_main_match()
+    
+    def highlight_main_search_matches(self, search_text):
+        """Highlight all search matches in the main transcript"""
+        if not search_text:
+            return
+            
+        cursor = self.transcript_display.textCursor()
+        cursor.setPosition(0)
+        
+        # Create highlight format
+        highlight_format = QTextCharFormat()
+        highlight_format.setBackground(QColor(255, 255, 0, 180))  # Yellow highlight
+        highlight_format.setForeground(QColor(0, 0, 0))  # Black text
+        
+        current_match_format = QTextCharFormat()
+        current_match_format.setBackground(QColor(255, 165, 0, 200))  # Orange for current
+        current_match_format.setForeground(QColor(0, 0, 0))
+        
+        # Clear previous highlighting
+        self.clear_main_search_highlighting()
+        
+        # Apply highlighting to all matches
+        for i, (start, end) in enumerate(self.main_search_matches):
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            
+            # Use different color for current match
+            if i == self.main_current_match_index:
+                cursor.setCharFormat(current_match_format)
+            else:
+                cursor.setCharFormat(highlight_format)
+    
+    def clear_main_search_highlighting(self):
+        """Clear all search highlighting from main transcript"""
+        cursor = self.transcript_display.textCursor()
+        cursor.select(QTextCursor.SelectionType.Document)
+        
+        # Reset format to default
+        default_format = QTextCharFormat()
+        default_format.setBackground(QColor(0, 0, 0, 0))  # Transparent
+        default_format.setForeground(QColor(255, 255, 255))  # White text
+        cursor.setCharFormat(default_format)
+        
+        # Move cursor to beginning
+        cursor.setPosition(0)
+        self.transcript_display.setTextCursor(cursor)
+    
+    def scroll_to_main_match(self):
+        """Scroll to the current search match in main transcript"""
+        if self.main_current_match_index < 0 or not self.main_search_matches:
+            return
+            
+        start, end = self.main_search_matches[self.main_current_match_index]
+        
+        # Move cursor to match
+        cursor = self.transcript_display.textCursor()
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        self.transcript_display.setTextCursor(cursor)
+        
+        # Ensure the match is visible
+        self.transcript_display.ensureCursorVisible()
+        
+        # Re-apply highlighting after cursor movement
+        search_text = self.main_search_input.text()
+        if search_text:
+            self.highlight_main_search_matches(search_text)
+    
+    def toggle_advanced_filters(self):
+        """Toggle advanced filters visibility with smooth animation"""
+        if self.show_filters_btn.isChecked():
+            # Show advanced filters
+            self.advanced_filters_widget.setVisible(True)
+            # Add slide down animation
+            if not hasattr(self, 'filter_animation'):
+                self.filter_animation = QPropertyAnimation(self.advanced_filters_widget, b"maximumHeight")
+                self.filter_animation.setDuration(250)
+                self.filter_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+            
+            self.filter_animation.setStartValue(0)
+            self.filter_animation.setEndValue(50)
+            self.advanced_filters_widget.setMaximumHeight(16777215)
+            self.filter_animation.start()
+        else:
+            # Hide advanced filters
+            if hasattr(self, 'filter_animation'):
+                self.filter_animation.setStartValue(self.advanced_filters_widget.height())
+                self.filter_animation.setEndValue(0)
+                self.filter_animation.finished.connect(
+                    lambda: self.advanced_filters_widget.setVisible(False)
+                )
+                self.filter_animation.start()
+    
+    def apply_filters(self):
+        """Apply all active filters to transcript entries"""        
+        # Start with all entries
+        self.filtered_transcript_entries = self.all_transcript_entries.copy()
+        
+        # Time filter
+        time_filter = self.time_filter_combo.currentText()
+        if time_filter != "All Time":
+            minutes_map = {
+                "Last 5min": 5, "Last 10min": 10, "Last 30min": 30,
+                "Last 1hr": 60, "Last 2hr": 120
+            }
+            if time_filter in minutes_map:
+                cutoff_time = datetime.datetime.now() - datetime.timedelta(minutes=minutes_map[time_filter])
+                self.filtered_transcript_entries = [
+                    entry for entry in self.filtered_transcript_entries
+                    if entry.get('timestamp_obj', datetime.datetime.now()) >= cutoff_time
+                ]
+        
+        # Language filter
+        language_filter = self.language_filter_combo.currentText()
+        if language_filter != "All Languages":
+            if language_filter == "English Only":
+                self.filtered_transcript_entries = [
+                    entry for entry in self.filtered_transcript_entries
+                    if entry.get('language', 'en').startswith('en')
+                ]
+            elif language_filter == "Non-English Only":
+                self.filtered_transcript_entries = [
+                    entry for entry in self.filtered_transcript_entries
+                    if not entry.get('language', 'en').startswith('en')
+                ]
+        
+        # Confidence filter
+        confidence_filter = self.confidence_filter_combo.currentText()
+        if confidence_filter != "All":
+            confidence_thresholds = {
+                "High (>90%)": 0.9, "Medium (>70%)": 0.7,
+                "Low (>50%)": 0.5, "Very Low (>30%)": 0.3
+            }
+            if confidence_filter in confidence_thresholds:
+                threshold = confidence_thresholds[confidence_filter]
+                self.filtered_transcript_entries = [
+                    entry for entry in self.filtered_transcript_entries
+                    if entry.get('avg_logprob', 0) >= threshold
+                ]
+        
+        # Contains filter
+        contains_text = self.contains_filter_input.text().strip()
+        if contains_text:
+            keywords = [kw.strip().lower() for kw in contains_text.split(',') if kw.strip()]
+            if keywords:
+                self.filtered_transcript_entries = [
+                    entry for entry in self.filtered_transcript_entries
+                    if any(keyword in entry.get('text', '').lower() for keyword in keywords)
+                ]
+        
+        # Rebuild transcript display with filtered entries
+        self._rebuild_filtered_transcript_display()
+    
+    def _rebuild_filtered_transcript_display(self):
+        """Rebuild transcript display with filtered entries"""
+        self.transcript_display.clear()
+        
+        for entry in self.filtered_transcript_entries:
+            # Use existing coloring logic
+            if entry.get('is_english', True):
+                colored_text = f"<span style='color: white;'>[{entry.get('timestamp', '')}] {entry.get('text', '')}</span>"
+            else:
+                color = self._get_non_english_color()
+                colored_text = f"<span style='color: {color};'>[{entry.get('timestamp', '')}] {entry.get('text', '')}</span>"
+            
+            self.transcript_display.append(colored_text)
+        
+        # Maintain smart auto-scroll behavior
+        if self._should_auto_scroll(self.transcript_display):
+            self._smart_auto_scroll(self.transcript_display)
+    
+    def clear_all_filters(self):
+        """Clear all active filters"""
+        self.time_filter_combo.setCurrentText("All Time")
+        self.language_filter_combo.setCurrentText("All Languages")
+        self.confidence_filter_combo.setCurrentText("All")
+        self.contains_filter_input.clear()
+        self.main_search_input.clear()
+        
+        # Reset to show all entries
+        self.filtered_transcript_entries = self.all_transcript_entries.copy()
+        self._rebuild_filtered_transcript_display()
+    
+    def focus_search(self):
+        """Focus on the search input field"""
+        self.main_search_input.setFocus()
+        self.main_search_input.selectAll()
+    
+    def _get_non_english_color(self):
+        """Get color for non-English text based on UI selection"""
+        if hasattr(self, 'non_english_color_combo'):
+            color_name = self.non_english_color_combo.currentText()
+            color_map = {
+                "Default": "white",
+                "Green": "#4CAF50",
+                "Red": "#F44336", 
+                "Blue": "#2196F3",
+                "Yellow": "#FFEB3B",
+                "Cyan": "#00BCD4",
+                "Magenta": "#E91E63",
+                "Orange": "#FF9800",
+                "Purple": "#9C27B0"
+            }
+            return color_map.get(color_name, "white")
+        return "white"
+    
+    def _has_active_filters(self):
+        """Check if any filters are currently active"""
+        # Check if any UI filters are set
+        if (hasattr(self, 'time_filter_combo') and 
+            self.time_filter_combo.currentText() != "All Time"):
+            return True
+        if (hasattr(self, 'language_filter_combo') and 
+            self.language_filter_combo.currentText() != "All Languages"):
+            return True
+        if (hasattr(self, 'confidence_filter_combo') and 
+            self.confidence_filter_combo.currentText() != "All"):
+            return True
+        if (hasattr(self, 'contains_filter_input') and 
+            self.contains_filter_input.text().strip()):
+            return True
+        if (hasattr(self, 'main_search_input') and 
+            self.main_search_input.text().strip()):
+            return True
+        return False
+
     def on_reconnect_settings_changed(self):
         """Handle changes to reconnection settings"""
         # Update the worker settings if it's running
@@ -1387,11 +2284,33 @@ class MainWindow(QMainWindow):
             folder = self.transcript_folder_input.text().strip()
             if not folder:
                 self.transcript_folder_input.setText("./transcripts")
+            else:
+                # Test if the folder path is valid
+                try:
+                    from pathlib import Path
+                    test_path = Path(folder).resolve()
+                    # Try to create the directory to validate the path
+                    test_path.mkdir(parents=True, exist_ok=True)
+                except Exception as e:
+                    # Show warning but don't block the setting
+                    from PySide6.QtWidgets import QMessageBox
+                    QMessageBox.warning(self, "Auto-Save Path Warning", 
+                                      f"The transcript save path '{folder}' may not be valid:\n{str(e)}\n\nPlease check the path or use a different location.")
         
         if self.save_logs_check.isChecked():
             folder = self.log_folder_input.text().strip()
             if not folder:
                 self.log_folder_input.setText("./logs")
+            else:
+                # Test if the folder path is valid
+                try:
+                    from pathlib import Path
+                    test_path = Path(folder).resolve()
+                    test_path.mkdir(parents=True, exist_ok=True)
+                except Exception as e:
+                    from PySide6.QtWidgets import QMessageBox
+                    QMessageBox.warning(self, "Auto-Save Path Warning", 
+                                      f"The log save path '{folder}' may not be valid:\n{str(e)}\n\nPlease check the path or use a different location.")
         
         # Save settings
         self.save_settings()
@@ -1611,7 +2530,7 @@ class MainWindow(QMainWindow):
             style_path = os.path.join(current_dir, 'styles', 'dark_theme.qss')
 
             if os.path.exists(style_path):
-                with open(style_path, 'r') as f:
+                with open(style_path, 'r', encoding='utf-8') as f:
                     self.setStyleSheet(f.read())
                     
                 # Dark theme applied successfully

@@ -26,6 +26,16 @@ This is a Python command-line utility for real-time transcription and translatio
 - **test_gui.py**: Component testing script
 - **Audio Pipeline**: streamlink → ffmpeg → numpy audio processing → Whisper transcription → Qt signals → GUI display
 
+### New Core Components (v1.0.7+)
+
+- **core/config.py**: Type-safe configuration management using dataclasses with validation
+- **core/performance_monitor.py**: Real-time performance metrics and scoring system
+- **core/process_manager.py**: Robust process management with timeout handling
+- **core/stream_manager.py**: Stream connection management with proxy support
+- **core/auto_save.py**: Automatic transcript saving with crash recovery
+- **core/states.py**: Application state management and reconnection strategies
+- **core/utils.py**: Utility functions for device detection and platform optimization
+
 ### Key Dependencies
 
 - **streamlink**: Extracts stream URLs from various platforms (Twitch, etc.)
@@ -193,6 +203,9 @@ python quick_gui_test.py
 
 # Debug device detection issues
 python debug_device_detection.py
+
+# No formal test suite - testing is primarily manual/integration-based
+# Test results and validation are documented in TEST_RESULTS.md
 ```
 
 ### Installation and Setup
@@ -222,6 +235,28 @@ python quick_gui_test.py
 
 ## Core Implementation Details
 
+### Configuration Architecture (v1.0.7+)
+The `StreamConfig` class in `core/config.py` provides type-safe configuration management:
+- **Dataclass-based**: Uses Python dataclasses for type safety and validation
+- **Modular Configuration**: Separate config classes for model, audio, reconnection, etc.
+- **Validation**: Post-init validation with specific error messages
+- **Legacy Compatibility**: `to_dict()` and `from_dict()` methods for backward compatibility
+
+### Performance Monitoring (v1.0.7+)
+The `PerformanceMonitor` class in `core/performance_monitor.py` tracks real-time metrics:
+- **Delay Tracking**: Real-time transcription delay monitoring
+- **Processing Time**: Average processing time per audio chunk
+- **Queue Size**: Estimated backlog of pending audio chunks
+- **Score System**: 0-100 performance scoring with color-coded UI indicators
+- **Memory Efficient**: Rolling window of recent metrics to prevent memory growth
+
+### Process Management (v1.0.7+)
+The `ProcessManager` class in `core/process_manager.py` ensures robust cleanup:
+- **Graceful Shutdown**: SIGTERM followed by timeout
+- **Force Termination**: SIGKILL fallback for unresponsive processes
+- **Pipe Management**: Proper closure of stdin/stdout/stderr pipes
+- **Cross-Platform**: Consistent behavior across Windows and Unix-like systems
+
 ### RingBuffer Implementation
 The `RingBuffer` class in `translator.py:18-56` is crucial for preventing repetition loops:
 - Maintains circular buffer of audio chunks and text history
@@ -234,6 +269,14 @@ The `RingBuffer` class in `translator.py:18-56` is crucial for preventing repeti
 - **DetachableTranscriptWindow**: Overlay-capable window with transparency and always-on-top features
 - **ModelManager**: Handles Whisper model loading and switching between OpenAI/faster-whisper
 - **ExportManager**: Multi-format transcript export (TXT, SRT, JSON, CSV)
+- **Smart Auto-Scroll**: Intelligent scrolling that pauses when user scrolls up to read earlier messages
+
+### Stream Connection Management (v1.0.7+)
+The `StreamConnectionManager` class in `core/stream_manager.py` handles stream connectivity:
+- **Proxy Support**: Full HTTP/HTTPS/SOCKS4/SOCKS5 proxy configuration
+- **URL Sanitization**: Security-focused input validation to prevent command injection
+- **Quality Resolution**: Automatic quality detection via Streamlink API
+- **Resource Management**: Proper cleanup of streamlink and ffmpeg processes
 
 ### Cross-Platform Compatibility
 - **macOS**: Automatic compute type optimization (`int8` instead of `float16` for faster-whisper)
@@ -306,3 +349,19 @@ See `AUTO_RECONNECTION.md` for detailed configuration and usage information.
 2. **Testing**: Use `quick_gui_test.py` for rapid component testing
 3. **Debugging**: Use `debug_device_detection.py` for hardware issues
 4. **Running**: Prefer startup scripts (`start_gui.sh`, `start_gui.py`, `start_gui.bat`)
+
+## Latest Changes (v1.0.7)
+
+### Major New Features
+- **Smart Auto-Scroll**: Transcript display pauses auto-scroll when user scrolls up to read earlier messages
+- **Performance Monitoring**: Real-time metrics with delay, processing time, and performance scoring
+- **Enhanced Auto-Save**: Robust transcript saving with crash recovery and immediate saving
+- **Process Management**: Improved process cleanup with timeout handling and force termination
+
+### New Architecture Components
+- **core/ Module**: Modularized core functionality for better maintainability
+- **Type-Safe Configuration**: Dataclass-based configuration with validation
+- **Resource Management**: Centralized process and thread management
+- **Stream Connection**: Dedicated stream management with proxy support
+
+See `changelog/v1.0.7_CHANGELOG.MD` for complete details.
