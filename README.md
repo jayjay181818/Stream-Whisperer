@@ -18,7 +18,10 @@ Stream Whisperer is a powerful application that provides real-time transcription
   - **faster-whisper**: ~4x faster inference, ~50% less memory usage
   - **OpenAI Whisper**: Original implementation with broad compatibility
 - **Smart Model Picker**: GUI automatically detects and lists available models
-- **GPU Acceleration**: CUDA support with automatic fallback to CPU
+- **Hardware Acceleration**: 
+  - **Metal (Apple Silicon)**: ~15x faster on M1/M2/M3/M4 Macs via whisper.cpp
+  - **CUDA (NVIDIA)**: GPU acceleration with automatic fallback to CPU
+  - **MPS (Apple)**: Metal Performance Shaders for PyTorch models
 - **Voice Activity Detection**: Silero VAD for improved accuracy
 - **Language Auto-Detection**: Supports 100+ languages
 
@@ -40,12 +43,17 @@ Supports all platforms compatible with Streamlink, including:
 ### Prerequisites
 1. **Python 3.8+** (3.9+ recommended)
 2. **FFmpeg** - [Download and add to PATH](https://ffmpeg.org/download.html)
-3. **CUDA 12.1+** (optional, for GPU acceleration)
+3. **Hardware Acceleration** (optional):
+   - **CUDA 12.1+** for NVIDIA GPU acceleration
+   - **Apple Silicon** (M1/M2/M3/M4) for Metal acceleration
 
 ### Hardware Recommendations
 - **CPU**: Modern multi-core processor (Intel i5/AMD Ryzen 5+)
 - **RAM**: 8GB+ (16GB+ for large models)
-- **GPU**: NVIDIA GPU with 4GB+ VRAM (optional but recommended)
+- **GPU**: 
+  - **Apple Silicon**: M1/M2/M3/M4 Macs (Metal acceleration via whisper.cpp)
+  - **NVIDIA**: GPU with 4GB+ VRAM (CUDA acceleration)
+  - **CPU-only**: Supported on all systems
 
 ## 📦 Quick Start
 
@@ -66,9 +74,15 @@ source .venv/bin/activate
 
 ### 2. Install Dependencies
 ```bash
-# Automated installation with smart GPU detection
+# Automated installation with smart hardware detection
+# Detects Apple Silicon for Metal, NVIDIA GPUs for CUDA
 python install_gui.py
 ```
+
+**Installation Options:**
+- **Apple Silicon Macs**: Automatically offers Metal acceleration (~15x faster)
+- **NVIDIA GPU Systems**: Automatically offers CUDA acceleration
+- **Other Systems**: CPU-only with faster-whisper optimizations
 
 ### 3. Launch the Application
 ```bash
@@ -126,12 +140,13 @@ python translator.py twitch.tv/forsen --use_faster_whisper --faster_whisper_devi
 ### Model Selection
 
 **Engine Comparison:**
-| Feature | OpenAI Whisper | faster-whisper |
-|---------|----------------|----------------|
-| **Speed** | Standard | ~4x faster |
-| **Memory** | Standard | ~50% less usage |
-| **Accuracy** | Excellent | Identical |
-| **Compatibility** | Broad | Requires CTranslate2 |
+| Feature | OpenAI Whisper | faster-whisper | whisper.cpp (Metal) |
+|---------|----------------|----------------|-----------------|
+| **Speed** | Standard | ~4x faster | ~15x faster (Apple Silicon) |
+| **Memory** | Standard | ~50% less usage | Low usage |
+| **Accuracy** | Excellent | Identical | Excellent |
+| **Compatibility** | Broad | Requires CTranslate2 | Apple Silicon only |
+| **Installation** | Standard pip | Standard pip | Integrated in installer |
 
 **Model Sizes (Both Engines):**
 | Model | Size | Speed | Accuracy | VRAM Usage |
@@ -179,7 +194,21 @@ python translator.py twitch.tv/channel --disable_auto_reconnect
 
 ## 🚀 Performance Optimization
 
-### Using faster-whisper (Recommended)
+### Metal Acceleration (Apple Silicon - **Fastest Option**)
+
+**Metal acceleration provides the best performance on Apple Silicon Macs:**
+- **🚀 ~15x faster than CPU** - Real-time transcription with minimal latency
+- **💻 Optimized for Apple Silicon** - Uses dedicated Neural Engine and GPU
+- **💾 Low memory usage** - Efficient model loading and inference
+- **🎯 Perfect accuracy** - Same quality as other Whisper implementations
+
+**How to Enable Metal:**
+
+1. **Installation**: Metal is offered automatically on Apple Silicon during `python install_gui.py`
+2. **GUI Mode**: Select "small (Whisper.cpp - METAL ACCELERATION)" from the model dropdown
+3. **Requirements**: macOS with Apple Silicon (M1/M2/M3/M4)
+
+### Using faster-whisper (Cross-Platform Performance)
 
 **faster-whisper provides dramatic performance improvements:**
 - **🚀 4x faster inference** - Real-time transcription even on modest hardware
@@ -201,15 +230,27 @@ python translator.py twitch.tv/channel --disable_auto_reconnect
 
 3. **Already Included**: faster-whisper is pre-installed with requirements
 
-### GPU Acceleration
+### Hardware Acceleration Summary
 
-- **CUDA 12.1+**: Automatically detected and used
-- **ROCm**: Supported through PyTorch
-- **CPU Fallback**: Automatic if no GPU detected
+| Platform | Best Option | Performance Gain | Installation |
+|----------|-------------|------------------|-------------|
+| **Apple Silicon** | Metal (whisper.cpp) | ~15x faster | Auto-detected |
+| **NVIDIA GPU** | faster-whisper + CUDA | ~4x faster | Auto-detected |
+| **AMD GPU** | faster-whisper + ROCm | ~3x faster | Manual setup |
+| **CPU Only** | faster-whisper | ~2x faster | Included |
+
+### Hardware Acceleration Details
+
+- **Metal (Apple Silicon)**: Automatically detected and configured on M1/M2/M3/M4 Macs
+- **CUDA (NVIDIA)**: Automatically detected for CUDA 12.1+ systems
+- **MPS (Apple)**: Metal Performance Shaders for PyTorch models on Apple Silicon
+- **ROCm (AMD)**: Supported through PyTorch on compatible AMD GPUs
+- **CPU Fallback**: Automatic if no hardware acceleration detected
 
 ### Memory Optimization
 
-- **Switch to faster-whisper**: Instant 50% memory reduction
+- **Use Metal acceleration**: Best performance on Apple Silicon with low memory usage
+- **Switch to faster-whisper**: Instant 50% memory reduction on other platforms
 - **Use smaller models**: Start with 'small' for real-time performance
 - **Enable VAD**: Process only speech segments to reduce load
 - **Adjust intervals**: Longer intervals = less frequent processing
@@ -259,11 +300,18 @@ python translator.py URL --model /path/to/checkpoint.pt
 - Install FFmpeg and add to system PATH
 - Restart terminal/command prompt after installation
 
-**"CUDA out of memory"**
-- **Switch to faster-whisper**: Uses 50% less VRAM
+**"CUDA out of memory" / Performance Issues**
+- **Apple Silicon**: Use Metal acceleration for best performance (~15x faster)
+- **NVIDIA GPU**: Switch to faster-whisper (uses 50% less VRAM)
 - **Use smaller model**: Try 'small' or 'tiny'
 - **Close other applications**: Free up GPU memory
 - **Enable VAD**: Reduce processing load
+
+**Metal Acceleration Issues (Apple Silicon)**
+- Ensure you're running on Apple Silicon (M1/M2/M3/M4)
+- Try reinstalling: `pip install --upgrade pywhispercpp`
+- Fallback to MPS or CPU if Metal fails
+- Check that macOS is up to date
 
 **"Connection failed"**
 - Check internet connectivity

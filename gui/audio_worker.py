@@ -14,6 +14,7 @@ import urllib.error
 from PySide6.QtCore import QThread, Signal, QTimer
 import subprocess
 import numpy as np
+import ffmpeg
 
 # Import existing modules from parent directory
 import os
@@ -66,6 +67,7 @@ class AudioWorker(QThread):
     twitch_status_changed = Signal(str)  # twitch token usage/status updates
     debug_log = Signal(str)  # debug messages for Advanced tab
     performance_metrics = Signal(dict)  # performance metrics updates
+    device_changed = Signal(str)  # current device status
     
     def __init__(self, config):
         super().__init__()
@@ -128,10 +130,22 @@ class AudioWorker(QThread):
             else:
                 self.debug_log.emit("Auto-save is disabled in configuration")
                 
+        except (FileNotFoundError, PermissionError) as e:
+            self.auto_save_manager = None
+            error_msg = f"Failed to initialize auto-save - file system error: {str(e)}"
+            print(error_msg)
+            self.debug_log.emit(error_msg)
+            # Still continue without auto-save rather than failing completely
+        except ImportError as e:
+            self.auto_save_manager = None
+            error_msg = f"Failed to initialize auto-save - missing dependencies: {str(e)}"
+            print(error_msg)
+            self.debug_log.emit(error_msg)
+            # Still continue without auto-save rather than failing completely
         except Exception as e:
             # More detailed error reporting
             self.auto_save_manager = None
-            error_msg = f"Failed to initialize auto-save: {str(e)}"
+            error_msg = f"Failed to initialize auto-save - unexpected error: {str(e)}"
             print(error_msg)
             self.debug_log.emit(error_msg)
             # Still continue without auto-save rather than failing completely
@@ -183,8 +197,28 @@ class AudioWorker(QThread):
                 else:
                     break
                     
+            except (ConnectionError, TimeoutError) as e:
+                self.error_occurred.emit(f"Network connection error: {str(e)}")
+                if not self.auto_reconnect_enabled or not self._should_attempt_reconnection():
+                    break
+                self._attempt_reconnection()
+            except ffmpeg.Error as e:
+                self.error_occurred.emit(f"FFmpeg error: {str(e)}")
+                if not self.auto_reconnect_enabled or not self._should_attempt_reconnection():
+                    break
+                self._attempt_reconnection()
+            except subprocess.CalledProcessError as e:
+                self.error_occurred.emit(f"Subprocess error (exit code {e.returncode}): {str(e)}")
+                if not self.auto_reconnect_enabled or not self._should_attempt_reconnection():
+                    break
+                self._attempt_reconnection()
+            except (FileNotFoundError, PermissionError) as e:
+                self.error_occurred.emit(f"File system error: {str(e)}")
+                if not self.auto_reconnect_enabled or not self._should_attempt_reconnection():
+                    break
+                self._attempt_reconnection()
             except Exception as e:
-                self.error_occurred.emit(f"Fatal error: {str(e)}")
+                self.error_occurred.emit(f"Unexpected fatal error: {str(e)}")
                 if not self.auto_reconnect_enabled or not self._should_attempt_reconnection():
                     break
                 self._attempt_reconnection()
@@ -212,6 +246,7 @@ class AudioWorker(QThread):
             use_vad = self.config.get('use_vad', True)
             direct_url = self.config.get('direct_url', False)
             faster_whisper_args = self.config.get('faster_whisper_args')
+            whisper_cpp_args = self.config.get('whisper_cpp_args')
             
             # Store for processing loop
             self.processing_config = {
@@ -220,6 +255,7 @@ class AudioWorker(QThread):
                 'use_vad': use_vad,
                 'language': language,
                 'faster_whisper_args': faster_whisper_args,
+                'whisper_cpp_args': whisper_cpp_args,
                 'decode_options': {k: v for k, v in self.config.items() 
                                  if k in ['beam_size', 'best_of', 'task']}
             }
@@ -291,7 +327,13 @@ class AudioWorker(QThread):
                     # Determine device from config for faster-whisper
                     device_setting = self.config.get('device', 'auto')
                     if device_setting == 'auto':
+                        # faster-whisper doesn't support MPS, so prefer CUDA then CPU
                         device = "cuda" if torch.cuda.is_available() else "cpu"
+                    elif device_setting == 'mps':
+                        # faster-whisper doesn't support MPS, fallback to CPU
+                        self.stream_status_changed.emit("MPS not supported by Faster-Whisper; using CPU...")
+                        device = "cpu"
+                        self.device_changed.emit("cpu")
                     else:
                         device = device_setting
 
@@ -317,6 +359,7 @@ class AudioWorker(QThread):
                             self.model = WhisperModel(model_id, device=device, compute_type=compute_type)
                             self.stream_status_changed.emit(f"Loaded Faster-Whisper '{model_id}' on device: {device}")
                             self.current_device = device
+                            self.device_changed.emit(device)
                         except Exception:
                             # Graceful CPU fallback when CUDA/cuDNN libs are missing or initialization fails
                             if device == "cuda":
@@ -326,13 +369,88 @@ class AudioWorker(QThread):
                                     self.model = WhisperModel(model_id, device="cpu", compute_type=cpu_compute)
                                     self.current_device = "cpu"
                                     self.stream_status_changed.emit(f"Loaded Faster-Whisper '{model_id}' on device: cpu")
+                                    self.device_changed.emit("cpu")
                                 except Exception:
                                     # If even CPU path fails, fall back to standard Whisper
                                     faster_whisper_args = None
                             else:
                                 # If it wasn't a CUDA issue but loading still failed, fall back to standard Whisper
                                 faster_whisper_args = None
-                else:
+                elif whisper_cpp_args:
+                    # whisper.cpp implementation with Metal acceleration (macOS only)
+                    import sys
+                    whisper_cpp_success = False
+                    
+                    if sys.platform != 'darwin':
+                        self.stream_status_changed.emit("whisper.cpp with Metal acceleration only supported on macOS; falling back...")
+                    else:
+                        try:
+                            # Try pywhispercpp first (more reliable)
+                            try:
+                                from pywhispercpp.model import Model as WhisperCppModel
+                                model_name_cpp = whisper_cpp_args.get('model_name', model_name)
+                                use_gpu = whisper_cpp_args.get('use_gpu', True)
+                                
+                                # pywhispercpp uses n_threads parameter, GPU is automatically used if available
+                                n_threads = 4 if use_gpu else 8
+                                self.model = WhisperCppModel(model_name_cpp, n_threads=n_threads)
+                                self.current_device = "metal" if use_gpu else "cpu"
+                                self.stream_status_changed.emit(f"Loaded pywhispercpp '{model_name_cpp}' with Metal acceleration")
+                                self.device_changed.emit(self.current_device)
+                                whisper_cpp_success = True
+                                
+                            except ImportError:
+                                # Fallback to whispercpp if pywhispercpp not available
+                                import whispercpp
+                                model_name_cpp = whisper_cpp_args.get('model_name', model_name)
+                                use_gpu = whisper_cpp_args.get('use_gpu', True)
+                                
+                                try:
+                                    # Try different API patterns for different whisper.cpp packages
+                                    if hasattr(whispercpp.Whisper, 'from_pretrained'):
+                                        # Check if the from_pretrained method supports use_gpu parameter
+                                        import inspect
+                                        sig = inspect.signature(whispercpp.Whisper.from_pretrained)
+                                        if 'use_gpu' in sig.parameters:
+                                            self.model = whispercpp.Whisper.from_pretrained(model_name_cpp, use_gpu=use_gpu)
+                                        else:
+                                            # Fallback to simple loading without GPU parameter
+                                            self.model = whispercpp.Whisper.from_pretrained(model_name_cpp)
+                                            self.stream_status_changed.emit("Note: whisper.cpp GPU control not available, using default acceleration")
+                                    else:
+                                        # Try alternative constructor pattern
+                                        self.model = whispercpp.Whisper(model_name_cpp)
+                                    
+                                    self.current_device = "metal" if use_gpu else "cpu"
+                                    self.stream_status_changed.emit(f"Loaded whisper.cpp '{model_name_cpp}' with acceleration: {self.current_device}")
+                                    self.device_changed.emit(self.current_device)
+                                    whisper_cpp_success = True
+                                    
+                                except (TypeError, AttributeError) as e:
+                                    self.stream_status_changed.emit(f"whisper.cpp API incompatibility ({e}); falling back to standard Whisper...")
+                                except Exception as e:
+                                    if use_gpu:
+                                        try:
+                                            self.stream_status_changed.emit(f"Metal acceleration failed ({e}); trying whisper.cpp CPU...")
+                                            # Try CPU fallback with simpler API
+                                            self.model = whispercpp.Whisper.from_pretrained(model_name_cpp)
+                                            self.current_device = "cpu"
+                                            self.stream_status_changed.emit(f"Loaded whisper.cpp '{model_name_cpp}' on CPU")
+                                            self.device_changed.emit("cpu")
+                                            whisper_cpp_success = True
+                                        except Exception as e2:
+                                            self.stream_status_changed.emit(f"whisper.cpp CPU fallback failed ({e2}); falling back to standard Whisper...")
+                                    else:
+                                        self.stream_status_changed.emit(f"whisper.cpp failed ({e}); falling back to standard Whisper...")
+                        except ImportError as e:
+                            # Provide helpful installation guidance
+                            self.stream_status_changed.emit("whisper.cpp not available. To install: pip install pywhispercpp")
+                            self.stream_status_changed.emit("Note: pywhispercpp provides better Metal acceleration support. Falling back to MPS/CPU...")
+                    # If whisper.cpp failed, continue to standard Whisper fallback
+                    if not whisper_cpp_success:
+                        whisper_cpp_args = None
+                if not faster_whisper_args and not whisper_cpp_args:
+                    # Use standard OpenAI Whisper (if neither faster-whisper nor whisper.cpp are available/working)
                     import whisper
                     import torch
                     
@@ -358,20 +476,45 @@ class AudioWorker(QThread):
                         self.current_device = device
                         self.whisper_model_name = model_name
                         self.stream_status_changed.emit(f"Loaded Whisper model '{model_name}' on device: {device}")
+                        self.device_changed.emit(device)
                     except Exception as e:
                         if device == "mps":
-                            # Fallback to CPU seamlessly
-                            self.stream_status_changed.emit("MPS op unsupported; falling back to CPU for Whisper…")
-                            self.model = whisper.load_model(model_name, device="cpu")
-                            self.current_device = "cpu"
-                            self.whisper_model_name = model_name
-                            self.stream_status_changed.emit(f"Loaded Whisper model '{model_name}' on device: cpu")
+                            # Enhanced MPS fallback: try whisper.cpp Metal first, then CPU
+                            error_msg = str(e)
+                            if "_sparse_coo_tensor_with_dims_and_tensors" in error_msg or "SparseMPS" in error_msg:
+                                self.stream_status_changed.emit("MPS sparse tensor operations not supported in this PyTorch version; trying whisper.cpp Metal acceleration...")
+                            else:
+                                self.stream_status_changed.emit("MPS op unsupported; trying whisper.cpp Metal acceleration...")
+                            
+                            # Try whisper.cpp Metal as fallback for MPS failures
+                            whisper_cpp_fallback_attempted = False
+                            if sys.platform == 'darwin':
+                                try:
+                                    import whispercpp
+                                    self.model = whispercpp.Whisper.from_pretrained(model_name, use_gpu=True)
+                                    self.current_device = "metal"
+                                    self.stream_status_changed.emit(f"Fallback successful: loaded whisper.cpp '{model_name}' with Metal acceleration")
+                                    self.device_changed.emit("metal")
+                                    whisper_cpp_fallback_attempted = True
+                                except Exception as e2:
+                                    self.stream_status_changed.emit(f"whisper.cpp Metal fallback failed ({e2}); falling back to CPU...")
+                                except ImportError:
+                                    self.stream_status_changed.emit("whisper.cpp not available; falling back to CPU...")
+                            
+                            # If whisper.cpp Metal failed or unavailable, fall back to CPU
+                            if not whisper_cpp_fallback_attempted or self.current_device != "metal":
+                                self.model = whisper.load_model(model_name, device="cpu")
+                                self.current_device = "cpu"
+                                self.whisper_model_name = model_name
+                                self.stream_status_changed.emit(f"Loaded Whisper model '{model_name}' on device: cpu")
+                                self.device_changed.emit("cpu")
                         elif device == "cuda":
                             self.stream_status_changed.emit("CUDA initialization failed; falling back to CPU for Whisper…")
                             self.model = whisper.load_model(model_name, device="cpu")
                             self.current_device = "cpu"
                             self.whisper_model_name = model_name
                             self.stream_status_changed.emit(f"Loaded Whisper model '{model_name}' on device: cpu")
+                            self.device_changed.emit("cpu")
                         else:
                             raise
                 
@@ -422,11 +565,41 @@ class AudioWorker(QThread):
             
             return True
             
+        except (ConnectionError, TimeoutError) as e:
+            if self.is_reconnecting:
+                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts + 1} failed - network error: {str(e)}")
+            else:
+                self.error_occurred.emit(f"Network connection failed: {str(e)}")
+            return False
+        except ffmpeg.Error as e:
+            if self.is_reconnecting:
+                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts + 1} failed - FFmpeg error: {str(e)}")
+            else:
+                self.error_occurred.emit(f"FFmpeg connection failed: {str(e)}")
+            return False
+        except subprocess.CalledProcessError as e:
+            if self.is_reconnecting:
+                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts + 1} failed - subprocess error: {str(e)}")
+            else:
+                self.error_occurred.emit(f"Subprocess failed (exit code {e.returncode}): {str(e)}")
+            return False
+        except ImportError as e:
+            if self.is_reconnecting:
+                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts + 1} failed - missing dependencies: {str(e)}")
+            else:
+                self.error_occurred.emit(f"Connection failed - missing dependencies: {str(e)}")
+            return False
+        except (FileNotFoundError, PermissionError) as e:
+            if self.is_reconnecting:
+                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts + 1} failed - file system error: {str(e)}")
+            else:
+                self.error_occurred.emit(f"Connection failed - file system error: {str(e)}")
+            return False
         except Exception as e:
             if self.is_reconnecting:
-                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts + 1} failed: {str(e)}")
+                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts + 1} failed - unexpected error: {str(e)}")
             else:
-                self.error_occurred.emit(f"Connection failed: {str(e)}")
+                self.error_occurred.emit(f"Connection failed - unexpected error: {str(e)}")
             return False
 
     def _validate_twitch_token(self, token: str) -> bool:
@@ -463,6 +636,7 @@ class AudioWorker(QThread):
         use_vad = self.processing_config['use_vad']
         language = self.processing_config['language']
         faster_whisper_args = self.processing_config['faster_whisper_args']
+        whisper_cpp_args = self.processing_config['whisper_cpp_args']
         decode_options = self.processing_config['decode_options']
         
         # Set target interval for performance monitor
@@ -533,7 +707,7 @@ class AudioWorker(QThread):
                     self._rolling_audio = audio
 
                 # Process audio through model
-                # Use rolling window (history + current interval) for both paths
+                # Use rolling window (history + current interval) for all paths
                 input_audio = self._rolling_audio if history_buffer_size > 0 else audio
                 
                 if faster_whisper_args:
@@ -551,6 +725,122 @@ class AudioWorker(QThread):
                             
                     new_prefix = decoded_text
                     
+                elif whisper_cpp_args:
+                    # whisper.cpp transcription (pywhispercpp or whispercpp)
+                    try:
+                        # Check if this is pywhispercpp (returns list of segments)
+                        if hasattr(self.model, 'transcribe') and hasattr(self.model, 'auto_detect_language'):
+                            # pywhispercpp API
+                            current_task = decode_options.get('task', 'transcribe')
+                            print(f"🔍 DEBUG: Using pywhispercpp API for Metal transcription, task: {current_task}")
+                            
+                            # Handle task mode for pywhispercpp
+                            if current_task == 'translate':
+                                # For translate mode, we want English output
+                                segments = self.model.transcribe(input_audio, language='en')
+                            else:
+                                # For transcribe mode, auto-detect language
+                                segments = self.model.transcribe(input_audio)
+                            
+                            decoded_text = ""
+                            decoded_language = ""
+                            
+                            if segments:
+                                # Get language from first segment if available
+                                if hasattr(segments[0], 'language') and segments[0].language:
+                                    decoded_language = segments[0].language
+                                    print(f"🔍 DEBUG: pywhispercpp segment language: '{decoded_language}'")
+                                elif hasattr(segments[0], 'text') and current_task != 'translate':
+                                    # Only auto-detect for transcribe mode; translate mode should be 'en'
+                                    # Auto-detect language if not provided
+                                    detected_lang = self.model.auto_detect_language(input_audio)
+                                    print(f"🔍 DEBUG: pywhispercpp auto-detect returned: {detected_lang} (type: {type(detected_lang)})")
+                                    # Handle complex tuple return format: ((language, confidence), {all_languages})
+                                    if isinstance(detected_lang, (tuple, list)) and len(detected_lang) >= 1:
+                                        first_element = detected_lang[0]
+                                        if isinstance(first_element, (tuple, list)) and len(first_element) >= 1:
+                                            # Format: ((lang, confidence), {...})
+                                            decoded_language = str(first_element[0]) if first_element[0] else ""
+                                        else:
+                                            # Format: (lang, confidence)
+                                            decoded_language = str(first_element) if first_element else ""
+                                    else:
+                                        decoded_language = str(detected_lang) if detected_lang else ""
+                                    print(f"🔍 DEBUG: pywhispercpp processed language: '{decoded_language}'")
+                                elif current_task == 'translate':
+                                    # For translate mode, we need to detect original language but output is English
+                                    detected_lang = self.model.auto_detect_language(input_audio)
+                                    print(f"🔍 DEBUG: pywhispercpp translate mode auto-detect: {detected_lang}")
+                                    if isinstance(detected_lang, (tuple, list)) and len(detected_lang) >= 1:
+                                        first_element = detected_lang[0]
+                                        if isinstance(first_element, (tuple, list)) and len(first_element) >= 1:
+                                            decoded_language = str(first_element[0]) if first_element[0] else ""
+                                        else:
+                                            decoded_language = str(first_element) if first_element else ""
+                                    else:
+                                        decoded_language = str(detected_lang) if detected_lang else ""
+                                    print(f"🔍 DEBUG: pywhispercpp translate detected language: '{decoded_language}'")
+                                    
+                                # Combine all segment texts
+                                for segment in segments:
+                                    if hasattr(segment, 'text'):
+                                        decoded_text += segment.text
+                                    else:
+                                        decoded_text += str(segment)
+                                        
+                                # Clean up language code - ensure English is properly detected
+                                original_lang = decoded_language
+                                if decoded_language:
+                                    # Remove brackets and quotes first
+                                    decoded_language = decoded_language.strip('()[]"\'')
+                                    # Handle common English language codes and variants
+                                    if decoded_language.lower() in ['english', 'en', 'en-us', 'en-gb', 'en-au', 'en-ca']:
+                                        decoded_language = 'en'
+                                    else:
+                                        decoded_language = decoded_language.lower().strip()
+                                print(f"🔍 DEBUG: pywhispercpp normalized: '{original_lang}' → '{decoded_language}'")
+                            
+                            new_prefix = decoded_text
+                        else:
+                            # Standard whispercpp API (returns dict)
+                            current_task = decode_options.get('task', 'transcribe')
+                            print(f"🔍 DEBUG: Using standard whispercpp API for Metal transcription, task: {current_task}")
+                            
+                            # Handle task mode for standard whispercpp
+                            if current_task == 'translate':
+                                # For translate mode, we want English output but need to detect original language
+                                # First detect the language
+                                detect_result = self.model.transcribe(input_audio)
+                                original_language = detect_result.get("language", "")
+                                # Then transcribe with translation to English
+                                result = self.model.transcribe(input_audio, language='en')
+                                decoded_text = result.get("text", "")
+                                decoded_language = original_language  # Store the detected original language
+                                print(f"🔍 DEBUG: whispercpp translate mode - original: '{original_language}', translated text: '{decoded_text[:50]}...'")
+                            else:
+                                # For transcribe mode, just transcribe in original language
+                                result = self.model.transcribe(input_audio)
+                                decoded_text = result.get("text", "")
+                                decoded_language = result.get("language", "")
+                                print(f"🔍 DEBUG: whispercpp transcribe mode - text: '{decoded_text[:50]}...', language: '{decoded_language}'")
+                            
+                            # Clean up language code - ensure English is properly detected
+                            original_lang = decoded_language
+                            if decoded_language:
+                                # Remove brackets first
+                                decoded_language = decoded_language.strip('()[]')
+                                # Handle common English language codes and variants
+                                if decoded_language.lower() in ['english', 'en', 'en-us', 'en-gb', 'en-au', 'en-ca']:
+                                    decoded_language = 'en'
+                                else:
+                                    decoded_language = decoded_language.lower().strip()
+                            print(f"🔍 DEBUG: whispercpp normalized: '{original_lang}' → '{decoded_language}'")
+                            
+                            new_prefix = decoded_text
+                    except Exception as e:
+                        # If whisper.cpp fails, could attempt fallback but for now just re-raise
+                        raise RuntimeError(f"whisper.cpp transcription failed: {e}")
+                    
                 else:
                     try:
                         result = self.model.transcribe(
@@ -560,34 +850,99 @@ class AudioWorker(QThread):
                             without_timestamps=True,
                             **decode_options
                         )
-                    except Exception:
-                        # Auto-fallback at runtime: if on MPS and hit unsupported op, reload on CPU and retry once
-                        if self.current_device == "mps":
-                            self.stream_status_changed.emit("Encountered MPS op error; switching Whisper to CPU…")
-                            import whisper as _whisper
-                            reload_name = self.whisper_model_name or self.config.get('model', 'small')
-                            self.model = _whisper.load_model(reload_name, device="cpu")
-                            self.current_device = "cpu"
-                            result = self.model.transcribe(
-                                input_audio,
-                                prefix="".join(previous_text.get_all()),
-                                language=language,
-                                without_timestamps=True,
-                                **decode_options
-                            )
+                    except Exception as e:
+                        # Auto-fallback at runtime: if on MPS and hit unsupported op, try whisper.cpp Metal then CPU
+                        error_msg = str(e)
+                        if (self.current_device == "mps" and 
+                            ("MPS" in error_msg or "sparse" in error_msg or 
+                             "aten::" in error_msg or "NotImplementedError" in str(type(e).__name__))):
+                            
+                            # Try whisper.cpp Metal fallback first
+                            whisper_cpp_fallback_successful = False
+                            if sys.platform == 'darwin':
+                                try:
+                                    import whispercpp
+                                    self.stream_status_changed.emit("Encountered MPS op error; switching to whisper.cpp Metal acceleration…")
+                                    self.model = whispercpp.Whisper.from_pretrained(self.whisper_model_name or self.config.get('model', 'small'), use_gpu=True)
+                                    self.current_device = "metal"
+                                    self.device_changed.emit("metal")
+                                    
+                                    # Retry transcription with whisper.cpp
+                                    result = self.model.transcribe(input_audio)
+                                    decoded_text = result.get("text", "")
+                                    raw_language = result.get("language", "")
+                                    
+                                    # Normalize language code for Metal fallback
+                                    if raw_language:
+                                        # Remove brackets first
+                                        clean_lang = raw_language.strip('()[]')
+                                        if clean_lang.lower() in ['english', 'en', 'en-us', 'en-gb', 'en-au', 'en-ca']:
+                                            decoded_language = 'en'
+                                        else:
+                                            decoded_language = clean_lang.lower().strip()
+                                    else:
+                                        decoded_language = ""
+                                    
+                                    new_prefix = decoded_text
+                                    whisper_cpp_fallback_successful = True
+                                    self.stream_status_changed.emit("Successfully switched to whisper.cpp Metal acceleration")
+                                except Exception as e2:
+                                    self.stream_status_changed.emit(f"whisper.cpp Metal fallback failed ({e2}); switching to CPU…")
+                                except ImportError:
+                                    self.stream_status_changed.emit("whisper.cpp not available; switching to CPU…")
+                            
+                            # If whisper.cpp Metal failed, fall back to CPU
+                            if not whisper_cpp_fallback_successful:
+                                self.stream_status_changed.emit("Switching Whisper to CPU…")
+                                import whisper as _whisper
+                                reload_name = self.whisper_model_name or self.config.get('model', 'small')
+                                self.model = _whisper.load_model(reload_name, device="cpu")
+                                self.current_device = "cpu"
+                                self.device_changed.emit("cpu")
+                                result = self.model.transcribe(
+                                    input_audio,
+                                    prefix="".join(previous_text.get_all()),
+                                    language=language,
+                                    without_timestamps=True,
+                                    **decode_options
+                                )
                         else:
                             raise
                     
-                    decoded_language = "" if language else result.get("language", "")
-                    decoded_text = result.get("text", "")
-                    new_prefix = ""
-                    clear_buffers = False
-                    
-                    for segment in result["segments"]:
-                        if segment["temperature"] < 0.5 and segment["no_speech_prob"] < 0.6:
-                            new_prefix += segment["text"]
+                    # Handle result format differences between standard Whisper and whisper.cpp
+                    if self.current_device == "metal":  # whisper.cpp result format
+                        print(f"🔍 DEBUG: Processing Metal device result format")
+                        raw_language = "" if language else result.get("language", "")
+                        print(f"🔍 DEBUG: Metal raw_language: '{raw_language}', language param: '{language}'")
+                        
+                        # Normalize language code for Metal device
+                        if raw_language:
+                            # Remove brackets first
+                            clean_lang = raw_language.strip('()[]')
+                            if clean_lang.lower() in ['english', 'en', 'en-us', 'en-gb', 'en-au', 'en-ca']:
+                                decoded_language = 'en'
+                            else:
+                                decoded_language = clean_lang.lower().strip()
+                            print(f"🔍 DEBUG: Metal device normalized: '{raw_language}' → '{decoded_language}'")
                         else:
-                            clear_buffers = True
+                            decoded_language = ""
+                            print(f"🔍 DEBUG: Metal device - no language detected, setting to empty")
+                        
+                        decoded_text = result.get("text", "")
+                        new_prefix = decoded_text  # whisper.cpp doesn't support prefix conditioning
+                    else:  # Standard Whisper result format
+                        decoded_language = "" if language else result.get("language", "")
+                        decoded_text = result.get("text", "")
+                        new_prefix = ""
+                        clear_buffers = False
+                        
+                        # Only process segments if they exist (standard Whisper format)
+                        if "segments" in result:
+                            for segment in result["segments"]:
+                                if segment["temperature"] < 0.5 and segment["no_speech_prob"] < 0.6:
+                                    new_prefix += segment["text"]
+                                else:
+                                    clear_buffers = True
 
                 previous_text.append(new_prefix)
 
@@ -604,12 +959,43 @@ class AudioWorker(QThread):
                 
                 # Check if we need dual processing (translate mode + non-English detected + dual processing enabled)
                 current_task = decode_options.get('task', 'transcribe')
+                
+                # Ensure decoded_language is a string (handle tuple returns from some APIs)
+                if isinstance(decoded_language, (tuple, list)):
+                    decoded_language = str(decoded_language[0]) if decoded_language and decoded_language[0] else ""
+                elif decoded_language is not None:
+                    decoded_language = str(decoded_language)
+                else:
+                    decoded_language = ""
+                
+                # Apply comprehensive language normalization for GUI consistency
+                original_lang = decoded_language  # For debugging
+                print(f"🔍 DEBUG: Final normalization input: '{decoded_language}' (device: {self.current_device})")
+                if decoded_language:
+                    # Remove any extra formatting or brackets first
+                    decoded_language = decoded_language.strip('()[]')
+                    # Handle common English language codes and variants
+                    if decoded_language.lower() in ['english', 'en', 'en-us', 'en-gb', 'en-au', 'en-ca']:
+                        decoded_language = 'en'
+                    else:
+                        # Handle other common formatting issues
+                        decoded_language = decoded_language.lower().strip()
+                
+                # Debug logging to track language detection
+                if original_lang != decoded_language:
+                    print(f"🔍 DEBUG: Final normalized: '{original_lang}' → '{decoded_language}'")
+                    self.debug_log.emit(f"Language normalized: '{original_lang}' → '{decoded_language}'")
+                else:
+                    print(f"🔍 DEBUG: No normalization needed: '{decoded_language}'")
+                
                 needs_dual_processing = (
                     self.enable_dual_processing and 
                     current_task == 'translate' and 
                     decoded_language and 
                     decoded_language.lower() != 'en'
                 )
+                
+                print(f"🔍 DEBUG: Dual processing check - enabled: {self.enable_dual_processing}, task: {current_task}, language: '{decoded_language}', needs_dual: {needs_dual_processing}")
                 
                 if needs_dual_processing:
                     # We already have the translated text in decoded_text
@@ -618,10 +1004,14 @@ class AudioWorker(QThread):
                     # Now get the original text by transcribing (not translating)
                     try:
                         original_text = self._get_original_text(input_audio, decoded_language, faster_whisper_args, decode_options)
+                    except (ValueError, MemoryError) as e:
+                        self.debug_log.emit(f"Dual processing failed due to audio/memory error, using single result: {e}")
+                        original_text = ""
                     except Exception as e:
-                        self.debug_log.emit(f"Dual processing failed, using single result: {e}")
+                        self.debug_log.emit(f"Dual processing failed due to unexpected error, using single result: {e}")
                         original_text = ""
                 
+                print(f"🔍 DEBUG: About to emit transcript - text: '{decoded_text[:50]}...', language: '{decoded_language}', device: {self.current_device}")
                 self.transcript_ready.emit(decoded_text, timestamp, decoded_language, original_text, translated_text)
                 
                 # Record processing time for performance monitoring
@@ -637,9 +1027,17 @@ class AudioWorker(QThread):
                         entry_count = len(self.auto_save_manager.transcript_entries)
                         if entry_count % 10 == 1:  # Log every 10th entry
                             self.debug_log.emit(f"Auto-saved {entry_count} transcript entries")
+                    except (FileNotFoundError, PermissionError) as e:
+                        error_msg = f"Auto-save failed - file system error: {str(e)}"
+                        print(f"Warning: {error_msg}")
+                        self.debug_log.emit(error_msg)
+                    except OSError as e:
+                        error_msg = f"Auto-save failed - disk error: {str(e)}"
+                        print(f"Warning: {error_msg}")
+                        self.debug_log.emit(error_msg)
                     except Exception as e:
                         # Don't fail transcription if auto-save fails, but provide better error info
-                        error_msg = f"Auto-save failed: {str(e)}"
+                        error_msg = f"Auto-save failed - unexpected error: {str(e)}"
                         print(f"Warning: {error_msg}")
                         self.debug_log.emit(error_msg)
                 elif self.auto_save_manager is None and decoded_text.strip():
@@ -648,6 +1046,33 @@ class AudioWorker(QThread):
                         self.debug_log.emit("Auto-save manager not initialized - transcripts will not be saved")
                         self._auto_save_warning_logged = True
                 
+            except (ValueError, MemoryError) as e:
+                consecutive_errors += 1
+                if consecutive_errors >= max_consecutive_errors:
+                    self.connection_lost.emit()
+                    raise RuntimeError(f"Audio processing failed after {max_consecutive_errors} consecutive errors: {str(e)}")
+                else:
+                    self.stream_status_changed.emit(f"Audio processing error (attempt {consecutive_errors}/{max_consecutive_errors}): {str(e)}")
+                    time.sleep(0.5)  # Brief pause before retry
+                    continue
+            except (ConnectionError, TimeoutError, BrokenPipeError) as e:
+                consecutive_errors += 1
+                if consecutive_errors >= max_consecutive_errors:
+                    self.connection_lost.emit()
+                    raise RuntimeError(f"Network connection lost after {max_consecutive_errors} consecutive errors: {str(e)}")
+                else:
+                    self.stream_status_changed.emit(f"Network error (attempt {consecutive_errors}/{max_consecutive_errors}): {str(e)}")
+                    time.sleep(0.5)  # Brief pause before retry
+                    continue
+            except OSError as e:
+                consecutive_errors += 1
+                if consecutive_errors >= max_consecutive_errors:
+                    self.connection_lost.emit()
+                    raise RuntimeError(f"System I/O error after {max_consecutive_errors} consecutive errors: {str(e)}")
+                else:
+                    self.stream_status_changed.emit(f"I/O error (attempt {consecutive_errors}/{max_consecutive_errors}): {str(e)}")
+                    time.sleep(0.5)  # Brief pause before retry
+                    continue
             except Exception as e:
                 consecutive_errors += 1
                 if consecutive_errors >= max_consecutive_errors:
@@ -655,7 +1080,7 @@ class AudioWorker(QThread):
                     raise RuntimeError(f"Connection lost after {max_consecutive_errors} consecutive errors: {str(e)}")
                 else:
                     # Log the error but continue
-                    self.stream_status_changed.emit(f"Processing error (attempt {consecutive_errors}/{max_consecutive_errors}): {str(e)}")
+                    self.stream_status_changed.emit(f"Unexpected processing error (attempt {consecutive_errors}/{max_consecutive_errors}): {str(e)}")
                     time.sleep(0.5)  # Brief pause before retry
                     continue
     
@@ -741,8 +1166,12 @@ class AudioWorker(QThread):
         
         try:
             stream_options = session.streams(stream)
+        except (ConnectionError, TimeoutError) as e:
+            raise RuntimeError(f"Failed to get stream info - network error: {str(e)}") from e
+        except subprocess.CalledProcessError as e:
+            raise RuntimeError(f"Failed to get stream info - streamlink error (exit code {e.returncode}): {str(e)}") from e
         except Exception as e:
-            raise RuntimeError(f"Failed to get stream info: {str(e)}") from e
+            raise RuntimeError(f"Failed to get stream info - unexpected error: {str(e)}") from e
             
         if not stream_options:
             raise RuntimeError(f"No playable streams found on this URL: {stream}")
@@ -763,17 +1192,22 @@ class AudioWorker(QThread):
                         chunk = streamlink_proc.stdout.read(65536)
                         if not chunk:
                             break
-                        ffmpeg_proc.stdin.write(chunk)
-                    except (BrokenPipeError, OSError):
+                        # Check if ffmpeg stdin is still open before writing
+                        if ffmpeg_proc.stdin and not ffmpeg_proc.stdin.closed:
+                            ffmpeg_proc.stdin.write(chunk)
+                        else:
+                            break
+                    except (BrokenPipeError, OSError, ValueError):
+                        # Handle pipe errors and closed file errors gracefully
                         break
             finally:
                 try:
-                    if ffmpeg_proc.stdin:
+                    if ffmpeg_proc.stdin and not ffmpeg_proc.stdin.closed:
                         ffmpeg_proc.stdin.close()
                 except Exception:
                     pass
                 try:
-                    if streamlink_proc.stdout:
+                    if streamlink_proc.stdout and not streamlink_proc.stdout.closed:
                         streamlink_proc.stdout.close()
                 except Exception:
                     pass
@@ -820,7 +1254,11 @@ class AudioWorker(QThread):
             pass
 
         self.debug_log.emit(f"Launching Streamlink: {' '.join(cmd[:-1])} -O")
-        streamlink_process = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+        
+        # Suppress streamlink progress output to prevent console spam
+        import os
+        devnull = open(os.devnull, 'w')
+        streamlink_process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=devnull)
     
         try:
             ffmpeg_process = (
@@ -842,7 +1280,38 @@ class AudioWorker(QThread):
         transcribe_options = decode_options.copy()
         transcribe_options['task'] = 'transcribe'
         
-        if faster_whisper_args:
+        # Check if we're using whisper.cpp
+        whisper_cpp_args = self.processing_config.get('whisper_cpp_args')
+        
+        if whisper_cpp_args:
+            # Use whisper.cpp for transcription
+            try:
+                # For Metal/whisper.cpp, we need to call transcribe in transcribe mode
+                # to get the original language text (not translated)
+                print(f"🔍 DEBUG: Getting original text for Metal device, language: {detected_language}")
+                
+                # Check if this is pywhispercpp (returns list of segments)
+                if hasattr(self.model, 'transcribe') and hasattr(self.model, 'auto_detect_language'):
+                    # pywhispercpp API - call transcribe with language parameter to get original text
+                    segments = self.model.transcribe(input_audio, language=detected_language)
+                    original_text = ""
+                    if segments:
+                        for segment in segments:
+                            if hasattr(segment, 'text'):
+                                original_text += segment.text
+                            else:
+                                original_text += str(segment)
+                    print(f"🔍 DEBUG: pywhispercpp original text: '{original_text[:50]}...'")
+                else:
+                    # Standard whispercpp API - call transcribe with language to avoid translation
+                    result = self.model.transcribe(input_audio, language=detected_language)
+                    original_text = result.get("text", "")
+                    print(f"🔍 DEBUG: whispercpp original text: '{original_text[:50]}...'")
+            except Exception as e:
+                print(f"🔍 DEBUG: Metal original text failed: {e}")
+                # Fall back to empty if whisper.cpp fails
+                original_text = ""
+        elif faster_whisper_args:
             # Use faster-whisper for transcription
             segments, info = self.model.transcribe(
                 input_audio, language=detected_language, **transcribe_options
@@ -896,8 +1365,12 @@ class AudioWorker(QThread):
                 saved_file = self.auto_save_manager.finalize_session()
                 if saved_file:
                     self.stream_status_changed.emit(f"Transcript saved to: {saved_file}")
+            except (FileNotFoundError, PermissionError) as e:
+                print(f"Warning: Could not finalize auto-save session - file system error: {e}")
+            except OSError as e:
+                print(f"Warning: Could not finalize auto-save session - disk error: {e}")
             except Exception as e:
-                print(f"Warning: Could not finalize auto-save session: {e}")
+                print(f"Warning: Could not finalize auto-save session - unexpected error: {e}")
         
         # Register processes with process manager
         if self.ffmpeg_process:

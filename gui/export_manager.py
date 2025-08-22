@@ -40,6 +40,11 @@ class ExportManager(QObject):
             'name': 'JSON',
             'description': 'Structured data format'
         },
+        'jsonl': {
+            'extension': '.jsonl',
+            'name': 'JSON Lines',
+            'description': 'JSON Lines format - efficient for real-time logging'
+        },
         'csv': {
             'extension': '.csv',
             'name': 'CSV Spreadsheet',
@@ -93,6 +98,8 @@ class ExportManager(QObject):
                 self._export_srt(transcript_data, file_path)
             elif format_type == 'json':
                 self._export_json(transcript_data, file_path)
+            elif format_type == 'jsonl':
+                self._export_jsonl(transcript_data, file_path)
             elif format_type == 'csv':
                 self._export_csv(transcript_data, file_path)
             else:
@@ -127,6 +134,10 @@ class ExportManager(QObject):
             elif format_type == 'json':
                 with open(file_path, 'w', encoding='utf-8') as f:
                     json.dump([], f)  # Start with empty array
+            elif format_type == 'jsonl':
+                # For JSONL, we just create an empty file - no initialization needed
+                with open(file_path, 'w', encoding='utf-8') as f:
+                    pass  # Empty file ready for appending
                     
             return True
             
@@ -151,6 +162,8 @@ class ExportManager(QObject):
                 self._append_csv_entry(transcript_entry, self.real_time_file)
             elif self.real_time_format == 'json':
                 self._append_json_entry(transcript_entry, self.real_time_file)
+            elif self.real_time_format == 'jsonl':
+                self._append_jsonl_entry(transcript_entry, self.real_time_file)
             # SRT not suitable for real-time append due to numbering
                 
             return True
@@ -251,6 +264,20 @@ class ExportManager(QObject):
         with open(file_path, 'w', encoding='utf-8') as f:
             json.dump(export_data, f, indent=2, ensure_ascii=False)
     
+    def _export_jsonl(self, transcript_data, file_path):
+        """Export to JSON Lines format - each line is a separate JSON object"""
+        with open(file_path, 'w', encoding='utf-8') as f:
+            for entry in transcript_data:
+                # Add metadata to each entry for JSONL format
+                jsonl_entry = {
+                    'timestamp': entry.get('timestamp', ''),
+                    'language': entry.get('language', ''),
+                    'text': entry.get('text', '').strip(),
+                    'export_time': datetime.now().isoformat()
+                }
+                # Write each entry as a single line JSON object
+                f.write(json.dumps(jsonl_entry, ensure_ascii=False) + '\n')
+    
     def _export_csv(self, transcript_data, file_path):
         """Export to CSV format"""
         with open(file_path, 'w', newline='', encoding='utf-8') as f:
@@ -314,3 +341,23 @@ class ExportManager(QObject):
             # Fallback: create new structure
             with open(file_path, 'w', encoding='utf-8') as f:
                 json.dump([entry], f, indent=2, ensure_ascii=False)
+    
+    def _append_jsonl_entry(self, entry, file_path):
+        """Append single entry to JSON Lines file (efficient - just append one line)"""
+        try:
+            # Create the JSONL entry with metadata
+            jsonl_entry = {
+                'timestamp': entry.get('timestamp', ''),
+                'language': entry.get('language', ''),
+                'text': entry.get('text', '').strip(),
+                'export_time': datetime.now().isoformat()
+            }
+            
+            # Simply append as a new line - no need to read the entire file!
+            with open(file_path, 'a', encoding='utf-8') as f:
+                f.write(json.dumps(jsonl_entry, ensure_ascii=False) + '\n')
+                
+        except Exception as e:
+            # If file doesn't exist, create it
+            with open(file_path, 'w', encoding='utf-8') as f:
+                f.write(json.dumps(jsonl_entry, ensure_ascii=False) + '\n')

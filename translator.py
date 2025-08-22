@@ -190,6 +190,15 @@ def setup_models(model_name, faster_whisper_args=None, use_vad=True):
         try:
             model_obj = WhisperModel(model_identifier, device=device_resolved, compute_type=compute_type)
             logger.info(f"Loaded faster-whisper model '{model_identifier}' on device: {device}")
+        except ImportError as e:
+            logger.error(f"Failed to import faster-whisper dependencies: {e}")
+            raise
+        except (FileNotFoundError, OSError) as e:
+            logger.error(f"Model file not found or inaccessible: {e}")
+            raise
+        except MemoryError as e:
+            logger.error(f"Insufficient memory to load model: {e}")
+            raise
         except Exception as e:
             if device_resolved == 'cuda':
                 cpu_compute = get_faster_whisper_compute_type_for_device('cpu')
@@ -197,6 +206,7 @@ def setup_models(model_name, faster_whisper_args=None, use_vad=True):
                 model_obj = WhisperModel(model_identifier, device='cpu', compute_type=cpu_compute)
                 logger.info(f"Loaded faster-whisper model '{model_identifier}' on device: cpu")
             else:
+                logger.error(f"Unexpected error loading faster-whisper model: {e}")
                 raise
     else:
         import torch
@@ -205,12 +215,22 @@ def setup_models(model_name, faster_whisper_args=None, use_vad=True):
         try:
             model_obj = whisper.load_model(model_name, device=device)
             logger.info(f"Loaded Whisper model '{model_name}' on device: {device}")
+        except ImportError as e:
+            logger.error(f"Failed to import Whisper dependencies: {e}")
+            raise
+        except (FileNotFoundError, OSError) as e:
+            logger.error(f"Whisper model file not found or inaccessible: {e}")
+            raise
+        except MemoryError as e:
+            logger.error(f"Insufficient memory to load Whisper model: {e}")
+            raise
         except Exception as e:
             if device == 'cuda':
                 logger.warning("CUDA init failed for Whisper; retrying on CPU…")
                 model_obj = whisper.load_model(model_name, device='cpu')
                 logger.info(f"Loaded Whisper model '{model_name}' on device: cpu")
             else:
+                logger.error(f"Unexpected error loading Whisper model: {e}")
                 raise
     
     vad_obj = None
@@ -365,8 +385,12 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
                 auto_save_manager.add_transcript_entry(
                     decoded_text, timestamp_str, decoded_language.strip("()")
                 )
+            except (FileNotFoundError, PermissionError) as e:
+                logger.warning(f"Auto-save failed - file system error: {e}")
+            except OSError as e:
+                logger.warning(f"Auto-save failed - disk error: {e}")
             except Exception as e:
-                logger.warning(f"Auto-save failed: {e}")
+                logger.warning(f"Auto-save failed - unexpected error: {e}")
 
 
 def calculate_reconnection_delay(attempt, base_delay, exponential_backoff):
@@ -415,8 +439,12 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
             auto_save_manager = create_auto_save_manager(auto_save_config)
             auto_save_manager.start_new_session()
             logger.info(f"Auto-save enabled: transcripts will be saved to {transcript_folder}")
+        except (FileNotFoundError, PermissionError) as e:
+            logger.warning(f"Could not initialize auto-save - file system error: {e}")
+        except ImportError as e:
+            logger.warning(f"Could not initialize auto-save - missing dependencies: {e}")
         except Exception as e:
-            logger.warning(f"Could not initialize auto-save: {e}")
+            logger.warning(f"Could not initialize auto-save - unexpected error: {e}")
     else:
         logger.info("Auto-save disabled")
     
@@ -474,8 +502,88 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
                 # Cleanup current connection using process manager
                 process_manager.cleanup_all(force_termination=True)
                 
+        except ffmpeg.Error as e:
+            logger.error(f"FFmpeg error: {e.stderr.decode() if e.stderr else str(e)}")
+            
+            # Register processes with process manager for cleanup
+            if ffmpeg_process:
+                process_manager.register_process(ffmpeg_process)
+            if streamlink_process:
+                process_manager.register_process(streamlink_process)
+                
+            # Cleanup processes
+            process_manager.cleanup_all(force_termination=True)
+            
+            if not auto_reconnect or should_exit:
+                break
+                
+            if reconnect_attempts >= max_reconnect_attempts:
+                logger.warning(f"Maximum reconnection attempts ({max_reconnect_attempts}) reached. Exiting.")
+                break
+                
+            reconnect_attempts += 1
+        except (ConnectionError, TimeoutError) as e:
+            logger.error(f"Network connection error: {str(e)}")
+            
+            # Register processes with process manager for cleanup
+            if ffmpeg_process:
+                process_manager.register_process(ffmpeg_process)
+            if streamlink_process:
+                process_manager.register_process(streamlink_process)
+                
+            # Cleanup processes
+            process_manager.cleanup_all(force_termination=True)
+            
+            if not auto_reconnect or should_exit:
+                break
+                
+            if reconnect_attempts >= max_reconnect_attempts:
+                logger.warning(f"Maximum reconnection attempts ({max_reconnect_attempts}) reached. Exiting.")
+                break
+                
+            reconnect_attempts += 1
+        except subprocess.CalledProcessError as e:
+            logger.error(f"Subprocess error (exit code {e.returncode}): {str(e)}")
+            
+            # Register processes with process manager for cleanup
+            if ffmpeg_process:
+                process_manager.register_process(ffmpeg_process)
+            if streamlink_process:
+                process_manager.register_process(streamlink_process)
+                
+            # Cleanup processes
+            process_manager.cleanup_all(force_termination=True)
+            
+            if not auto_reconnect or should_exit:
+                break
+                
+            if reconnect_attempts >= max_reconnect_attempts:
+                logger.warning(f"Maximum reconnection attempts ({max_reconnect_attempts}) reached. Exiting.")
+                break
+                
+            reconnect_attempts += 1
+        except (FileNotFoundError, PermissionError) as e:
+            logger.error(f"File system error: {str(e)}")
+            
+            # Register processes with process manager for cleanup
+            if ffmpeg_process:
+                process_manager.register_process(ffmpeg_process)
+            if streamlink_process:
+                process_manager.register_process(streamlink_process)
+                
+            # Cleanup processes
+            process_manager.cleanup_all(force_termination=True)
+            
+            if not auto_reconnect or should_exit:
+                break
+                
+            if reconnect_attempts >= max_reconnect_attempts:
+                logger.warning(f"Maximum reconnection attempts ({max_reconnect_attempts}) reached. Exiting.")
+                break
+                
+            reconnect_attempts += 1
         except Exception as e:
-            logger.error(f"Connection error: {str(e)}", exc_info=True)
+            logger.error(f"Unexpected connection error: {str(e)}", exc_info=True)
             
             # Register processes with process manager for cleanup
             if ffmpeg_process:
@@ -516,8 +624,12 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
             saved_file = auto_save_manager.finalize_session()
             if saved_file:
                 logger.info(f"Transcript saved to: {saved_file}")
+        except (FileNotFoundError, PermissionError) as e:
+            logger.warning(f"Could not finalize auto-save session - file system error: {e}")
+        except OSError as e:
+            logger.warning(f"Could not finalize auto-save session - disk error: {e}")
         except Exception as e:
-            logger.warning(f"Could not finalize auto-save session: {e}")
+            logger.warning(f"Could not finalize auto-save session - unexpected error: {e}")
 
 
 def cli():

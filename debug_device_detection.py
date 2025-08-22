@@ -44,6 +44,21 @@ def check_cuda_in_gui_context():
         else:
             print("❌ CUDA not available")
             
+        # Test MPS on macOS
+        if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+            print(f"\n🔥 MPS Testing:")
+            print(f"   MPS available: True")
+            print(f"   MPS built: {torch.backends.mps.is_built()}")
+            
+            try:
+                test_tensor = torch.tensor([1.0]).to('mps')
+                print("✅ MPS tensor creation: SUCCESS")
+            except Exception as e:
+                print(f"❌ MPS tensor creation failed: {e}")
+        else:
+            print(f"\n🔥 MPS Testing:")
+            print(f"   MPS available: False")
+            
     except ImportError as e:
         print(f"❌ PyTorch import failed: {e}")
         return False
@@ -81,11 +96,18 @@ def simulate_gui_device_detection():
             print(f"✅ CUDA detected - options: {device_options}")
             print(f"   Default: {default_device}")
             print(f"   Tooltip: {tooltip_message}")
+        elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+            device_options = ["auto", "mps", "cpu"]
+            default_device = "auto"
+            tooltip_message = "Apple Metal Performance Shaders (MPS) detected - 'auto' will use MPS when available"
+            print(f"✅ MPS detected - options: {device_options}")
+            print(f"   Default: {default_device}")
+            print(f"   Tooltip: {tooltip_message}")
         else:
             device_options = ["cpu"]
             default_device = "cpu"
-            tooltip_message = "No CUDA GPU detected - using CPU only"
-            print(f"❌ CUDA not detected - options: {device_options}")
+            tooltip_message = "No GPU acceleration detected - using CPU only"
+            print(f"❌ No GPU detected - options: {device_options}")
             print(f"   Default: {default_device}")
             print(f"   Tooltip: {tooltip_message}")
             

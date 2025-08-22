@@ -962,14 +962,52 @@ class MainWindow(QMainWindow):
         # Detect available devices
         try:
             import torch
+            import sys
+            
+            # Check for whisper.cpp with Metal acceleration (macOS only)
+            whisper_cpp_available = False
+            if sys.platform == 'darwin':
+                try:
+                    # Try pywhispercpp first (more reliable)
+                    from pywhispercpp.model import Model
+                    whisper_cpp_available = True
+                except ImportError:
+                    # Fallback to whispercpp
+                    try:
+                        import importlib.util
+                        if importlib.util.find_spec('whispercpp') is not None:
+                            import whispercpp
+                            if hasattr(whispercpp, 'Whisper') and hasattr(whispercpp.Whisper, 'from_pretrained'):
+                                whisper_cpp_available = True
+                    except (ImportError, Exception):
+                        pass
+            
             if torch.cuda.is_available():
                 self.device_combo.addItems(["auto", "cuda", "cpu"])
                 self.device_combo.setCurrentText("auto")
                 device_label.setToolTip(f"CUDA GPU detected: {torch.cuda.get_device_name(0)} - 'auto' will use GPU when available")
+            elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+                # Always show metal option on macOS, regardless of whisper.cpp availability
+                if sys.platform == 'darwin':
+                    self.device_combo.addItems(["auto", "mps", "metal", "cpu"])
+                    if whisper_cpp_available:
+                        device_label.setToolTip("Apple MPS + whisper.cpp Metal available - 'auto' uses MPS, 'metal' forces whisper.cpp Metal acceleration")
+                    else:
+                        device_label.setToolTip("Apple MPS available + Metal option (will install whisper.cpp if selected) - 'auto' uses MPS, 'metal' attempts whisper.cpp Metal")
+                else:
+                    self.device_combo.addItems(["auto", "mps", "cpu"])
+                    device_label.setToolTip("Apple MPS detected - 'auto' will use MPS acceleration when available")
+                    self.device_combo.addItems(["auto", "mps", "cpu"])
+                    device_label.setToolTip("Apple Metal Performance Shaders (MPS) detected - 'auto' will use MPS when available")
+                self.device_combo.setCurrentText("auto")
+            elif whisper_cpp_available:
+                self.device_combo.addItems(["auto", "metal", "cpu"])
+                self.device_combo.setCurrentText("auto")
+                device_label.setToolTip("whisper.cpp with Metal acceleration available - 'auto' will use Metal when possible")
             else:
                 self.device_combo.addItems(["cpu"])
                 self.device_combo.setCurrentText("cpu")
-                device_label.setToolTip("No CUDA GPU detected - using CPU only")
+                device_label.setToolTip("No GPU acceleration detected - using CPU only")
         except ImportError:
             self.device_combo.addItems(["cpu"])
             self.device_combo.setCurrentText("cpu")
@@ -1294,18 +1332,21 @@ class MainWindow(QMainWindow):
         self.setStatusBar(self.status_bar)
         
         # Add performance metrics labels to status bar
+        self.status_device_label = QLabel("Device: —")
         self.status_delay_label = QLabel("Delay: 0ms")
         self.status_processing_time_label = QLabel("Processing: 0ms")
         self.status_queue_size_label = QLabel("Queue: 0")
         self.status_processing_rate_label = QLabel("Rate: 0.00/sec")
         
         # Set fixed widths for consistent sizing (increased widths to accommodate larger values)
+        self.status_device_label.setFixedWidth(120)
         self.status_delay_label.setFixedWidth(100)
         self.status_processing_time_label.setFixedWidth(120)
         self.status_queue_size_label.setFixedWidth(80)
         self.status_processing_rate_label.setFixedWidth(100)
         
         # Add metrics labels to status bar
+        self.status_bar.addPermanentWidget(self.status_device_label)
         self.status_bar.addPermanentWidget(self.status_delay_label)
         self.status_bar.addPermanentWidget(self.status_processing_time_label)
         self.status_bar.addPermanentWidget(self.status_queue_size_label)
@@ -1436,9 +1477,12 @@ class MainWindow(QMainWindow):
         # Parse model selection
         model_text = self.model_combo.currentText()
         model_name, model_type = self.model_manager.parse_model_selection(model_text)
+        
+        # Get device selection for Metal handling
+        selected_device = self.device_combo.currentText() if hasattr(self, 'device_combo') else 'auto'
 
-        # Get model-specific config
-        model_config = self.model_manager.get_model_config(model_name, model_type)
+        # Get model-specific config (pass device for Metal handling)
+        model_config = self.model_manager.get_model_config(model_name, model_type, selected_device)
 
         config = {
             'url': self.url_input.text().strip(),
@@ -1577,6 +1621,7 @@ class MainWindow(QMainWindow):
             self.audio_worker.error_occurred.connect(self.on_error)
             self.audio_worker.model_loading_progress.connect(self.on_progress)
             self.audio_worker.performance_metrics.connect(self.on_performance_metrics)
+            self.audio_worker.device_changed.connect(self.on_device_changed)
             
             # Connect auto-reconnection signals
             self.audio_worker.connection_lost.connect(self.on_connection_lost)
@@ -1592,6 +1637,8 @@ class MainWindow(QMainWindow):
 
     def on_transcript_ready(self, text, timestamp, language, original_text="", translated_text=""):
         """Handle new transcript text"""
+        print(f"🔍 DEBUG: GUI on_transcript_ready - language: '{language}', text: '{text[:50]}...', task_mode: '{self.task_combo.currentText()}'")
+        
         if text.strip():  # Only add non-empty transcripts
             # Create transcript entry with current task mode
             task_mode = self.task_combo.currentText()
@@ -1648,15 +1695,21 @@ class MainWindow(QMainWindow):
 
     def get_colored_text(self, text, language):
         """Apply color formatting to text based on language"""
+        print(f"🔍 DEBUG: get_colored_text - language: '{language}', color_setting: '{self.non_english_color_combo.currentText()}'")
+        
         # Check if user wants default coloring (no special coloring)
         color_name = self.non_english_color_combo.currentText()
         if color_name == "Default":
+            print(f"🔍 DEBUG: Using default coloring (white) for all text")
             # Even for default, wrap in span to maintain consistent formatting
             return f'<span style="color: white;">{text}</span>'
 
         # If no language detected or English, return white text
         if not language or language.lower() == 'en':
+            print(f"🔍 DEBUG: Returning WHITE for language '{language}'")
             return f'<span style="color: white;">{text}</span>'
+        
+        print(f"🔍 DEBUG: Returning {color_name.upper()} for non-English language '{language}'")
 
         # Get selected color for non-English text
         color_map = {
@@ -1717,8 +1770,10 @@ class MainWindow(QMainWindow):
         # Get display mode
         display_mode = self.language_display_combo.currentText()
         
-        # Base format with timestamp and language
-        lang_tag = f"({language}) " if language else ""
+        # Clean language tag - only show if non-English and meaningful
+        lang_tag = ""
+        if language and language.lower() not in ['en', 'english', '']:
+            lang_tag = f"({language.upper()}) "
         
         if display_mode == "Both Languages" and entry_task_mode == 'translate' and language and language.lower() != 'en':
             # Show both original and translated as separate lines
@@ -1726,11 +1781,11 @@ class MainWindow(QMainWindow):
             if translated_text and original_non_english:
                 # If we have both original and translated text
                 original_line = f"[{timestamp}] {lang_tag}{original_non_english}"
-                translated_line = f"[{timestamp}] (EN) {translated_text if translated_text else original_text}"
+                translated_line = f"[{timestamp}] {translated_text if translated_text else original_text}"
                 return f"{original_line}<br>{translated_line}"
             else:
-                # For now, show what we have with indication that it's translated
-                return f"[{timestamp}] {lang_tag}→EN: {original_text}"
+                # For now, show what we have
+                return f"[{timestamp}] {original_text}"
                 
         elif display_mode == "Original Only" and entry_task_mode == 'translate':
             # Show only original language text (if we have it)
@@ -1738,15 +1793,12 @@ class MainWindow(QMainWindow):
             if original_non_english:
                 return f"[{timestamp}] {lang_tag}{original_non_english}"
             else:
-                # If we don't have original, show message indicating this
-                return f"[{timestamp}] {lang_tag}[Original not available] {original_text}"
+                # If we don't have original, show what we have
+                return f"[{timestamp}] {original_text}"
                 
         else:
-            # Default: Translated Only or standard display
-            if entry_task_mode == 'translate':
-                return f"[{timestamp}] {lang_tag}→EN: {original_text}"
-            else:
-                return f"[{timestamp}] {lang_tag}{original_text}"
+            # Default: Clean display without extra annotations
+            return f"[{timestamp}] {original_text}"
 
     def on_language_filter_changed(self):
         """Handle changes to language filter settings"""
@@ -1964,6 +2016,20 @@ class MainWindow(QMainWindow):
                 
             if hasattr(self, 'status_processing_rate_label'):
                 self.status_processing_rate_label.setText(f"Rate: {metrics.get('processing_rate', 0):.2f}/sec")
+    
+    def on_device_changed(self, device):
+        """Handle device status updates from audio worker"""
+        if hasattr(self, 'status_device_label'):
+            # Format device display with appropriate icon
+            device_display = device.upper()
+            if device == 'cuda':
+                device_display = "🎮 CUDA"
+            elif device == 'mps':
+                device_display = "⚡ MPS"
+            elif device == 'cpu':
+                device_display = "🖥️ CPU"
+            
+            self.status_device_label.setText(f"Device: {device_display}")
     
     # Search and Filter Methods
     def on_main_search_changed(self, text):
@@ -2326,6 +2392,15 @@ class MainWindow(QMainWindow):
         self.transcript_data.clear()
         # Clear all entries storage
         self.all_transcript_entries.clear()
+        # Clear filtered entries
+        self.filtered_transcript_entries.clear()
+        # Clear search state
+        if hasattr(self, 'main_search_matches'):
+            self.main_search_matches.clear()
+            self.main_current_match_index = -1
+        
+        # Emit debug message to confirm clear
+        print("🗑️ Transcript cleared - ready for fresh Metal language detection!")
         
     def toggle_detach_transcript(self):
         """Toggle between attached and detached transcript window"""

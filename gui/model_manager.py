@@ -40,7 +40,8 @@ class ModelManager(QObject):
         super().__init__()
         self.available_models = {
             'whisper': [],
-            'faster_whisper': []
+            'faster_whisper': [],
+            'whisper_cpp': []
         }
         self.current_model = None
         self.current_model_type = None
@@ -52,7 +53,8 @@ class ModelManager(QObject):
         """
         detected = {
             'whisper': [],
-            'faster_whisper': []
+            'faster_whisper': [],
+            'whisper_cpp': []
         }
         
         # Check OpenAI Whisper models
@@ -86,6 +88,25 @@ class ModelManager(QObject):
             except Exception:
                 # Any error during probing should not break the app startup
                 detected['faster_whisper'] = []
+        
+        # Check whisper.cpp availability (Apple Silicon only)
+        if sys.platform == 'darwin':
+            try:
+                # Try pywhispercpp first (more reliable)
+                from pywhispercpp.model import Model
+                detected['whisper_cpp'] = self.WHISPER_MODELS.copy()
+            except ImportError:
+                # Fallback to whispercpp
+                if importlib.util.find_spec('whispercpp') is not None:
+                    try:
+                        import whispercpp
+                        # Test if the API is compatible by checking basic functionality
+                        if hasattr(whispercpp, 'Whisper') and hasattr(whispercpp.Whisper, 'from_pretrained'):
+                            # whisper.cpp supports standard Whisper model sizes
+                            detected['whisper_cpp'] = self.WHISPER_MODELS.copy()
+                    except Exception:
+                        # If there are any compatibility issues, don't expose whisper.cpp
+                        detected['whisper_cpp'] = []
             
         self.available_models = detected
         self.models_detected.emit(detected)
@@ -149,6 +170,22 @@ class ModelManager(QObject):
                     raise ImportError("faster-whisper not installed")
                 # Do not enforce local CT2 path here. The worker will resolve either a
                 # local CT2 directory or an auto-downloadable HF model id at runtime.
+            
+            elif model_type == 'whisper_cpp':
+                try:
+                    # Try pywhispercpp first
+                    from pywhispercpp.model import Model  # noqa: F401
+                except ImportError:
+                    try:
+                        import whispercpp  # noqa: F401
+                        # Verify API compatibility
+                        if not hasattr(whispercpp, 'Whisper') or not hasattr(whispercpp.Whisper, 'from_pretrained'):
+                            raise ImportError("whisper.cpp package API incompatible")
+                    except ImportError:
+                        raise ImportError("whisper.cpp not installed or incompatible (try: pip install pywhispercpp)")
+                # Verify this is Apple Silicon for Metal acceleration
+                if sys.platform != 'darwin':
+                    raise ValueError("whisper.cpp with Metal acceleration only supported on macOS")
                         
             else:
                 raise ValueError(f"Unknown model type: {model_type}")
@@ -168,7 +205,7 @@ class ModelManager(QObject):
             self.model_error.emit(str(e))
             return False
     
-    def get_model_config(self, model_name=None, model_type=None):
+    def get_model_config(self, model_name=None, model_type=None, device=None):
         """
         Get configuration for AudioWorker based on current or specified model.
         """
@@ -185,7 +222,16 @@ class ModelManager(QObject):
             'model_type': model_type
         }
         
-        if model_type == 'faster_whisper':
+        # Check if Metal device is requested - force whisper.cpp on macOS
+        if device == 'metal' and sys.platform == 'darwin':
+            # Override to use whisper.cpp regardless of original model_type
+            config['model_type'] = 'whisper_cpp'
+            config['whisper_cpp_args'] = {
+                'model_name': model_name,
+                'use_gpu': True,  # Enable Metal acceleration
+            }
+            config['faster_whisper_args'] = None
+        elif model_type == 'faster_whisper':
             # Build faster-whisper specific config
             # Prefer local CT2 path if present, otherwise use HF model id
             model_id = None
@@ -206,6 +252,12 @@ class ModelManager(QObject):
             config['faster_whisper_args'] = {
                 'model_id': model_id,
             }
+        elif model_type == 'whisper_cpp':
+            # Build whisper.cpp specific config
+            config['whisper_cpp_args'] = {
+                'model_name': model_name,
+                'use_gpu': True,  # Enable Metal acceleration by default on macOS
+            }
         else:
             config['faster_whisper_args'] = None
             
@@ -215,8 +267,8 @@ class ModelManager(QObject):
         """Get formatted list of available models for UI display with OS-specific labels.
 
         - Windows: show Faster-Whisper only
-        - macOS: show both; label Whisper as '(Whisper - RECOMMENDED GPU/MPS(Metal))'
-                 and Faster as '(Faster - FOR CPU)'
+        - macOS: prioritize whisper.cpp Metal over MPS (due to sparse tensor issues)
+                 hide MPS models when whisper.cpp is available
         - Other (e.g., Linux): show both with simple labels for clarity
         """
         models = []
@@ -227,12 +279,21 @@ class ModelManager(QObject):
                 models.append(f"{model} (Faster-Whisper)")
             return models
 
-        # macOS → both with guidance labels
+        # macOS → prioritize working acceleration options
         if sys.platform == 'darwin':
-            for model in self.available_models.get('whisper', []):
-                models.append(f"{model} (Whisper - RECOMMENDED GPU/MPS(Metal))")
+            # whisper.cpp Metal acceleration (highest priority - working GPU acceleration)
+            for model in self.available_models.get('whisper_cpp', []):
+                models.append(f"{model} (Whisper.cpp - METAL ACCELERATION)")
+            
+            # faster-whisper CPU (reliable fallback)
             for model in self.available_models.get('faster_whisper', []):
-                models.append(f"{model} (Faster - FOR CPU)")
+                models.append(f"{model} (Faster - CPU)")
+            
+            # Only show MPS models if whisper.cpp is NOT available (fallback only)
+            if not self.available_models.get('whisper_cpp', []):
+                for model in self.available_models.get('whisper', []):
+                    models.append(f"{model} (Whisper - MPS/CPU fallback)")
+            
             return models
 
         # Other OS (e.g., Linux) → keep both with simple labels
@@ -246,11 +307,14 @@ class ModelManager(QObject):
         """Parse model selection from UI text.
 
         Handles legacy labels ' (Whisper)' / ' (Faster)' and OS-specific labels like
-        ' (Whisper - RECOMMENDED GPU/MPS(Metal))', ' (Faster - FOR CPU)', and
-        ' (Faster-Whisper)'.
+        ' (Whisper - RECOMMENDED GPU/MPS(Metal))', ' (Faster - FOR CPU)', 
+        ' (Whisper - MPS/CPU fallback)', and ' (Faster-Whisper)'.
         """
         text_lower = selection_text.lower()
         # Detect label start generically by the first ' (' occurrence
+        label_start = text_lower.find(' (whisper.cpp')
+        if label_start != -1:
+            return selection_text[:label_start], 'whisper_cpp'
         label_start = text_lower.find(' (whisper')
         if label_start != -1:
             return selection_text[:label_start], 'whisper'
