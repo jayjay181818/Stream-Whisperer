@@ -10,12 +10,18 @@ from PySide6.QtWidgets import (
     QGroupBox, QComboBox, QSpinBox, QCheckBox, QProgressBar,
     QSplitter, QMessageBox, QTabWidget, QGridLayout, QSlider,
     QSizePolicy, QSpacerItem, QFormLayout, QDialogButtonBox, QFrame,
-    QToolButton, QButtonGroup
+    QToolButton, QButtonGroup, QScrollArea
 )
 from PySide6.QtCore import Qt, QSettings, QRect, QTimer, QPropertyAnimation, QEasingCurve, Signal
 from PySide6.QtGui import QFont, QShortcut, QKeySequence, QPainter, QColor, QTextCharFormat, QTextCursor
 import re
 import datetime
+
+from gui.style import (
+    perf_bar_style, scroll_indicator_style, detached_stylesheet,
+    colored_line, non_english_color, tokens
+)
+from gui.panels import ConnectionBar, TranscriptPanel, SettingsPanel
 
 
 class DetachableTranscriptWindow(QMainWindow):
@@ -50,8 +56,8 @@ class DetachableTranscriptWindow(QMainWindow):
         header_layout.addStretch()
         
         # Close button in header
-        self.close_btn = QPushButton("❌")
-        self.close_btn.setFixedSize(25, 25)
+        self.close_btn = QPushButton("✕")
+        self.close_btn.setFixedSize(26, 26)
         self.close_btn.setToolTip("Close detached window")
         self.close_btn.clicked.connect(self.close)
         header_layout.addWidget(self.close_btn)
@@ -66,29 +72,29 @@ class DetachableTranscriptWindow(QMainWindow):
         
         # Search input
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("🔍 Search transcripts...")
+        self.search_input.setPlaceholderText("Search transcripts…")
         self.search_input.textChanged.connect(self.on_search_changed)
         search_layout.addWidget(self.search_input)
-        
+
         # Search controls
-        self.search_prev_btn = QPushButton("⬆")
-        self.search_prev_btn.setFixedSize(25, 25)
+        self.search_prev_btn = QPushButton("↑")
+        self.search_prev_btn.setFixedSize(26, 26)
         self.search_prev_btn.setToolTip("Previous match")
         self.search_prev_btn.clicked.connect(self.search_previous)
         search_layout.addWidget(self.search_prev_btn)
-        
-        self.search_next_btn = QPushButton("⬇")
-        self.search_next_btn.setFixedSize(25, 25)
+
+        self.search_next_btn = QPushButton("↓")
+        self.search_next_btn.setFixedSize(26, 26)
         self.search_next_btn.setToolTip("Next match")
         self.search_next_btn.clicked.connect(self.search_next)
         search_layout.addWidget(self.search_next_btn)
-        
+
         self.search_results_label = QLabel("0/0")
         self.search_results_label.setMinimumWidth(40)
         search_layout.addWidget(self.search_results_label)
-        
-        self.search_toggle_btn = QPushButton("🔍")
-        self.search_toggle_btn.setFixedSize(25, 25)
+
+        self.search_toggle_btn = QPushButton("Find")
+        self.search_toggle_btn.setFixedSize(48, 26)
         self.search_toggle_btn.setToolTip("Toggle search")
         self.search_toggle_btn.setCheckable(True)
         self.search_toggle_btn.clicked.connect(self.toggle_search)
@@ -123,14 +129,15 @@ class DetachableTranscriptWindow(QMainWindow):
         controls_layout.addWidget(self.transparency_label)
         
         # Always on top toggle
-        self.always_on_top_btn = QPushButton("📌 Stay On Top")
+        self.always_on_top_btn = QPushButton("Pinned")
         self.always_on_top_btn.setCheckable(True)
         self.always_on_top_btn.setChecked(True)
+        self.always_on_top_btn.setToolTip("Keep this window above all others")
         self.always_on_top_btn.clicked.connect(self.toggle_always_on_top)
         controls_layout.addWidget(self.always_on_top_btn)
-        
+
         # Attach button
-        self.attach_btn = QPushButton("🔗 Attach")
+        self.attach_btn = QPushButton("Attach")
         controls_layout.addWidget(self.attach_btn)
         
         main_layout.addLayout(controls_layout)
@@ -139,7 +146,7 @@ class DetachableTranscriptWindow(QMainWindow):
         self.transcript_display = QTextEdit()
         self.transcript_display.setObjectName("detached_transcript_display")
         self.transcript_display.setReadOnly(True)
-        self.transcript_display.setFont(QFont("Courier", 12))
+        # Font comes from the window stylesheet (detached_stylesheet)
         # Enable HTML formatting for colored text
         self.transcript_display.setAcceptRichText(True)
         main_layout.addWidget(self.transcript_display)
@@ -147,16 +154,7 @@ class DetachableTranscriptWindow(QMainWindow):
         # Add scroll position indicator for detached window
         self.scroll_indicator = QLabel("📌 Scroll paused - scroll to bottom to resume auto-scroll")
         self.scroll_indicator.setObjectName("scroll_indicator_detached")
-        self.scroll_indicator.setStyleSheet("""
-            QLabel#scroll_indicator_detached {
-                background-color: rgba(255, 165, 0, 200);
-                color: black;
-                padding: 4px 8px;
-                border-radius: 3px;
-                font-weight: bold;
-                font-size: 10px;
-            }
-        """)
+        self.scroll_indicator.setStyleSheet(scroll_indicator_style())
         self.scroll_indicator.setVisible(False)
         main_layout.addWidget(self.scroll_indicator)
         
@@ -190,99 +188,21 @@ class DetachableTranscriptWindow(QMainWindow):
         
     def on_transparency_changed(self, value):
         """Handle transparency slider changes - ONLY affects backgrounds, NOT text"""
-        opacity = value / 100.0
         self.transparency_label.setText(f"{value}%")
-        
-        # Use PURE CSS transparency - NO setWindowOpacity to avoid affecting text
-        background_alpha = int(255 * opacity)
-        
-        # Keep important UI elements visible at low opacity
-        slider_alpha = max(200, int(255 * opacity))  # Keep slider highly visible
-        button_text_alpha = max(180, int(255 * opacity))  # Keep button text/emojis visible
-        controls_alpha = max(50, int(255 * opacity))  # Keep other controls slightly visible
-        
-        self.setStyleSheet(f"""
-            QMainWindow {{
-                background-color: rgba(43, 43, 43, {background_alpha});
-            }}
-            QWidget {{
-                background-color: rgba(43, 43, 43, {background_alpha});
-                color: rgba(255, 255, 255, {controls_alpha});
-            }}
-            QWidget#draggable_header {{
-                background-color: rgba(35, 35, 35, {background_alpha});
-                border: none;
-                border-radius: 6px 6px 0px 0px;
-            }}
-            QWidget#draggable_header:hover {{
-                background-color: rgba(45, 45, 45, {min(255, int(background_alpha * 1.1))});
-            }}
-            QPushButton {{
-                background-color: rgba(60, 60, 60, {controls_alpha});
-                border: none;
-                padding: 6px 12px;
-                border-radius: 4px;
-                color: rgba(255, 255, 255, {button_text_alpha});
-                font-weight: bold;
-            }}
-            QPushButton:hover {{
-                background-color: rgba(70, 70, 70, {min(255, int(controls_alpha * 1.2))});
-            }}
-            QPushButton:checked {{
-                background-color: rgba(0, 120, 215, {controls_alpha});
-            }}
-            QSlider::groove:horizontal {{
-                background-color: rgba(60, 60, 60, {controls_alpha});
-                height: 6px;
-                border-radius: 3px;
-                border: none;
-            }}
-            QSlider::handle:horizontal {{
-                background-color: rgba(0, 120, 215, {slider_alpha});
-                width: 18px;
-                height: 18px;
-                border-radius: 9px;
-                margin-top: -6px;
-                margin-bottom: -6px;
-                border: none;
-            }}
-            QTextEdit#detached_transcript_display {{
-                background-color: rgba(30, 30, 30, {background_alpha});
-                color: rgba(255, 255, 255, 255);
-                font-weight: 600;
-                padding: 12px;
-                border: none;
-                border-radius: 4px;
-            }}
-            /* CRITICAL: Force transcript text to be COMPLETELY immune to transparency */
-            QTextEdit#detached_transcript_display {{
-                color: rgba(255, 255, 255, 255) !important;
-            }}
-            /* Allow colored text to show through while keeping default text white */
-            QTextEdit#detached_transcript_display span {{
-                color: inherit !important;
-            }}
-            /* Make sure text selection stays visible */
-            QTextEdit#detached_transcript_display::selection {{
-                background-color: rgba(0, 120, 215, 255);
-                color: rgba(255, 255, 255, 255);
-            }}
-            QLabel {{
-                color: rgba(255, 255, 255, {controls_alpha});
-            }}
-        """)
+        # Pure CSS transparency - NO setWindowOpacity to avoid affecting text
+        self.setStyleSheet(detached_stylesheet(value))
         
     def toggle_always_on_top(self, checked):
         """Toggle always on top behavior"""
         if checked:
             flags = (Qt.WindowType.Window |
-                    Qt.WindowType.FramelessWindowHint | 
+                    Qt.WindowType.FramelessWindowHint |
                     Qt.WindowType.WindowStaysOnTopHint)
-            self.always_on_top_btn.setText("📌 Stay On Top")
+            self.always_on_top_btn.setText("Pinned")
         else:
             flags = (Qt.WindowType.Window |
                     Qt.WindowType.FramelessWindowHint)
-            self.always_on_top_btn.setText("📌 Normal")
+            self.always_on_top_btn.setText("Pin")
         
         self.setWindowFlags(flags)
         self.show()  # Reshow after changing window flags
@@ -441,11 +361,11 @@ class DetachableTranscriptWindow(QMainWindow):
         """Clear all search highlighting"""
         cursor = self.transcript_display.textCursor()
         cursor.select(QTextCursor.SelectionType.Document)
-        
+
         # Reset format to default
         default_format = QTextCharFormat()
         default_format.setBackground(QColor(0, 0, 0, 0))  # Transparent
-        default_format.setForeground(QColor(255, 255, 255))  # White text
+        default_format.setForeground(QColor(tokens.TRANSCRIPT_TEXT))
         cursor.setCharFormat(default_format)
         
         # Move cursor to beginning
@@ -497,12 +417,15 @@ class MainWindow(QMainWindow):
         self.full_geometry = None
         self.full_splitter_sizes = None
         
-        # Detachable transcript window
-        self.detached_window = DetachableTranscriptWindow()  # No parent for independence
+        # Detachable transcript window - lazy initialization to avoid startup issues
+        self._detached_window = None
         self.is_transcript_detached = False
 
         self.setWindowTitle("Stream Whisperer - GUI")
-        self.setGeometry(100, 100, 1200, 800)
+        # Set initial size to fit 1080p screens - increased height to prevent element cutoff
+        self.setGeometry(100, 100, 1200, 750)
+        # Set minimum size based on panel minimums (400 + 300 + margins)
+        self.setMinimumSize(720, 550)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
         self.init_ui()
@@ -510,312 +433,217 @@ class MainWindow(QMainWindow):
         self.setup_export_manager()
         self.setup_shortcuts()
         self.load_settings()
-        self.apply_dark_theme()
+        # Theme is now applied globally by theme_manager in gui_translator.py
         # Note: debug log connections are set when worker is created
+    
+    @property
+    def detached_window(self):
+        """Lazy initialization of detached window"""
+        if self._detached_window is None:
+            self._detached_window = DetachableTranscriptWindow()
+        return self._detached_window
 
     def init_ui(self):
         """Initialize the user interface"""
-        # Central widget and main layout
         central_widget = QWidget()
-        central_widget.setObjectName("central_widget")  # For CSS styling
+        central_widget.setObjectName("central_widget")
         self.setCentralWidget(central_widget)
 
-        # Create splitter for resizable panels
-        splitter = QSplitter(Qt.Horizontal)
-        central_widget.setLayout(QHBoxLayout())
-        central_widget.layout().addWidget(splitter)
+        root_layout = QVBoxLayout(central_widget)
+        root_layout.setContentsMargins(8, 8, 8, 8)
+        root_layout.setSpacing(6)
 
-        # Left panel - main content
-        left_panel = self.create_main_panel()
-        splitter.addWidget(left_panel)
+        # Connection header bar
+        self.connection_bar = ConnectionBar()
+        root_layout.addWidget(self.connection_bar)
 
-        # Right panel - configuration
-        right_panel = self.create_config_panel()
-        splitter.addWidget(right_panel)
+        # Thin model-loading progress bar under the header
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(3)
+        self.progress_bar.setVisible(False)
+        root_layout.addWidget(self.progress_bar)
 
-        # Set splitter proportions (70% left, 30% right)
-        splitter.setSizes([700, 300])
+        # Splitter: transcript hero (left) / settings sidebar (right)
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.setHandleWidth(3)
+        root_layout.addWidget(self.splitter, 1)
+
+        self.transcript_panel = TranscriptPanel()
+        self.transcript_panel.setMinimumWidth(400)
+        self.splitter.addWidget(self.transcript_panel)
+
+        self.settings_panel = SettingsPanel()
+        self.settings_panel.setMinimumWidth(300)
+        self.splitter.addWidget(self.settings_panel)
+
+        self.splitter.setSizes([760, 440])
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 0)
+        self.splitter.setCollapsible(0, False)
+        self.splitter.setCollapsible(1, False)
+
+        # Expose every panel widget as a MainWindow attribute so signal
+        # handlers, settings persistence, and tests keep their contracts.
+        self._alias_panel_widgets()
+
+        # Populate export formats (requires export_manager from __init__)
+        self.format_combo.addItems(self.export_manager.get_available_formats())
+
+        # Search and filter state
+        self.main_search_matches = []
+        self.main_current_match_index = -1
+        self.filtered_transcript_entries = []
+
+        # Compatibility alias used by transcript handlers
+        self.transcript_display = self.main_transcript_display
 
         # Status bar
         self.create_status_bar()
 
-    def create_main_panel(self):
-        """Create the main content panel with transcript display and controls"""
-        panel = QWidget()
-        layout = QVBoxLayout(panel)
+        # Wire panel widgets to handlers
+        self.connect_ui_signals()
 
-        # Stream URL input section
-        url_group = QGroupBox("Stream Connection")
-        url_layout = QVBoxLayout(url_group)
+        # Initialize proxy controls state
+        self.on_proxy_enabled_changed(False)
 
-        # URL input row
-        url_row = QHBoxLayout()
-        self.url_input = QLineEdit()
-        self.url_input.setPlaceholderText("Enter stream URL (e.g., https://twitch.tv/channel or twitch.tv/channel)")
-        self.connect_btn = QPushButton("Connect")
-        self.stop_btn = QPushButton("Stop")
-        self.stop_btn.setEnabled(False)
+    def _alias_panel_widgets(self):
+        """Re-export panel widgets under their historical MainWindow names."""
+        bar = self.connection_bar
+        self.url_input = bar.url_input
+        self.connect_btn = bar.connect_btn
+        self.stop_btn = bar.stop_btn
+        self.model_combo = bar.model_combo
+        self.task_combo = bar.task_combo
 
-        url_row.addWidget(QLabel("URL:"))
-        url_row.addWidget(self.url_input)
-        url_row.addWidget(self.connect_btn)
-        url_row.addWidget(self.stop_btn)
-        url_layout.addLayout(url_row)
+        tp = self.transcript_panel
+        self.main_search_input = tp.main_search_input
+        self.main_search_prev_btn = tp.main_search_prev_btn
+        self.main_search_next_btn = tp.main_search_next_btn
+        self.main_search_results_label = tp.main_search_results_label
+        self.time_filter_combo = tp.time_filter_combo
+        self.language_filter_combo = tp.language_filter_combo
+        self.show_filters_btn = tp.show_filters_btn
+        self.show_display_btn = tp.show_display_btn
+        self.advanced_filters_widget = tp.advanced_filters_widget
+        self.confidence_filter_combo = tp.confidence_filter_combo
+        self.contains_filter_input = tp.contains_filter_input
+        self.clear_filters_btn = tp.clear_filters_btn
+        self.display_options_widget = tp.display_options_widget
+        self.non_english_color_combo = tp.non_english_color_combo
+        self.language_display_combo = tp.language_display_combo
+        self.hide_english_check = tp.hide_english_check
+        self.main_transcript_display = tp.main_transcript_display
+        self.scroll_indicator = tp.scroll_indicator
+        self.format_combo = tp.format_combo
+        self.export_btn = tp.export_btn
+        self.clear_btn = tp.clear_btn
+        self.detach_btn = tp.detach_btn
+        self.minimal_mode_btn = tp.minimal_mode_btn
+        self.always_on_top_btn = tp.always_on_top_btn
 
-        # Quick settings row
-        quick_row = QHBoxLayout()
-        self.model_combo = QComboBox()
-        # Models will be populated by ModelManager
-        self.model_combo.addItems(['small (Whisper)'])  # Default item
+        sp = self.settings_panel
+        self.status_label = sp.status_label
+        self.language_combo = sp.language_combo
+        self.interval_spin = sp.interval_spin
+        self.quality_combo = sp.quality_combo
+        self.beam_spin = sp.beam_spin
+        self.best_spin = sp.best_spin
+        self.vad_check = sp.vad_check
+        self.direct_url_check = sp.direct_url_check
+        self.dual_processing_check = sp.dual_processing_check
+        self.device_combo = sp.device_combo
+        self.auto_reconnect_check = sp.auto_reconnect_check
+        self.max_attempts_spin = sp.max_attempts_spin
+        self.reconnect_delay_spin = sp.reconnect_delay_spin
+        self.exponential_backoff_check = sp.exponential_backoff_check
+        self.force_reconnect_btn = sp.force_reconnect_btn
+        self.save_transcripts_check = sp.save_transcripts_check
+        self.transcript_folder_input = sp.transcript_folder_input
+        self.transcript_folder_btn = sp.transcript_folder_btn
+        self.transcript_format_combo = sp.transcript_format_combo
+        self.save_logs_check = sp.save_logs_check
+        self.log_folder_input = sp.log_folder_input
+        self.log_folder_btn = sp.log_folder_btn
+        self.log_level_combo = sp.log_level_combo
+        self.proxy_enabled_check = sp.proxy_enabled_check
+        self.proxy_type_combo = sp.proxy_type_combo
+        self.proxy_host_input = sp.proxy_host_input
+        self.proxy_port_spin = sp.proxy_port_spin
+        self.proxy_username_input = sp.proxy_username_input
+        self.proxy_password_input = sp.proxy_password_input
+        self.proxy_test_btn = sp.proxy_test_btn
+        self.proxy_status_label = sp.proxy_status_label
+        self.twitch_token_input = sp.twitch_token_input
+        self.twitch_token_status = sp.twitch_token_status
+        self.debug_log_view = sp.debug_log_view
+        self.current_delay_label = sp.current_delay_label
+        self.delay_score_bar = sp.delay_score_bar
+        self.processing_time_label = sp.processing_time_label
+        self.processing_score_bar = sp.processing_score_bar
+        self.performance_score_label = sp.performance_score_label
+        self.queue_size_label = sp.queue_size_label
+        self.processing_rate_label = sp.processing_rate_label
 
-        self.task_combo = QComboBox()
-        self.task_combo.addItems(['translate', 'transcribe'])
-
-        quick_row.addWidget(QLabel("Model:"))
-        quick_row.addWidget(self.model_combo)
-        quick_row.addWidget(QLabel("Task:"))
-        quick_row.addWidget(self.task_combo)
-        quick_row.addStretch()
-        url_layout.addLayout(quick_row)
-
-        layout.addWidget(url_group)
-
-        # Progress bar for loading
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setVisible(False)
-        layout.addWidget(self.progress_bar)
-
-        # Transcript display - dual system (main window + overlay)
-        transcript_group = QGroupBox("Live Transcript")
-        transcript_layout = QVBoxLayout(transcript_group)
-        
-        # Search and filter bar
-        search_filter_widget = QWidget()
-        search_filter_layout = QHBoxLayout(search_filter_widget)
-        search_filter_layout.setContentsMargins(0, 0, 0, 0)
-        
-        # Search controls
-        self.main_search_input = QLineEdit()
-        self.main_search_input.setPlaceholderText("🔍 Search transcripts...")
-        self.main_search_input.textChanged.connect(self.on_main_search_changed)
-        search_filter_layout.addWidget(self.main_search_input)
-        
-        self.main_search_prev_btn = QPushButton("⬆")
-        self.main_search_prev_btn.setFixedSize(30, 25)
-        self.main_search_prev_btn.setToolTip("Previous match (Shift+F3)")
-        self.main_search_prev_btn.clicked.connect(self.main_search_previous)
-        search_filter_layout.addWidget(self.main_search_prev_btn)
-        
-        self.main_search_next_btn = QPushButton("⬇")
-        self.main_search_next_btn.setFixedSize(30, 25)
-        self.main_search_next_btn.setToolTip("Next match (F3)")
-        self.main_search_next_btn.clicked.connect(self.main_search_next)
-        search_filter_layout.addWidget(self.main_search_next_btn)
-        
-        self.main_search_results_label = QLabel("0/0")
-        self.main_search_results_label.setMinimumWidth(50)
-        search_filter_layout.addWidget(self.main_search_results_label)
-        
-        # Filter controls
-        search_filter_layout.addWidget(QLabel("| Filter:"))
-        
-        self.time_filter_combo = QComboBox()
-        self.time_filter_combo.addItems([
-            "All Time", "Last 5min", "Last 10min", "Last 30min", "Last 1hr", "Last 2hr"
-        ])
-        self.time_filter_combo.setToolTip("Filter by time range")
-        self.time_filter_combo.currentTextChanged.connect(self.apply_filters)
-        search_filter_layout.addWidget(self.time_filter_combo)
-        
-        self.language_filter_combo = QComboBox()
-        self.language_filter_combo.addItems([
-            "All Languages", "English Only", "Non-English Only", "Detected Language"
-        ])
-        self.language_filter_combo.setToolTip("Filter by language")
-        self.language_filter_combo.currentTextChanged.connect(self.apply_filters)
-        search_filter_layout.addWidget(self.language_filter_combo)
-        
-        # Filter toggle
-        self.show_filters_btn = QPushButton("🔧")
-        self.show_filters_btn.setFixedSize(30, 25)
-        self.show_filters_btn.setToolTip("Toggle advanced filters")
-        self.show_filters_btn.setCheckable(True)
-        self.show_filters_btn.clicked.connect(self.toggle_advanced_filters)
-        search_filter_layout.addWidget(self.show_filters_btn)
-        
-        search_filter_layout.addStretch()
-        transcript_layout.addWidget(search_filter_widget)
-        
-        # Advanced filters (initially hidden)
-        self.advanced_filters_widget = QWidget()
-        self.advanced_filters_widget.setVisible(False)
-        advanced_layout = QHBoxLayout(self.advanced_filters_widget)
-        advanced_layout.setContentsMargins(20, 0, 0, 0)
-        
-        # Confidence filter
-        advanced_layout.addWidget(QLabel("Confidence:"))
-        self.confidence_filter_combo = QComboBox()
-        self.confidence_filter_combo.addItems([
-            "All", "High (>90%)", "Medium (>70%)", "Low (>50%)", "Very Low (>30%)"
-        ])
-        self.confidence_filter_combo.setToolTip("Filter by confidence level")
-        self.confidence_filter_combo.currentTextChanged.connect(self.apply_filters)
-        advanced_layout.addWidget(self.confidence_filter_combo)
-        
-        # Contains filter
-        advanced_layout.addWidget(QLabel("Contains:"))
-        self.contains_filter_input = QLineEdit()
-        self.contains_filter_input.setPlaceholderText("Keywords (comma separated)")
-        self.contains_filter_input.setMaximumWidth(200)
-        self.contains_filter_input.textChanged.connect(self.apply_filters)
-        advanced_layout.addWidget(self.contains_filter_input)
-        
-        # Clear filters button
-        self.clear_filters_btn = QPushButton("Clear Filters")
-        self.clear_filters_btn.clicked.connect(self.clear_all_filters)
-        advanced_layout.addWidget(self.clear_filters_btn)
-        
-        advanced_layout.addStretch()
-        transcript_layout.addWidget(self.advanced_filters_widget)
-        
-        # Initialize search state for main window
-        self.main_search_matches = []
-        self.main_current_match_index = -1
-        
-        # Initialize filtered entries list
-        self.filtered_transcript_entries = []
-
-        # Create main window transcript display (used at 100% opacity)
-        self.main_transcript_display = QTextEdit()
-        self.main_transcript_display.setObjectName("main_transcript_display")
-        self.main_transcript_display.setReadOnly(True)
-        self.main_transcript_display.setFont(QFont("Courier", 10))
-        self.main_transcript_display.setMinimumHeight(300)
-        # Enable HTML formatting for colored text
-        self.main_transcript_display.setAcceptRichText(True)
-        
-        transcript_layout.addWidget(self.main_transcript_display)
-        
-        # For compatibility, use main display as primary transcript display
-        self.transcript_display = self.main_transcript_display
-        
-        # Add scroll position indicator
-        self.scroll_indicator = QLabel("📌 Scroll paused - scroll to bottom to resume auto-scroll")
-        self.scroll_indicator.setObjectName("scroll_indicator")
-        self.scroll_indicator.setStyleSheet("""
-            QLabel#scroll_indicator {
-                background-color: rgba(255, 165, 0, 200);
-                color: black;
-                padding: 4px 8px;
-                border-radius: 3px;
-                font-weight: bold;
-                font-size: 10px;
-            }
-        """)
-        self.scroll_indicator.setVisible(False)
-        transcript_layout.addWidget(self.scroll_indicator)
-        
-        # Connect scroll bar to monitor scrolling
-        self.transcript_display.verticalScrollBar().valueChanged.connect(self._on_scroll_changed)
-
-        # Export and transcript controls
-        export_row = QHBoxLayout()
-        
-        # Export controls
-        self.export_btn = QPushButton("📁 Export")
-        self.format_combo = QComboBox()
-        self.format_combo.addItems(self.export_manager.get_available_formats())
-        self.clear_btn = QPushButton("🗑️ Clear")
-        
-        # Detach/Attach button
-        self.detach_btn = QPushButton("🔗 Detach")
-        self.detach_btn.setToolTip("Detach transcript to a separate transparent window")
-        
-        export_row.addWidget(QLabel("Format:"))
-        export_row.addWidget(self.format_combo)
-        export_row.addWidget(self.export_btn)
-        export_row.addWidget(self.clear_btn)
-        export_row.addWidget(self.detach_btn)
-        export_row.addStretch()
-        transcript_layout.addLayout(export_row)
-
-        # Color selection for non-English messages
-        color_row = QHBoxLayout()
-        color_row.addWidget(QLabel("Non-English Color:"))
-        self.non_english_color_combo = QComboBox()
-        self.non_english_color_combo.addItems([
-            "Default", "Green", "Red", "Blue", "Yellow", "Cyan", "Magenta", "Orange", "Purple"
-        ])
-        self.non_english_color_combo.setCurrentText("Default")  # Default to no coloring
-        color_row.addWidget(self.non_english_color_combo)
-        color_row.addStretch()
-        transcript_layout.addLayout(color_row)
-
-        # Language filtering options
-        filter_row = QHBoxLayout()
-        
-        # Hide native English messages toggle
-        self.hide_english_check = QCheckBox("Hide Native English Messages")
-        self.hide_english_check.setToolTip("Hide messages that are originally spoken in English. Translated messages will still be shown. Previously hidden messages will reappear when unchecked.")
-        filter_row.addWidget(self.hide_english_check)
-        
-        # Language display mode dropdown
-        filter_row.addWidget(QLabel("Display Mode:"))
-        self.language_display_combo = QComboBox()
-        self.language_display_combo.addItems([
-            "Translated Only",      # Show only translated text (default)
-            "Both Languages",       # Show both original and translated
-            "Original Only"         # Show only original language text
-        ])
-        self.language_display_combo.setCurrentText("Translated Only")
-        self.language_display_combo.setToolTip("Choose how to display translations:\n"
-                                             "• Translated Only: Show only English translations\n"
-                                             "• Both Languages: Show both original and translated text\n"
-                                             "• Original Only: Show only original language text")
-        filter_row.addWidget(self.language_display_combo)
-        
-        filter_row.addStretch()
-        transcript_layout.addLayout(filter_row)
-
-        # Window controls
-        controls_row = QHBoxLayout()
-
-        # Minimal mode toggle
-        self.minimal_mode_btn = QPushButton("📺 Minimal Mode")
-        self.minimal_mode_btn.setToolTip("Switch to overlay mode showing only transcript\nKeyboard: Ctrl+M to toggle, Escape to exit minimal mode")
-        controls_row.addWidget(self.minimal_mode_btn)
-
-        # Always on top toggle
-        self.always_on_top_btn = QPushButton("📌 Stay On Top")
-        self.always_on_top_btn.setCheckable(True)
-        self.always_on_top_btn.setToolTip("Keep window above all other windows")
-        controls_row.addWidget(self.always_on_top_btn)
-
-        controls_row.addStretch()
-        transcript_layout.addLayout(controls_row)
-
-        layout.addWidget(transcript_group, 1)  # Give transcript most space
-
-        # Connect signals
+    def connect_ui_signals(self):
+        """Connect panel widgets to MainWindow handlers (panels stay dumb)."""
+        # Connection bar
         self.connect_btn.clicked.connect(self.start_transcription)
         self.stop_btn.clicked.connect(self.stop_transcription)
+
+        # Transcript toolbar
+        self.main_search_input.textChanged.connect(self.on_main_search_changed)
+        self.main_search_prev_btn.clicked.connect(self.main_search_previous)
+        self.main_search_next_btn.clicked.connect(self.main_search_next)
+        self.time_filter_combo.currentTextChanged.connect(self.apply_filters)
+        self.language_filter_combo.currentTextChanged.connect(self.apply_filters)
+        self.show_filters_btn.clicked.connect(self.toggle_advanced_filters)
+        self.show_display_btn.clicked.connect(self.toggle_display_options)
+        self.confidence_filter_combo.currentTextChanged.connect(self.apply_filters)
+        self.contains_filter_input.textChanged.connect(self.apply_filters)
+        self.clear_filters_btn.clicked.connect(self.clear_all_filters)
+
+        # Transcript display + actions
+        self.transcript_display.verticalScrollBar().valueChanged.connect(self._on_scroll_changed)
         self.export_btn.clicked.connect(self.export_transcript)
         self.clear_btn.clicked.connect(self.clear_transcript)
         self.detach_btn.clicked.connect(self.toggle_detach_transcript)
-        
-        # Window controls signals
         self.minimal_mode_btn.clicked.connect(self.toggle_minimal_mode)
         self.always_on_top_btn.clicked.connect(self.toggle_always_on_top)
-        
-        # Connect detachable window signals
         self.detached_window.attach_btn.clicked.connect(self.toggle_detach_transcript)
-        
-        # Connect language filter signals
+
+        # Display options
         self.hide_english_check.toggled.connect(self.on_language_filter_changed)
         self.language_display_combo.currentTextChanged.connect(self.on_language_filter_changed)
 
-        return panel
-    
+        # Reconnection settings
+        self.auto_reconnect_check.toggled.connect(self.on_reconnect_settings_changed)
+        self.max_attempts_spin.valueChanged.connect(self.on_reconnect_settings_changed)
+        self.reconnect_delay_spin.valueChanged.connect(self.on_reconnect_settings_changed)
+        self.exponential_backoff_check.toggled.connect(self.on_reconnect_settings_changed)
+        self.force_reconnect_btn.clicked.connect(self.force_reconnect)
+
+        # Auto-save settings
+        self.save_transcripts_check.toggled.connect(self.on_auto_save_settings_changed)
+        self.transcript_folder_input.textChanged.connect(self.on_auto_save_settings_changed)
+        self.transcript_format_combo.currentTextChanged.connect(self.on_auto_save_settings_changed)
+        self.save_logs_check.toggled.connect(self.on_auto_save_settings_changed)
+        self.log_folder_input.textChanged.connect(self.on_auto_save_settings_changed)
+        self.log_level_combo.currentTextChanged.connect(self.on_auto_save_settings_changed)
+        self.transcript_folder_btn.clicked.connect(self.browse_transcript_folder)
+        self.log_folder_btn.clicked.connect(self.browse_log_folder)
+
+        # Proxy settings
+        self.proxy_enabled_check.toggled.connect(self.on_proxy_enabled_changed)
+        self.proxy_type_combo.currentTextChanged.connect(self.on_proxy_type_changed)
+        self.proxy_host_input.textChanged.connect(self.update_proxy_status)
+        self.proxy_port_spin.valueChanged.connect(self.update_proxy_status)
+        self.proxy_test_btn.clicked.connect(self.test_proxy_connection)
+
+    def toggle_display_options(self):
+        """Toggle the display-options row (colors, display mode, hide English)."""
+        self.display_options_widget.setVisible(self.show_display_btn.isChecked())
+
     def _should_auto_scroll(self, text_edit):
         """
         Check if we should auto-scroll to bottom based on current scroll position.
@@ -847,484 +675,6 @@ class MainWindow(QMainWindow):
             # Show indicator when user is not at bottom (auto-scroll is paused)
             at_bottom = self._should_auto_scroll(self.transcript_display)
             self.scroll_indicator.setVisible(not at_bottom)
-
-    def create_config_panel(self):
-        """Create the configuration panel"""
-        panel = QWidget()
-        layout = QVBoxLayout(panel)
-
-        # Create tab widget for different configuration sections
-        self.config_tabs = QTabWidget()
-
-        # Create tabs
-        basic_tab = self.create_basic_settings_tab()
-        auto_save_tab = self.create_auto_save_tab()
-        advanced_tab = self.create_advanced_tab()
-
-        # Add tabs to widget
-        self.config_tabs.addTab(basic_tab, "Basic Settings")
-        self.config_tabs.addTab(auto_save_tab, "Auto-Save")
-        self.config_tabs.addTab(advanced_tab, "Advanced")
-
-        layout.addWidget(self.config_tabs)
-
-        # Status display
-        status_group = QGroupBox("Status")
-        status_layout = QVBoxLayout(status_group)
-
-        self.status_label = QLabel("Ready")
-        self.status_label.setWordWrap(True)
-        status_layout.addWidget(self.status_label)
-
-        layout.addWidget(status_group)
-
-        return panel
-
-    def create_basic_settings_tab(self):
-        """Create the basic settings tab"""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-
-        # Basic settings group
-        basic_group = QGroupBox("Basic Settings")
-        basic_layout = QVBoxLayout(basic_group)
-
-        # Language selection
-        lang_row = QHBoxLayout()
-        self.language_combo = QComboBox()
-        self.language_combo.addItems(['auto', 'en', 'es', 'fr', 'de', 'it', 'pt', 'ru', 'ja', 'ko'])
-        lang_row.addWidget(QLabel("Language:"))
-        lang_row.addWidget(self.language_combo)
-        basic_layout.addLayout(lang_row)
-
-        # Interval setting
-        interval_row = QHBoxLayout()
-        self.interval_spin = QSpinBox()
-        self.interval_spin.setRange(1, 30)
-        self.interval_spin.setValue(5)
-        self.interval_spin.setSuffix("s")
-        interval_row.addWidget(QLabel("Interval:"))
-        interval_row.addWidget(self.interval_spin)
-        basic_layout.addLayout(interval_row)
-
-        # Quality setting
-        quality_row = QHBoxLayout()
-        self.quality_combo = QComboBox()
-        self.quality_combo.addItems(['audio_only', 'best', 'worst', 'audio_mp4a', 'audio_opus'])
-        quality_row.addWidget(QLabel("Quality:"))
-        quality_row.addWidget(self.quality_combo)
-        basic_layout.addLayout(quality_row)
-
-        layout.addWidget(basic_group)
-
-        # Advanced settings
-        advanced_group = QGroupBox("Advanced Settings")
-        advanced_layout = QVBoxLayout(advanced_group)
-
-        # Beam size
-        beam_row = QHBoxLayout()
-        self.beam_spin = QSpinBox()
-        self.beam_spin.setRange(0, 10)
-        self.beam_spin.setValue(5)
-        beam_row.addWidget(QLabel("Beam Size:"))
-        beam_row.addWidget(self.beam_spin)
-        advanced_layout.addLayout(beam_row)
-
-        # Best of
-        best_row = QHBoxLayout()
-        self.best_spin = QSpinBox()
-        self.best_spin.setRange(1, 10)
-        self.best_spin.setValue(5)
-        best_row.addWidget(QLabel("Best Of:"))
-        best_row.addWidget(self.best_spin)
-        advanced_layout.addLayout(best_row)
-
-        # Checkboxes
-        self.vad_check = QCheckBox("Enable VAD")
-        self.vad_check.setChecked(True)
-        advanced_layout.addWidget(self.vad_check)
-
-        self.direct_url_check = QCheckBox("Direct URL")
-        advanced_layout.addWidget(self.direct_url_check)
-
-        self.dual_processing_check = QCheckBox("Enable Dual Processing")
-        self.dual_processing_check.setChecked(True)
-        self.dual_processing_check.setToolTip("When translating, also transcribe the original language to show both texts.\n"
-                                            "Provides better support for 'Both Languages' and 'Original Only' display modes.\n"
-                                            "Slightly slower but gives access to both original and translated text.")
-        advanced_layout.addWidget(self.dual_processing_check)
-
-        # Device selection for GPU acceleration
-        device_layout = QHBoxLayout()
-        device_label = QLabel("Device:")
-        self.device_combo = QComboBox()
-        
-        # Detect available devices
-        try:
-            import torch
-            import sys
-            
-            # Check for whisper.cpp with Metal acceleration (macOS only)
-            whisper_cpp_available = False
-            if sys.platform == 'darwin':
-                try:
-                    # Try pywhispercpp first (more reliable)
-                    from pywhispercpp.model import Model
-                    whisper_cpp_available = True
-                except ImportError:
-                    # Fallback to whispercpp
-                    try:
-                        import importlib.util
-                        if importlib.util.find_spec('whispercpp') is not None:
-                            import whispercpp
-                            if hasattr(whispercpp, 'Whisper') and hasattr(whispercpp.Whisper, 'from_pretrained'):
-                                whisper_cpp_available = True
-                    except (ImportError, Exception):
-                        pass
-            
-            if torch.cuda.is_available():
-                self.device_combo.addItems(["auto", "cuda", "cpu"])
-                self.device_combo.setCurrentText("auto")
-                device_label.setToolTip(f"CUDA GPU detected: {torch.cuda.get_device_name(0)} - 'auto' will use GPU when available")
-            elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
-                # Always show metal option on macOS, regardless of whisper.cpp availability
-                if sys.platform == 'darwin':
-                    self.device_combo.addItems(["auto", "mps", "metal", "cpu"])
-                    if whisper_cpp_available:
-                        device_label.setToolTip("Apple MPS + whisper.cpp Metal available - 'auto' uses MPS, 'metal' forces whisper.cpp Metal acceleration")
-                    else:
-                        device_label.setToolTip("Apple MPS available + Metal option (will install whisper.cpp if selected) - 'auto' uses MPS, 'metal' attempts whisper.cpp Metal")
-                else:
-                    self.device_combo.addItems(["auto", "mps", "cpu"])
-                    device_label.setToolTip("Apple MPS detected - 'auto' will use MPS acceleration when available")
-                    self.device_combo.addItems(["auto", "mps", "cpu"])
-                    device_label.setToolTip("Apple Metal Performance Shaders (MPS) detected - 'auto' will use MPS when available")
-                self.device_combo.setCurrentText("auto")
-            elif whisper_cpp_available:
-                self.device_combo.addItems(["auto", "metal", "cpu"])
-                self.device_combo.setCurrentText("auto")
-                device_label.setToolTip("whisper.cpp with Metal acceleration available - 'auto' will use Metal when possible")
-            else:
-                self.device_combo.addItems(["cpu"])
-                self.device_combo.setCurrentText("cpu")
-                device_label.setToolTip("No GPU acceleration detected - using CPU only")
-        except ImportError:
-            self.device_combo.addItems(["cpu"])
-            self.device_combo.setCurrentText("cpu")
-            device_label.setToolTip("PyTorch not detected - using CPU only")
-        except Exception as e:
-            self.device_combo.addItems(["cpu"])
-            self.device_combo.setCurrentText("cpu")
-            device_label.setToolTip(f"Device detection error: {e}")
-
-        # Experimental note for Windows users selecting CUDA with Faster mode
-        try:
-            import sys as _sys
-            if _sys.platform.startswith('win'):
-                self.device_combo.setToolTip("CUDA with Faster-Whisper is experimental on Windows and may require a local CUDA Toolkit + cuDNN installation.")
-        except Exception:
-            pass
-        
-        device_layout.addWidget(device_label)
-        device_layout.addWidget(self.device_combo)
-        advanced_layout.addLayout(device_layout)
-
-        layout.addWidget(advanced_group)
-
-        # Auto-reconnection settings
-        reconnect_group = QGroupBox("Auto-Reconnection")
-        reconnect_layout = QVBoxLayout(reconnect_group)
-
-        # Enable auto-reconnection
-        self.auto_reconnect_check = QCheckBox("Enable Auto-Reconnection")
-        self.auto_reconnect_check.setChecked(True)
-        self.auto_reconnect_check.setToolTip("Automatically attempt to reconnect when stream connection is lost")
-        reconnect_layout.addWidget(self.auto_reconnect_check)
-
-        # Max attempts
-        attempts_row = QHBoxLayout()
-        self.max_attempts_spin = QSpinBox()
-        self.max_attempts_spin.setRange(1, 20)
-        self.max_attempts_spin.setValue(5)
-        attempts_row.addWidget(QLabel("Max Attempts:"))
-        attempts_row.addWidget(self.max_attempts_spin)
-        attempts_row.addStretch()
-        reconnect_layout.addLayout(attempts_row)
-
-        # Delay between attempts
-        delay_row = QHBoxLayout()
-        self.reconnect_delay_spin = QSpinBox()
-        self.reconnect_delay_spin.setRange(5, 300)
-        self.reconnect_delay_spin.setValue(10)
-        self.reconnect_delay_spin.setSuffix("s")
-        delay_row.addWidget(QLabel("Retry Delay:"))
-        delay_row.addWidget(self.reconnect_delay_spin)
-        delay_row.addStretch()
-        reconnect_layout.addLayout(delay_row)
-
-        # Exponential backoff
-        self.exponential_backoff_check = QCheckBox("Exponential Backoff")
-        self.exponential_backoff_check.setChecked(True)
-        self.exponential_backoff_check.setToolTip("Increase delay between attempts (recommended for stability)")
-        reconnect_layout.addWidget(self.exponential_backoff_check)
-
-        # Force reconnect button
-        self.force_reconnect_btn = QPushButton("🔄 Force Reconnect")
-        self.force_reconnect_btn.setEnabled(False)
-        self.force_reconnect_btn.setToolTip("Force an immediate reconnection attempt")
-        self.force_reconnect_btn.clicked.connect(self.force_reconnect)
-        reconnect_layout.addWidget(self.force_reconnect_btn)
-
-        # Connect settings change signals
-        self.auto_reconnect_check.toggled.connect(self.on_reconnect_settings_changed)
-        self.max_attempts_spin.valueChanged.connect(self.on_reconnect_settings_changed)
-        self.reconnect_delay_spin.valueChanged.connect(self.on_reconnect_settings_changed)
-        self.exponential_backoff_check.toggled.connect(self.on_reconnect_settings_changed)
-
-        layout.addWidget(reconnect_group)
-        layout.addStretch()  # Push everything to top
-
-        return tab
-
-    def create_auto_save_tab(self):
-        """Create the auto-save settings tab"""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-        
-        # Transcript auto-save group
-        transcript_group = QGroupBox("Transcript Auto-Save")
-        transcript_layout = QVBoxLayout(transcript_group)
-        
-        # Enable transcript saving
-        self.save_transcripts_check = QCheckBox("Enable automatic transcript saving")
-        self.save_transcripts_check.setToolTip("Save transcripts to files automatically during each session")
-        transcript_layout.addWidget(self.save_transcripts_check)
-        
-        # Transcript folder selection
-        folder_row = QHBoxLayout()
-        folder_row.addWidget(QLabel("Save to:"))
-        self.transcript_folder_input = QLineEdit()
-        self.transcript_folder_input.setText("./transcripts")
-        self.transcript_folder_input.setPlaceholderText("Enter folder path for transcript files")
-        folder_row.addWidget(self.transcript_folder_input)
-        
-        self.transcript_folder_btn = QPushButton("📁 Browse")
-        self.transcript_folder_btn.clicked.connect(self.browse_transcript_folder)
-        folder_row.addWidget(self.transcript_folder_btn)
-        transcript_layout.addLayout(folder_row)
-        
-        # Transcript format selection
-        format_row = QHBoxLayout()
-        format_row.addWidget(QLabel("Format:"))
-        self.transcript_format_combo = QComboBox()
-        self.transcript_format_combo.addItems(['txt', 'srt', 'json', 'csv'])
-        self.transcript_format_combo.setCurrentText('txt')
-        self.transcript_format_combo.setToolTip("Choose the format for saved transcript files")
-        format_row.addWidget(self.transcript_format_combo)
-        format_row.addStretch()
-        transcript_layout.addLayout(format_row)
-        
-        layout.addWidget(transcript_group)
-        
-        # Log file auto-save group  
-        log_group = QGroupBox("Log File Management")
-        log_layout = QVBoxLayout(log_group)
-        
-        # Enable log saving
-        self.save_logs_check = QCheckBox("Enable automatic log file saving")
-        self.save_logs_check.setToolTip("Save application logs to files (new file created on each app launch)")
-        log_layout.addWidget(self.save_logs_check)
-        
-        # Log folder selection
-        log_folder_row = QHBoxLayout()
-        log_folder_row.addWidget(QLabel("Save to:"))
-        self.log_folder_input = QLineEdit()
-        self.log_folder_input.setText("./logs")
-        self.log_folder_input.setPlaceholderText("Enter folder path for log files")
-        log_folder_row.addWidget(self.log_folder_input)
-        
-        self.log_folder_btn = QPushButton("📁 Browse")
-        self.log_folder_btn.clicked.connect(self.browse_log_folder)
-        log_folder_row.addWidget(self.log_folder_btn)
-        log_layout.addLayout(log_folder_row)
-        
-        # Log level selection
-        log_level_row = QHBoxLayout()
-        log_level_row.addWidget(QLabel("Log Level:"))
-        self.log_level_combo = QComboBox()
-        self.log_level_combo.addItems(['DEBUG', 'INFO', 'WARNING', 'ERROR'])
-        self.log_level_combo.setCurrentText('INFO')
-        self.log_level_combo.setToolTip("Choose the minimum level of messages to log")
-        log_level_row.addWidget(self.log_level_combo)
-        log_level_row.addStretch()
-        log_layout.addLayout(log_level_row)
-        
-        layout.addWidget(log_group)
-        
-        # Connect signals
-        self.save_transcripts_check.toggled.connect(self.on_auto_save_settings_changed)
-        self.transcript_folder_input.textChanged.connect(self.on_auto_save_settings_changed)
-        self.transcript_format_combo.currentTextChanged.connect(self.on_auto_save_settings_changed)
-        self.save_logs_check.toggled.connect(self.on_auto_save_settings_changed)
-        self.log_folder_input.textChanged.connect(self.on_auto_save_settings_changed)
-        self.log_level_combo.currentTextChanged.connect(self.on_auto_save_settings_changed)
-        
-        layout.addStretch()  # Push everything to top
-        return tab
-
-    def create_advanced_tab(self):
-        """Create the advanced settings tab including Proxy, Twitch token, and Debug Log"""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-
-        # Proxy configuration group
-        proxy_group = QGroupBox("Proxy Configuration")
-        proxy_layout = QGridLayout(proxy_group)
-
-        # Enable proxy checkbox
-        self.proxy_enabled_check = QCheckBox("Enable Proxy")
-        proxy_layout.addWidget(self.proxy_enabled_check, 0, 0, 1, 2)
-
-        # Proxy type
-        proxy_layout.addWidget(QLabel("Type:"), 1, 0)
-        self.proxy_type_combo = QComboBox()
-        self.proxy_type_combo.addItems(['None', 'HTTP', 'HTTPS', 'SOCKS4', 'SOCKS5'])
-        proxy_layout.addWidget(self.proxy_type_combo, 1, 1)
-
-        # Proxy host
-        proxy_layout.addWidget(QLabel("Host:"), 2, 0)
-        self.proxy_host_input = QLineEdit()
-        self.proxy_host_input.setPlaceholderText("e.g., 127.0.0.1 or proxy.example.com")
-        proxy_layout.addWidget(self.proxy_host_input, 2, 1)
-
-        # Proxy port
-        proxy_layout.addWidget(QLabel("Port:"), 3, 0)
-        self.proxy_port_spin = QSpinBox()
-        self.proxy_port_spin.setRange(1, 65535)
-        self.proxy_port_spin.setValue(8080)
-        proxy_layout.addWidget(self.proxy_port_spin, 3, 1)
-
-        # Authentication section
-        auth_group = QGroupBox("Authentication (Optional)")
-        auth_layout = QGridLayout(auth_group)
-
-        # Username
-        auth_layout.addWidget(QLabel("Username:"), 0, 0)
-        self.proxy_username_input = QLineEdit()
-        auth_layout.addWidget(self.proxy_username_input, 0, 1)
-
-        # Password
-        auth_layout.addWidget(QLabel("Password:"), 1, 0)
-        self.proxy_password_input = QLineEdit()
-        self.proxy_password_input.setEchoMode(QLineEdit.EchoMode.Password)
-        auth_layout.addWidget(self.proxy_password_input, 1, 1)
-
-        # Test connection button
-        self.proxy_test_btn = QPushButton("Test Connection")
-
-        # Proxy status label
-        self.proxy_status_label = QLabel("Proxy: Not configured")
-        self.proxy_status_label.setWordWrap(True)
-
-        # Twitch Token group
-        twitch_group = QGroupBox("Twitch Authentication")
-        twitch_layout = QGridLayout(twitch_group)
-        twitch_layout.addWidget(QLabel("Auth Token:"), 0, 0)
-        self.twitch_token_input = QLineEdit()
-        self.twitch_token_input.setPlaceholderText("Paste your Twitch auth-token value here (optional)")
-        self.twitch_token_input.setEchoMode(QLineEdit.EchoMode.Password)
-        twitch_layout.addWidget(self.twitch_token_input, 0, 1)
-        # Inline status indicator
-        self.twitch_token_status = QLabel("Status: Not used")
-        twitch_layout.addWidget(self.twitch_token_status, 0, 2)
-        twitch_help = QLabel("Used to request ad-free HLS when your account is entitled (Turbo/sub). Stored locally.")
-        twitch_help.setWordWrap(True)
-        twitch_layout.addWidget(twitch_help, 1, 0, 1, 2)
-
-        # Debug Log group (not transcript)
-        log_group = QGroupBox("Debug Log")
-        log_layout = QVBoxLayout(log_group)
-        self.debug_log_view = QTextEdit()
-        self.debug_log_view.setReadOnly(True)
-        self.debug_log_view.setMinimumHeight(120)
-        log_layout.addWidget(self.debug_log_view)
-
-        # Performance Metrics group
-        perf_group = QGroupBox("Performance Metrics")
-        perf_layout = QGridLayout(perf_group)
-        
-        # Current delay
-        perf_layout.addWidget(QLabel("Current Delay:"), 0, 0)
-        self.current_delay_label = QLabel("0.00s")
-        perf_layout.addWidget(self.current_delay_label, 0, 1)
-        
-        # Delay score
-        perf_layout.addWidget(QLabel("Delay Score:"), 0, 2)
-        self.delay_score_bar = QProgressBar()
-        self.delay_score_bar.setRange(0, 100)
-        self.delay_score_bar.setValue(100)
-        self.delay_score_bar.setFixedWidth(100)
-        self.delay_score_bar.setStyleSheet(
-            "QProgressBar::chunk { background-color: #4CAF50; }"
-            "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
-        )
-        perf_layout.addWidget(self.delay_score_bar, 0, 3)
-        
-        # Average processing time
-        perf_layout.addWidget(QLabel("Processing Time:"), 1, 0)
-        self.processing_time_label = QLabel("0.00s")
-        perf_layout.addWidget(self.processing_time_label, 1, 1)
-        
-        # Processing time score
-        perf_layout.addWidget(QLabel("Processing Score:"), 1, 2)
-        self.processing_score_bar = QProgressBar()
-        self.processing_score_bar.setRange(0, 100)
-        self.processing_score_bar.setValue(100)
-        self.processing_score_bar.setFixedWidth(100)
-        self.processing_score_bar.setStyleSheet(
-            "QProgressBar::chunk { background-color: #4CAF50; }"
-            "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
-        )
-        perf_layout.addWidget(self.processing_score_bar, 1, 3)
-        
-        # Overall performance
-        perf_layout.addWidget(QLabel("Overall Performance:"), 2, 0)
-        self.performance_score_label = QLabel("100%")
-        perf_layout.addWidget(self.performance_score_label, 2, 1)
-        
-        # Queue size
-        perf_layout.addWidget(QLabel("Queue Size:"), 3, 0)
-        self.queue_size_label = QLabel("0")
-        perf_layout.addWidget(self.queue_size_label, 3, 1)
-        
-        # Processing rate
-        perf_layout.addWidget(QLabel("Processing Rate:"), 4, 0)
-        self.processing_rate_label = QLabel("0.00 chunks/sec")
-        perf_layout.addWidget(self.processing_rate_label, 4, 1)
-
-        # Add widgets to layout
-        layout.addWidget(proxy_group)
-        layout.addWidget(auth_group)
-        layout.addWidget(self.proxy_test_btn)
-        layout.addWidget(self.proxy_status_label)
-        layout.addWidget(twitch_group)
-        layout.addWidget(log_group)
-        layout.addWidget(perf_group)
-        layout.addStretch()
-
-        # Connect signals
-        self.proxy_enabled_check.toggled.connect(self.on_proxy_enabled_changed)
-        self.proxy_type_combo.currentTextChanged.connect(self.on_proxy_type_changed)
-        self.proxy_host_input.textChanged.connect(self.update_proxy_status)
-        self.proxy_port_spin.valueChanged.connect(self.update_proxy_status)
-        self.proxy_test_btn.clicked.connect(self.test_proxy_connection)
-
-        # Hook worker debug signal later when worker is created
-
-        # Initialize proxy controls state
-        self.on_proxy_enabled_changed(False)
-
-        return tab
 
     def create_status_bar(self):
         """Create status bar"""
@@ -1358,10 +708,7 @@ class MainWindow(QMainWindow):
         self.performance_bar.setRange(0, 100)
         self.performance_bar.setValue(100)
         self.performance_bar.setFixedWidth(100)
-        self.performance_bar.setStyleSheet(
-            "QProgressBar::chunk { background-color: #4CAF50; }"
-            "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
-        )
+        self.performance_bar.setStyleSheet(perf_bar_style(100))
         self.performance_bar.setToolTip("Performance indicator: 100 = real-time, lower = falling behind")
         
         # Add performance bar to status bar
@@ -1524,18 +871,18 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'auto_reconnect_check'):
             reconnect_config = {
                 'auto_reconnect_enabled': self.auto_reconnect_check.isChecked(),
-                'max_reconnect_attempts': self.max_attempts_spin.value(),
-                'reconnect_delay': self.reconnect_delay_spin.value(),
-                'exponential_backoff': self.exponential_backoff_check.isChecked(),
+                'max_reconnect_attempts': 0,
+                'reconnect_delay': 10,
+                'exponential_backoff': False,
             }
             config.update(reconnect_config)
         else:
             # Default values if UI not yet initialized
             config.update({
                 'auto_reconnect_enabled': True,
-                'max_reconnect_attempts': 5,
+                'max_reconnect_attempts': 0,
                 'reconnect_delay': 10,
-                'exponential_backoff': True,
+                'exponential_backoff': False,
             })
 
         # Add model-specific configuration
@@ -1599,8 +946,13 @@ class MainWindow(QMainWindow):
     def stop_transcription(self):
         """Stop transcription process"""
         if self.audio_worker:
-            self.audio_worker.stop_processing()
-            self.audio_worker.wait()
+            worker = self.audio_worker
+            worker.stop_processing()
+            if not worker.wait(5000):
+                self.status_bar.showMessage("Stopping transcription is still in progress...")
+                worker.requestInterruption()
+                if not worker.wait(2000):
+                    print("Warning: Audio worker did not stop within timeout")
 
         # Reset UI
         self.connect_btn.setEnabled(True)
@@ -1637,8 +989,6 @@ class MainWindow(QMainWindow):
 
     def on_transcript_ready(self, text, timestamp, language, original_text="", translated_text=""):
         """Handle new transcript text"""
-        print(f"🔍 DEBUG: GUI on_transcript_ready - language: '{language}', text: '{text[:50]}...', task_mode: '{self.task_combo.currentText()}'")
-        
         if text.strip():  # Only add non-empty transcripts
             # Create transcript entry with current task mode
             task_mode = self.task_combo.currentText()
@@ -1675,11 +1025,10 @@ class MainWindow(QMainWindow):
                 display_text = self._format_display_text(entry)
                 
                 # Add to appropriate display based on detached state
+                colored_text = self.get_colored_text(display_text, language)
                 if self.is_transcript_detached:
-                    colored_text = self.get_colored_text(display_text, language)
                     self.detached_window.append_text(colored_text)
                 else:
-                    colored_text = self.get_colored_text(display_text, language)
                     self.transcript_display.append(colored_text)
 
             # Store for export (always store, regardless of display filters)
@@ -1695,36 +1044,13 @@ class MainWindow(QMainWindow):
 
     def get_colored_text(self, text, language):
         """Apply color formatting to text based on language"""
-        print(f"🔍 DEBUG: get_colored_text - language: '{language}', color_setting: '{self.non_english_color_combo.currentText()}'")
-        
-        # Check if user wants default coloring (no special coloring)
         color_name = self.non_english_color_combo.currentText()
-        if color_name == "Default":
-            print(f"🔍 DEBUG: Using default coloring (white) for all text")
-            # Even for default, wrap in span to maintain consistent formatting
-            return f'<span style="color: white;">{text}</span>'
 
-        # If no language detected or English, return white text
-        if not language or language.lower() == 'en':
-            print(f"🔍 DEBUG: Returning WHITE for language '{language}'")
-            return f'<span style="color: white;">{text}</span>'
-        
-        print(f"🔍 DEBUG: Returning {color_name.upper()} for non-English language '{language}'")
+        # Default selection, undetected language, or English: standard color
+        if color_name == "Default" or not language or language.lower() == 'en':
+            return colored_line(text, tokens.TRANSCRIPT_TEXT)
 
-        # Get selected color for non-English text
-        color_map = {
-            "green": "green",
-            "red": "red",
-            "blue": "blue",
-            "yellow": "yellow",
-            "cyan": "cyan",
-            "magenta": "magenta",
-            "orange": "orange",
-            "purple": "purple"
-        }
-        
-        color = color_map.get(color_name.lower(), "green")  # Default to green
-        return f'<span style="color: {color};">{text}</span>'
+        return colored_line(text, non_english_color(color_name))
 
     def _seems_english(self, text):
         """Simple heuristic to determine if text appears to be in English"""
@@ -1782,7 +1108,8 @@ class MainWindow(QMainWindow):
                 # If we have both original and translated text
                 original_line = f"[{timestamp}] {lang_tag}{original_non_english}"
                 translated_line = f"[{timestamp}] {translated_text if translated_text else original_text}"
-                return f"{original_line}<br>{translated_line}"
+                # Plain newline: colored_line() converts it to <br> after escaping
+                return f"{original_line}\n{translated_line}"
             else:
                 # For now, show what we have
                 return f"[{timestamp}] {original_text}"
@@ -1856,8 +1183,12 @@ class MainWindow(QMainWindow):
     
     def on_reconnection_attempt(self, attempt, max_attempts):
         """Handle reconnection attempt signal"""
-        self.status_label.setText(f"Reconnecting... ({attempt}/{max_attempts})")
-        self.status_bar.showMessage(f"Reconnection attempt {attempt} of {max_attempts}")
+        if max_attempts <= 0:
+            self.status_label.setText(f"Reconnecting... (attempt {attempt})")
+            self.status_bar.showMessage(f"Reconnection attempt {attempt} (unlimited)")
+        else:
+            self.status_label.setText(f"Reconnecting... ({attempt}/{max_attempts})")
+            self.status_bar.showMessage(f"Reconnection attempt {attempt} of {max_attempts}")
         
     def on_reconnection_success(self):
         """Handle successful reconnection"""
@@ -1882,7 +1213,7 @@ class MainWindow(QMainWindow):
         
         # Show error dialog
         QMessageBox.critical(self, "Reconnection Failed", 
-                           f"Failed to reconnect after multiple attempts:\n{error_msg}\n\n"
+                           f"{error_msg}\n\n"
                            "You can try to reconnect manually using the 'Force Reconnect' button.")
     
     def on_performance_metrics(self, metrics):
@@ -1903,26 +1234,9 @@ class MainWindow(QMainWindow):
                 f"Processing Rate: {metrics.get('processing_rate', 0):.2f} chunks/sec"
             )
             self.performance_bar.setToolTip(tooltip)
-            
+
             # Change color based on performance
-            if performance_score >= 80:
-                # Green for good performance
-                self.performance_bar.setStyleSheet(
-                    "QProgressBar::chunk { background-color: #4CAF50; }"
-                    "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
-                )
-            elif performance_score >= 50:
-                # Yellow for moderate performance
-                self.performance_bar.setStyleSheet(
-                    "QProgressBar::chunk { background-color: #FFC107; }"
-                    "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
-                )
-            else:
-                # Red for poor performance
-                self.performance_bar.setStyleSheet(
-                    "QProgressBar::chunk { background-color: #F44336; }"
-                    "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
-                )
+            self.performance_bar.setStyleSheet(perf_bar_style(performance_score))
             
             # Update detailed metrics in Advanced tab if available
             if hasattr(self, 'current_delay_label'):
@@ -1955,43 +1269,13 @@ class MainWindow(QMainWindow):
             if hasattr(self, 'delay_score_bar'):
                 delay_score = metrics.get('delay_score', 100)
                 self.delay_score_bar.setValue(delay_score)
-                # Change color based on delay score
-                if delay_score >= 80:
-                    self.delay_score_bar.setStyleSheet(
-                        "QProgressBar::chunk { background-color: #4CAF50; }"
-                        "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
-                    )
-                elif delay_score >= 50:
-                    self.delay_score_bar.setStyleSheet(
-                        "QProgressBar::chunk { background-color: #FFC107; }"
-                        "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
-                    )
-                else:
-                    self.delay_score_bar.setStyleSheet(
-                        "QProgressBar::chunk { background-color: #F44336; }"
-                        "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
-                    )
+                self.delay_score_bar.setStyleSheet(perf_bar_style(delay_score))
                     
             # Update processing time score bar
             if hasattr(self, 'processing_score_bar'):
                 processing_score = metrics.get('processing_time_score', 100)
                 self.processing_score_bar.setValue(processing_score)
-                # Change color based on processing score
-                if processing_score >= 80:
-                    self.processing_score_bar.setStyleSheet(
-                        "QProgressBar::chunk { background-color: #4CAF50; }"
-                        "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
-                    )
-                elif processing_score >= 50:
-                    self.processing_score_bar.setStyleSheet(
-                        "QProgressBar::chunk { background-color: #FFC107; }"
-                        "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
-                    )
-                else:
-                    self.processing_score_bar.setStyleSheet(
-                        "QProgressBar::chunk { background-color: #F44336; }"
-                        "QProgressBar { text-align: center; border: 1px solid #555; border-radius: 3px; }"
-                    )
+                self.processing_score_bar.setStyleSheet(perf_bar_style(processing_score))
             
             # Update status bar metrics labels
             if hasattr(self, 'status_delay_label'):
@@ -2114,11 +1398,11 @@ class MainWindow(QMainWindow):
         """Clear all search highlighting from main transcript"""
         cursor = self.transcript_display.textCursor()
         cursor.select(QTextCursor.SelectionType.Document)
-        
+
         # Reset format to default
         default_format = QTextCharFormat()
         default_format.setBackground(QColor(0, 0, 0, 0))  # Transparent
-        default_format.setForeground(QColor(255, 255, 255))  # White text
+        default_format.setForeground(QColor(tokens.TRANSCRIPT_TEXT))
         cursor.setCharFormat(default_format)
         
         # Move cursor to beginning
@@ -2234,17 +1518,12 @@ class MainWindow(QMainWindow):
     def _rebuild_filtered_transcript_display(self):
         """Rebuild transcript display with filtered entries"""
         self.transcript_display.clear()
-        
+
         for entry in self.filtered_transcript_entries:
-            # Use existing coloring logic
-            if entry.get('is_english', True):
-                colored_text = f"<span style='color: white;'>[{entry.get('timestamp', '')}] {entry.get('text', '')}</span>"
-            else:
-                color = self._get_non_english_color()
-                colored_text = f"<span style='color: {color};'>[{entry.get('timestamp', '')}] {entry.get('text', '')}</span>"
-            
-            self.transcript_display.append(colored_text)
-        
+            text = f"[{entry.get('timestamp', '')}] {entry.get('text') or entry.get('original_text', '')}"
+            language = None if entry.get('is_english', True) else entry.get('language')
+            self.transcript_display.append(self.get_colored_text(text, language))
+
         # Maintain smart auto-scroll behavior
         if self._should_auto_scroll(self.transcript_display):
             self._smart_auto_scroll(self.transcript_display)
@@ -2270,19 +1549,10 @@ class MainWindow(QMainWindow):
         """Get color for non-English text based on UI selection"""
         if hasattr(self, 'non_english_color_combo'):
             color_name = self.non_english_color_combo.currentText()
-            color_map = {
-                "Default": "white",
-                "Green": "#4CAF50",
-                "Red": "#F44336", 
-                "Blue": "#2196F3",
-                "Yellow": "#FFEB3B",
-                "Cyan": "#00BCD4",
-                "Magenta": "#E91E63",
-                "Orange": "#FF9800",
-                "Purple": "#9C27B0"
-            }
-            return color_map.get(color_name, "white")
-        return "white"
+            if color_name == "Default":
+                return tokens.TRANSCRIPT_TEXT
+            return non_english_color(color_name)
+        return tokens.TRANSCRIPT_TEXT
     
     def _has_active_filters(self):
         """Check if any filters are currently active"""
@@ -2411,7 +1681,7 @@ class MainWindow(QMainWindow):
             self.detached_window.hide()
             self.transcript_display.show()
             
-            self.detach_btn.setText("🔗 Detach")
+            self.detach_btn.setText("Detach")
             self.detach_btn.setToolTip("Detach transcript to a separate transparent window")
             self.is_transcript_detached = False
         else:
@@ -2422,7 +1692,7 @@ class MainWindow(QMainWindow):
             self.detached_window.raise_()
             self.transcript_display.hide()
             
-            self.detach_btn.setText("🔗 Attach")
+            self.detach_btn.setText("Attach")
             self.detach_btn.setToolTip("Attach transcript back to main window")
             self.is_transcript_detached = True
 
@@ -2469,9 +1739,9 @@ class MainWindow(QMainWindow):
         # Load auto-reconnection settings
         if hasattr(self, 'auto_reconnect_check'):
             self.auto_reconnect_check.setChecked(self.settings.value('auto_reconnect_enabled', True, type=bool))
-            self.max_attempts_spin.setValue(self.settings.value('max_reconnect_attempts', 5, type=int))
-            self.reconnect_delay_spin.setValue(self.settings.value('reconnect_delay', 10, type=int))
-            self.exponential_backoff_check.setChecked(self.settings.value('exponential_backoff', True, type=bool))
+            self.max_attempts_spin.setValue(5)
+            self.reconnect_delay_spin.setValue(10)
+            self.exponential_backoff_check.setChecked(False)
 
         # Load Non-English color preference
         if hasattr(self, 'non_english_color_combo'):
@@ -2554,9 +1824,9 @@ class MainWindow(QMainWindow):
         # Save auto-reconnection settings
         if hasattr(self, 'auto_reconnect_check'):
             self.settings.setValue('auto_reconnect_enabled', self.auto_reconnect_check.isChecked())
-            self.settings.setValue('max_reconnect_attempts', self.max_attempts_spin.value())
-            self.settings.setValue('reconnect_delay', self.reconnect_delay_spin.value())
-            self.settings.setValue('exponential_backoff', self.exponential_backoff_check.isChecked())
+            self.settings.setValue('max_reconnect_attempts', 0)
+            self.settings.setValue('reconnect_delay', 10)
+            self.settings.setValue('exponential_backoff', False)
 
         # Save device preference
         if hasattr(self, 'device_combo'):
@@ -2574,11 +1844,14 @@ class MainWindow(QMainWindow):
                 self.audio_worker.stop_processing()
 
                 # Wait with timeout to prevent hanging
-                if not self.audio_worker.wait(3000):  # 3 second timeout
-                    print("Warning: Audio worker did not stop gracefully, terminating...")
-                    self.audio_worker.terminate()
-                    if not self.audio_worker.wait(1000):  # 1 second timeout for terminate
-                        print("Warning: Audio worker did not terminate, forcing quit...")
+                if not self.audio_worker.wait(5000):
+                    print("Warning: Audio worker did not stop gracefully; requesting interruption...")
+                    self.audio_worker.requestInterruption()
+                    if not self.audio_worker.wait(2000):
+                        print("Warning: Audio worker still running; terminating as last-resort close fallback...")
+                        self.audio_worker.terminate()
+                        if not self.audio_worker.wait(1000):
+                            print("Warning: Audio worker did not terminate before close")
 
             # Save settings
             self.save_settings()
@@ -2598,19 +1871,10 @@ class MainWindow(QMainWindow):
             event.accept()
 
     def apply_dark_theme(self):
-        """Apply dark theme styling"""
-        try:
-            # Get path to stylesheet
-            current_dir = os.path.dirname(os.path.abspath(__file__))
-            style_path = os.path.join(current_dir, 'styles', 'dark_theme.qss')
-
-            if os.path.exists(style_path):
-                with open(style_path, 'r', encoding='utf-8') as f:
-                    self.setStyleSheet(f.read())
-                    
-                # Dark theme applied successfully
-        except Exception as e:
-            print(f"Could not load dark theme: {e}")
+        """Apply dark theme styling - DEPRECATED, now handled by theme_manager"""
+        # Theme is now applied globally by theme_manager in gui_translator.py
+        # This method is kept for backwards compatibility but does nothing
+        pass
 
     def on_proxy_enabled_changed(self, enabled):
         """Handle proxy enabled state change"""
@@ -2749,10 +2013,10 @@ class MainWindow(QMainWindow):
 
             if checked:
                 self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
-                self.always_on_top_btn.setText("📌 On Top")
+                self.always_on_top_btn.setText("On Top")
             else:
                 self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowStaysOnTopHint)
-                self.always_on_top_btn.setText("📌 Stay On Top")
+                self.always_on_top_btn.setText("Stay On Top")
 
             # Restore geometry and show
             self.setGeometry(current_geometry)
@@ -2779,7 +2043,7 @@ class MainWindow(QMainWindow):
             self.hide_non_essential_ui(True)
 
             # Update button text and state
-            self.minimal_mode_btn.setText("🖥️ Full Mode")
+            self.minimal_mode_btn.setText("Full Mode")
             self.is_minimal_mode = True
 
             # Make window frameless for true overlay experience
@@ -2797,7 +2061,7 @@ class MainWindow(QMainWindow):
             print(f"Error entering minimal mode: {e}")
             # Fallback: just hide UI elements without changing flags
             self.hide_non_essential_ui(True)
-            self.minimal_mode_btn.setText("🖥️ Full Mode")
+            self.minimal_mode_btn.setText("Full Mode")
             self.is_minimal_mode = True
 
     def exit_minimal_mode(self):
@@ -2805,7 +2069,7 @@ class MainWindow(QMainWindow):
         try:
             # Update state first
             self.is_minimal_mode = False
-            self.minimal_mode_btn.setText("📺 Minimal Mode")
+            self.minimal_mode_btn.setText("Minimal Mode")
 
             # Restore window flags
             new_flags = Qt.WindowType.Window
@@ -2832,62 +2096,29 @@ class MainWindow(QMainWindow):
             print(f"Error exiting minimal mode: {e}")
             # Fallback: just show UI elements
             self.hide_non_essential_ui(False)
-            self.minimal_mode_btn.setText("📺 Minimal Mode")
+            self.minimal_mode_btn.setText("Minimal Mode")
             self.is_minimal_mode = False
 
     def hide_non_essential_ui(self, hide):
-        """Hide or show non-essential UI elements for minimal mode"""
-        # Get the central widget and main splitter
-        central_widget = self.centralWidget()
-        if not central_widget:
-            return
+        """Hide or show non-essential UI elements for minimal mode.
 
-        # Find the splitter
-        splitter = None
-        for child in central_widget.findChildren(QSplitter):
-            splitter = child
-            break
+        Keeps only the transcript display (and its scroll-paused indicator)
+        visible; everything else is chrome.
+        """
+        visible = not hide
 
-        if not splitter:
-            return
+        self.connection_bar.setVisible(visible)
+        self.settings_panel.setVisible(visible)
 
-        self.splitter = splitter  # Store reference for later use
-
-        # Hide/show the right panel (configuration panel)
-        if splitter.count() >= 2:
-            right_panel = splitter.widget(1)
-            if right_panel:
-                right_panel.setVisible(not hide)
-
-        # Hide/show parts of the left panel except transcript
-        if splitter.count() >= 1:
-            left_panel = splitter.widget(0)
-            if left_panel:
-                # Find all child widgets and hide non-transcript elements
-                for child in left_panel.findChildren(QWidget):
-                    if isinstance(child, QGroupBox):
-                        if "Live Transcript" not in child.title():
-                            child.setVisible(not hide)
-                        else:
-                            # For the transcript group, hide controls but keep the transcript
-                            transcript_group = child
-                            for group_child in transcript_group.findChildren(QWidget):
-                                if isinstance(group_child, (QPushButton, QComboBox, QLabel, QSlider)):
-                                    # Hide overlay controls in minimal mode too
-                                    parent_layout = group_child.parent()
-                                    if parent_layout and hasattr(parent_layout, 'parent'):
-                                        layout_parent = parent_layout.parent()
-                                        if layout_parent == transcript_group:
-                                            group_child.setVisible(not hide)
+        tp = self.transcript_panel
+        tp.toolbar_widget.setVisible(visible)
+        tp.action_row_widget.setVisible(visible)
+        # Collapsible rows: restore per their toggle state, never force-show
+        tp.advanced_filters_widget.setVisible(visible and self.show_filters_btn.isChecked())
+        tp.display_options_widget.setVisible(visible and self.show_display_btn.isChecked())
 
         # Always hide status bar and menu bar in minimal mode
-        if hide:
-            if self.statusBar():
-                self.statusBar().hide()
-            if self.menuBar():
-                self.menuBar().hide()
-        else:
-            if self.statusBar():
-                self.statusBar().show()
-            if self.menuBar():
-                self.menuBar().show()
+        if self.statusBar():
+            self.statusBar().setVisible(visible)
+        if self.menuBar():
+            self.menuBar().setVisible(visible)

@@ -11,6 +11,9 @@ from datetime import datetime
 import json
 import urllib.request
 import urllib.error
+import urllib.parse
+import threading
+from pathlib import Path
 from PySide6.QtCore import QThread, Signal, QTimer
 import subprocess
 import numpy as np
@@ -34,6 +37,68 @@ from core.auto_save import create_auto_save_manager
 from core.config import AutoSaveConfig
 from core.performance_monitor import PerformanceMonitor
 from core.process_manager import ProcessManager
+from core.retry_policy import (
+    OFFLINE_RETRY_INTERVAL_SECONDS,
+    POST_CONNECT_OFFLINE_TIMEOUT_SECONDS,
+    OfflineRetryPolicy,
+    StreamUnavailableError,
+    wait_for_retry_delay,
+)
+
+
+def _hidden_subprocess_kwargs():
+    """Keep console child processes hidden when the GUI is launched with pythonw."""
+    if os.name != 'nt':
+        return {}
+
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    return {
+        'creationflags': subprocess.CREATE_NO_WINDOW,
+        'startupinfo': startupinfo,
+    }
+
+
+def _popen_hidden(args, **kwargs):
+    kwargs.update(_hidden_subprocess_kwargs())
+    return subprocess.Popen(args, **kwargs)
+
+
+def _run_ffmpeg_async_hidden(stream_spec, pipe_stdin=False, pipe_stdout=False, pipe_stderr=False):
+    args = ffmpeg.compile(stream_spec)
+    return _popen_hidden(
+        args,
+        stdin=subprocess.PIPE if pipe_stdin else None,
+        stdout=subprocess.PIPE if pipe_stdout else None,
+        stderr=subprocess.PIPE if pipe_stderr else None,
+    )
+
+
+def _redact_url_credentials(value):
+    """Return a URL string with embedded proxy credentials removed."""
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        return value
+
+    if not parsed.scheme or not parsed.netloc or ("@" not in parsed.netloc):
+        return value
+
+    host = parsed.hostname or ""
+    if parsed.port:
+        host = f"{host}:{parsed.port}"
+    return urllib.parse.urlunsplit((parsed.scheme, f"***:***@{host}", parsed.path, parsed.query, parsed.fragment))
+
+
+def _streamlink_command_base():
+    """Prefer Streamlink from the same venv as the running GUI."""
+    scripts_dir = Path(sys.executable).resolve().parent
+    for executable_name in ("streamlink.exe", "streamlink"):
+        candidate = scripts_dir / executable_name
+        if candidate.exists():
+            return [str(candidate)]
+    return ["streamlink"]
+
 
 try:
     from translator import RingBuffer, open_stream
@@ -61,7 +126,7 @@ class AudioWorker(QThread):
     error_occurred = Signal(str)  # error message
     model_loading_progress = Signal(int)  # progress percentage
     connection_lost = Signal()  # connection lost signal
-    reconnection_attempt = Signal(int, int)  # attempt_number, max_attempts
+    reconnection_attempt = Signal(int, int)  # attempt_number, max_attempts (0 means unlimited)
     reconnection_success = Signal()  # successful reconnection
     reconnection_failed = Signal(str)  # final reconnection failure
     twitch_status_changed = Signal(str)  # twitch token usage/status updates
@@ -79,6 +144,8 @@ class AudioWorker(QThread):
         self.streamlink_process = None
         self._writer_thread = None
         self.process_manager = ProcessManager(timeout=5)  # 5 second timeout for cleanup
+        self._cleanup_lock = threading.Lock()
+        self._cleanup_done = False
         
         # Audio processing state
         self._rolling_audio = None
@@ -92,22 +159,21 @@ class AudioWorker(QThread):
         
         # Auto-reconnection settings
         self.auto_reconnect_enabled = config.get('auto_reconnect_enabled', True)
-        self.max_reconnect_attempts = config.get('max_reconnect_attempts', 5)
-        self.reconnect_delay = config.get('reconnect_delay', 10)  # seconds
-        self.reconnection_strategy = (ReconnectionStrategy.EXPONENTIAL_BACKOFF 
-                                    if config.get('exponential_backoff', True) 
-                                    else ReconnectionStrategy.LINEAR_BACKOFF)
+        self.max_reconnect_attempts = 0  # 0 means unlimited in GUI status signals
+        self.reconnect_delay = OFFLINE_RETRY_INTERVAL_SECONDS
+        self.reconnection_strategy = ReconnectionStrategy.LINEAR_BACKOFF
         
         # Reconnection tracking
         self.reconnect_attempts = 0
         self.initial_connection_successful = False
         self.is_reconnecting = False  # Legacy compatibility
+        self.retry_policy = OfflineRetryPolicy()
         
         # Performance monitoring
         self.performance_monitor = PerformanceMonitor()
         
         # Legacy compatibility attributes
-        self.exponential_backoff = config.get('exponential_backoff', True)
+        self.exponential_backoff = False
         
         # Dual processing configuration
         self.enable_dual_processing = config.get('enable_dual_processing', True)  # Enable by default when needed
@@ -149,6 +215,24 @@ class AudioWorker(QThread):
             print(error_msg)
             self.debug_log.emit(error_msg)
             # Still continue without auto-save rather than failing completely
+
+    def _debug(self, message: str):
+        """Send diagnostic messages to the GUI debug log, with optional console mirroring."""
+        self.debug_log.emit(message)
+        if os.environ.get("STREAM_WHISPERER_DEBUG_CONSOLE") == "1":
+            print(message)
+
+    def _redact_command_args(self, args):
+        """Redact proxy credentials and Twitch tokens from command output."""
+        redacted = []
+        for arg in args:
+            if arg.startswith("--twitch-api-header"):
+                redacted.append("--twitch-api-header=<redacted>")
+            elif "Authorization=OAuth " in arg:
+                redacted.append("Authorization=OAuth <redacted>")
+            else:
+                redacted.append(_redact_url_credentials(arg))
+        return redacted
     
     def _set_connection_state(self, state: ConnectionState):
         """Update connection state and emit status signals"""
@@ -160,8 +244,8 @@ class AudioWorker(QThread):
         elif state == ConnectionState.CONNECTED:
             self.stream_status_changed.emit("Connected - Processing audio")
         elif state == ConnectionState.RECONNECTING:
-            self.stream_status_changed.emit(f"Reconnecting... (attempt {self.reconnect_attempts + 1}/{self.max_reconnect_attempts})")
-            self.reconnection_attempt.emit(self.reconnect_attempts + 1, self.max_reconnect_attempts)
+            self.stream_status_changed.emit(f"Reconnecting... (attempt {self.reconnect_attempts}, unlimited)")
+            self.reconnection_attempt.emit(self.reconnect_attempts, 0)
         elif state == ConnectionState.FAILED:
             self.stream_status_changed.emit("Connection failed")
         elif state == ConnectionState.DISCONNECTED:
@@ -187,12 +271,13 @@ class AudioWorker(QThread):
                     self._process_audio_stream()
                     
                 # If we reach here, either stream ended naturally or connection was lost
-                if not self.should_stop and self.auto_reconnect_enabled and not self.is_reconnecting:
+                if not self.should_stop and self.auto_reconnect_enabled:
                     if self._should_attempt_reconnection():
-                        self._attempt_reconnection()
+                        if not self._attempt_reconnection():
+                            break
                         continue
                     else:
-                        self.reconnection_failed.emit("Maximum reconnection attempts reached")
+                        self._emit_reconnect_stop_status()
                         break
                 else:
                     break
@@ -200,36 +285,52 @@ class AudioWorker(QThread):
             except (ConnectionError, TimeoutError) as e:
                 self.error_occurred.emit(f"Network connection error: {str(e)}")
                 if not self.auto_reconnect_enabled or not self._should_attempt_reconnection():
+                    if self.auto_reconnect_enabled and not self.should_stop:
+                        self._emit_reconnect_stop_status()
                     break
-                self._attempt_reconnection()
+                if not self._attempt_reconnection():
+                    break
             except ffmpeg.Error as e:
                 self.error_occurred.emit(f"FFmpeg error: {str(e)}")
                 if not self.auto_reconnect_enabled or not self._should_attempt_reconnection():
+                    if self.auto_reconnect_enabled and not self.should_stop:
+                        self._emit_reconnect_stop_status()
                     break
-                self._attempt_reconnection()
+                if not self._attempt_reconnection():
+                    break
             except subprocess.CalledProcessError as e:
                 self.error_occurred.emit(f"Subprocess error (exit code {e.returncode}): {str(e)}")
                 if not self.auto_reconnect_enabled or not self._should_attempt_reconnection():
+                    if self.auto_reconnect_enabled and not self.should_stop:
+                        self._emit_reconnect_stop_status()
                     break
-                self._attempt_reconnection()
+                if not self._attempt_reconnection():
+                    break
             except (FileNotFoundError, PermissionError) as e:
                 self.error_occurred.emit(f"File system error: {str(e)}")
                 if not self.auto_reconnect_enabled or not self._should_attempt_reconnection():
+                    if self.auto_reconnect_enabled and not self.should_stop:
+                        self._emit_reconnect_stop_status()
                     break
-                self._attempt_reconnection()
+                if not self._attempt_reconnection():
+                    break
             except Exception as e:
                 self.error_occurred.emit(f"Unexpected fatal error: {str(e)}")
                 if not self.auto_reconnect_enabled or not self._should_attempt_reconnection():
+                    if self.auto_reconnect_enabled and not self.should_stop:
+                        self._emit_reconnect_stop_status()
                     break
-                self._attempt_reconnection()
+                if not self._attempt_reconnection():
+                    break
                 
         self.cleanup()
         
     def _establish_connection(self):
         """Establish connection to stream and load model"""
         try:
+            self._cleanup_done = False
             if self.is_reconnecting:
-                self.stream_status_changed.emit(f"Reconnecting... (attempt {self.reconnect_attempts + 1}/{self.max_reconnect_attempts})")
+                self.stream_status_changed.emit(f"Reconnecting... (attempt {self.reconnect_attempts}, unlimited)")
             else:
                 self.stream_status_changed.emit("Initializing...")
             
@@ -315,14 +416,16 @@ class AudioWorker(QThread):
                 except Exception:
                     pass
 
+                faster_whisper_load_error = None
                 if faster_whisper_args:
                     import torch
-                    # Import inside a try so failures don't crash the process (we'll fallback to Whisper CPU)
+                    # Import inside a try so failures can produce actionable backend errors.
                     try:
                         from faster_whisper import WhisperModel
                     except Exception as e:
-                        self.stream_status_changed.emit(f"faster-whisper unavailable ({e}); using Whisper instead…")
-                        faster_whisper_args = None
+                        faster_whisper_load_error = e
+                        self.stream_status_changed.emit(f"Faster-Whisper unavailable: {e}")
+                        faster_whisper_args = {}
 
                     # Determine device from config for faster-whisper
                     device_setting = self.config.get('device', 'auto')
@@ -360,9 +463,10 @@ class AudioWorker(QThread):
                             self.stream_status_changed.emit(f"Loaded Faster-Whisper '{model_id}' on device: {device}")
                             self.current_device = device
                             self.device_changed.emit(device)
-                        except Exception:
+                        except Exception as e:
                             # Graceful CPU fallback when CUDA/cuDNN libs are missing or initialization fails
                             if device == "cuda":
+                                faster_whisper_load_error = e
                                 self.stream_status_changed.emit("CUDA initialization failed; falling back to CPU for Faster-Whisper…")
                                 cpu_compute = get_faster_whisper_compute_type_for_device('cpu')
                                 try:
@@ -370,12 +474,12 @@ class AudioWorker(QThread):
                                     self.current_device = "cpu"
                                     self.stream_status_changed.emit(f"Loaded Faster-Whisper '{model_id}' on device: cpu")
                                     self.device_changed.emit("cpu")
-                                except Exception:
-                                    # If even CPU path fails, fall back to standard Whisper
-                                    faster_whisper_args = None
+                                except Exception as cpu_error:
+                                    faster_whisper_load_error = cpu_error
+                                    faster_whisper_args = {}
                             else:
-                                # If it wasn't a CUDA issue but loading still failed, fall back to standard Whisper
-                                faster_whisper_args = None
+                                faster_whisper_load_error = e
+                                faster_whisper_args = {}
                 elif whisper_cpp_args:
                     # whisper.cpp implementation with Metal acceleration (macOS only)
                     import sys
@@ -451,7 +555,16 @@ class AudioWorker(QThread):
                         whisper_cpp_args = None
                 if not faster_whisper_args and not whisper_cpp_args:
                     # Use standard OpenAI Whisper (if neither faster-whisper nor whisper.cpp are available/working)
-                    import whisper
+                    try:
+                        import whisper
+                    except ImportError as e:
+                        message = (
+                            "OpenAI Whisper is not installed. Select a Faster-Whisper model/backend "
+                            "or install openai-whisper."
+                        )
+                        if faster_whisper_load_error:
+                            message += f" Faster-Whisper load error: {faster_whisper_load_error}"
+                        raise ImportError(message) from e
                     import torch
                     
                     # Determine device from config with MPS support
@@ -518,6 +631,9 @@ class AudioWorker(QThread):
                         else:
                             raise
                 
+                self.processing_config['faster_whisper_args'] = faster_whisper_args if faster_whisper_args else None
+                self.processing_config['whisper_cpp_args'] = whisper_cpp_args if whisper_cpp_args else None
+
                 if not self.is_reconnecting:
                     self.model_loading_progress.emit(60)
                 
@@ -547,57 +663,71 @@ class AudioWorker(QThread):
             if not self.is_reconnecting:
                 self.model_loading_progress.emit(100)
             
-            if self.is_reconnecting:
+            first_success = not self.initial_connection_successful
+            self.initial_connection_successful = True
+            self.retry_policy.mark_connected()
+
+            if self.is_reconnecting and not first_success:
                 self.reconnection_success.emit()
                 self.stream_status_changed.emit("Reconnected successfully - Processing audio...")
                 self.reconnect_attempts = 0  # Reset counter on successful reconnection
                 self.is_reconnecting = False
             else:
                 self.stream_status_changed.emit("Connected - Processing audio...")
-                self.initial_connection_successful = True
-                
-                # Start a new auto-save session for new connections (not reconnections)
-                if self.auto_save_manager:
-                    try:
-                        self.auto_save_manager.start_new_session()
-                    except Exception as e:
-                        print(f"Warning: Could not start auto-save session: {e}")
+                if self.is_reconnecting:
+                    self.reconnection_success.emit()
+                    self.reconnect_attempts = 0
+                    self.is_reconnecting = False
+
+            # Start a new auto-save session once the run first connects, even if
+            # it had to wait through offline retries first.
+            if first_success and self.auto_save_manager:
+                try:
+                    self.auto_save_manager.start_new_session()
+                except Exception as e:
+                    print(f"Warning: Could not start auto-save session: {e}")
             
             return True
             
         except (ConnectionError, TimeoutError) as e:
             if self.is_reconnecting:
-                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts + 1} failed - network error: {str(e)}")
+                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts} failed - network error: {str(e)}")
             else:
                 self.error_occurred.emit(f"Network connection failed: {str(e)}")
             return False
         except ffmpeg.Error as e:
             if self.is_reconnecting:
-                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts + 1} failed - FFmpeg error: {str(e)}")
+                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts} failed - FFmpeg error: {str(e)}")
             else:
                 self.error_occurred.emit(f"FFmpeg connection failed: {str(e)}")
             return False
         except subprocess.CalledProcessError as e:
             if self.is_reconnecting:
-                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts + 1} failed - subprocess error: {str(e)}")
+                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts} failed - subprocess error: {str(e)}")
             else:
                 self.error_occurred.emit(f"Subprocess failed (exit code {e.returncode}): {str(e)}")
             return False
         except ImportError as e:
             if self.is_reconnecting:
-                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts + 1} failed - missing dependencies: {str(e)}")
+                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts} failed - missing dependencies: {str(e)}")
             else:
                 self.error_occurred.emit(f"Connection failed - missing dependencies: {str(e)}")
             return False
         except (FileNotFoundError, PermissionError) as e:
             if self.is_reconnecting:
-                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts + 1} failed - file system error: {str(e)}")
+                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts} failed - file system error: {str(e)}")
             else:
                 self.error_occurred.emit(f"Connection failed - file system error: {str(e)}")
             return False
+        except StreamUnavailableError as e:
+            if self.is_reconnecting:
+                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts} found no playable stream: {str(e)}")
+            else:
+                self.stream_status_changed.emit(str(e))
+            return False
         except Exception as e:
             if self.is_reconnecting:
-                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts + 1} failed - unexpected error: {str(e)}")
+                self.stream_status_changed.emit(f"Reconnection attempt {self.reconnect_attempts} failed - unexpected error: {str(e)}")
             else:
                 self.error_occurred.emit(f"Connection failed - unexpected error: {str(e)}")
             return False
@@ -732,7 +862,7 @@ class AudioWorker(QThread):
                         if hasattr(self.model, 'transcribe') and hasattr(self.model, 'auto_detect_language'):
                             # pywhispercpp API
                             current_task = decode_options.get('task', 'transcribe')
-                            print(f"🔍 DEBUG: Using pywhispercpp API for Metal transcription, task: {current_task}")
+                            self._debug(f"Using pywhispercpp API for Metal transcription, task: {current_task}")
                             
                             # Handle task mode for pywhispercpp
                             if current_task == 'translate':
@@ -749,12 +879,12 @@ class AudioWorker(QThread):
                                 # Get language from first segment if available
                                 if hasattr(segments[0], 'language') and segments[0].language:
                                     decoded_language = segments[0].language
-                                    print(f"🔍 DEBUG: pywhispercpp segment language: '{decoded_language}'")
+                                    self._debug(f"pywhispercpp segment language: '{decoded_language}'")
                                 elif hasattr(segments[0], 'text') and current_task != 'translate':
                                     # Only auto-detect for transcribe mode; translate mode should be 'en'
                                     # Auto-detect language if not provided
                                     detected_lang = self.model.auto_detect_language(input_audio)
-                                    print(f"🔍 DEBUG: pywhispercpp auto-detect returned: {detected_lang} (type: {type(detected_lang)})")
+                                    self._debug(f"pywhispercpp auto-detect returned: {detected_lang} (type: {type(detected_lang)})")
                                     # Handle complex tuple return format: ((language, confidence), {all_languages})
                                     if isinstance(detected_lang, (tuple, list)) and len(detected_lang) >= 1:
                                         first_element = detected_lang[0]
@@ -766,11 +896,11 @@ class AudioWorker(QThread):
                                             decoded_language = str(first_element) if first_element else ""
                                     else:
                                         decoded_language = str(detected_lang) if detected_lang else ""
-                                    print(f"🔍 DEBUG: pywhispercpp processed language: '{decoded_language}'")
+                                    self._debug(f"pywhispercpp processed language: '{decoded_language}'")
                                 elif current_task == 'translate':
                                     # For translate mode, we need to detect original language but output is English
                                     detected_lang = self.model.auto_detect_language(input_audio)
-                                    print(f"🔍 DEBUG: pywhispercpp translate mode auto-detect: {detected_lang}")
+                                    self._debug(f"pywhispercpp translate mode auto-detect: {detected_lang}")
                                     if isinstance(detected_lang, (tuple, list)) and len(detected_lang) >= 1:
                                         first_element = detected_lang[0]
                                         if isinstance(first_element, (tuple, list)) and len(first_element) >= 1:
@@ -779,7 +909,7 @@ class AudioWorker(QThread):
                                             decoded_language = str(first_element) if first_element else ""
                                     else:
                                         decoded_language = str(detected_lang) if detected_lang else ""
-                                    print(f"🔍 DEBUG: pywhispercpp translate detected language: '{decoded_language}'")
+                                    self._debug(f"pywhispercpp translate detected language: '{decoded_language}'")
                                     
                                 # Combine all segment texts
                                 for segment in segments:
@@ -798,13 +928,13 @@ class AudioWorker(QThread):
                                         decoded_language = 'en'
                                     else:
                                         decoded_language = decoded_language.lower().strip()
-                                print(f"🔍 DEBUG: pywhispercpp normalized: '{original_lang}' → '{decoded_language}'")
+                                self._debug(f"pywhispercpp normalized: '{original_lang}' -> '{decoded_language}'")
                             
                             new_prefix = decoded_text
                         else:
                             # Standard whispercpp API (returns dict)
                             current_task = decode_options.get('task', 'transcribe')
-                            print(f"🔍 DEBUG: Using standard whispercpp API for Metal transcription, task: {current_task}")
+                            self._debug(f"Using standard whispercpp API for Metal transcription, task: {current_task}")
                             
                             # Handle task mode for standard whispercpp
                             if current_task == 'translate':
@@ -816,13 +946,13 @@ class AudioWorker(QThread):
                                 result = self.model.transcribe(input_audio, language='en')
                                 decoded_text = result.get("text", "")
                                 decoded_language = original_language  # Store the detected original language
-                                print(f"🔍 DEBUG: whispercpp translate mode - original: '{original_language}', translated text: '{decoded_text[:50]}...'")
+                                self._debug(f"whispercpp translate mode - original language: '{original_language}'")
                             else:
                                 # For transcribe mode, just transcribe in original language
                                 result = self.model.transcribe(input_audio)
                                 decoded_text = result.get("text", "")
                                 decoded_language = result.get("language", "")
-                                print(f"🔍 DEBUG: whispercpp transcribe mode - text: '{decoded_text[:50]}...', language: '{decoded_language}'")
+                                self._debug(f"whispercpp transcribe mode - language: '{decoded_language}'")
                             
                             # Clean up language code - ensure English is properly detected
                             original_lang = decoded_language
@@ -834,7 +964,7 @@ class AudioWorker(QThread):
                                     decoded_language = 'en'
                                 else:
                                     decoded_language = decoded_language.lower().strip()
-                            print(f"🔍 DEBUG: whispercpp normalized: '{original_lang}' → '{decoded_language}'")
+                            self._debug(f"whispercpp normalized: '{original_lang}' -> '{decoded_language}'")
                             
                             new_prefix = decoded_text
                     except Exception as e:
@@ -911,9 +1041,9 @@ class AudioWorker(QThread):
                     
                     # Handle result format differences between standard Whisper and whisper.cpp
                     if self.current_device == "metal":  # whisper.cpp result format
-                        print(f"🔍 DEBUG: Processing Metal device result format")
+                        self._debug("Processing Metal device result format")
                         raw_language = "" if language else result.get("language", "")
-                        print(f"🔍 DEBUG: Metal raw_language: '{raw_language}', language param: '{language}'")
+                        self._debug(f"Metal raw_language: '{raw_language}', language param: '{language}'")
                         
                         # Normalize language code for Metal device
                         if raw_language:
@@ -923,10 +1053,10 @@ class AudioWorker(QThread):
                                 decoded_language = 'en'
                             else:
                                 decoded_language = clean_lang.lower().strip()
-                            print(f"🔍 DEBUG: Metal device normalized: '{raw_language}' → '{decoded_language}'")
+                            self._debug(f"Metal device normalized: '{raw_language}' -> '{decoded_language}'")
                         else:
                             decoded_language = ""
-                            print(f"🔍 DEBUG: Metal device - no language detected, setting to empty")
+                            self._debug("Metal device - no language detected, setting to empty")
                         
                         decoded_text = result.get("text", "")
                         new_prefix = decoded_text  # whisper.cpp doesn't support prefix conditioning
@@ -970,7 +1100,7 @@ class AudioWorker(QThread):
                 
                 # Apply comprehensive language normalization for GUI consistency
                 original_lang = decoded_language  # For debugging
-                print(f"🔍 DEBUG: Final normalization input: '{decoded_language}' (device: {self.current_device})")
+                self._debug(f"Final normalization input: '{decoded_language}' (device: {self.current_device})")
                 if decoded_language:
                     # Remove any extra formatting or brackets first
                     decoded_language = decoded_language.strip('()[]')
@@ -983,10 +1113,9 @@ class AudioWorker(QThread):
                 
                 # Debug logging to track language detection
                 if original_lang != decoded_language:
-                    print(f"🔍 DEBUG: Final normalized: '{original_lang}' → '{decoded_language}'")
-                    self.debug_log.emit(f"Language normalized: '{original_lang}' → '{decoded_language}'")
+                    self._debug(f"Language normalized: '{original_lang}' -> '{decoded_language}'")
                 else:
-                    print(f"🔍 DEBUG: No normalization needed: '{decoded_language}'")
+                    self._debug(f"No normalization needed: '{decoded_language}'")
                 
                 needs_dual_processing = (
                     self.enable_dual_processing and 
@@ -995,7 +1124,7 @@ class AudioWorker(QThread):
                     decoded_language.lower() != 'en'
                 )
                 
-                print(f"🔍 DEBUG: Dual processing check - enabled: {self.enable_dual_processing}, task: {current_task}, language: '{decoded_language}', needs_dual: {needs_dual_processing}")
+                self._debug(f"Dual processing check - enabled: {self.enable_dual_processing}, task: {current_task}, language: '{decoded_language}', needs_dual: {needs_dual_processing}")
                 
                 if needs_dual_processing:
                     # We already have the translated text in decoded_text
@@ -1011,7 +1140,7 @@ class AudioWorker(QThread):
                         self.debug_log.emit(f"Dual processing failed due to unexpected error, using single result: {e}")
                         original_text = ""
                 
-                print(f"🔍 DEBUG: About to emit transcript - text: '{decoded_text[:50]}...', language: '{decoded_language}', device: {self.current_device}")
+                self._debug(f"Emitting transcript event, language: '{decoded_language}', device: {self.current_device}")
                 self.transcript_ready.emit(decoded_text, timestamp, decoded_language, original_text, translated_text)
                 
                 # Record processing time for performance monitoring
@@ -1086,35 +1215,56 @@ class AudioWorker(QThread):
     
     def _should_attempt_reconnection(self):
         """Determine if we should attempt reconnection"""
-        # Allow reconnection attempts even if the first connection hasn't succeeded yet
-        return (self.auto_reconnect_enabled and 
-                self.reconnect_attempts < self.max_reconnect_attempts)
+        if not self.auto_reconnect_enabled:
+            return False
+        self.retry_policy.mark_offline()
+        return not self.retry_policy.should_stop_after_timeout()
     
     def _attempt_reconnection(self):
-        """Attempt to reconnect with exponential backoff"""
+        """Attempt to reconnect with the fixed offline retry policy."""
         self.is_reconnecting = True
         self.reconnect_attempts += 1
-        
-        # Calculate delay with exponential backoff
-        if self.exponential_backoff:
-            delay = self.reconnect_delay * (2 ** (self.reconnect_attempts - 1))
-            delay = min(delay, 120)  # Cap at 2 minutes
+        delay = OFFLINE_RETRY_INTERVAL_SECONDS
+
+        self.reconnection_attempt.emit(self.reconnect_attempts, 0)
+        if self.initial_connection_successful:
+            elapsed = int(self.retry_policy.offline_elapsed())
+            remaining = int(self.retry_policy.offline_remaining())
+            self.stream_status_changed.emit(
+                f"Stream offline for {elapsed}s. Retrying in {delay}s; "
+                f"stopping in {remaining}s if it stays offline... (attempt {self.reconnect_attempts})"
+            )
         else:
-            delay = self.reconnect_delay
-        
-        self.reconnection_attempt.emit(self.reconnect_attempts, self.max_reconnect_attempts)
-        self.stream_status_changed.emit(f"Connection lost. Retrying in {delay} seconds... (attempt {self.reconnect_attempts}/{self.max_reconnect_attempts})")
+            self.stream_status_changed.emit(
+                f"Channel appears offline. Retrying every {delay}s until it goes online... "
+                f"(attempt {self.reconnect_attempts})"
+            )
         
         # Cleanup current connection
         self.cleanup()
         
         # Wait before reconnection attempt
-        start_time = time.time()
-        while time.time() - start_time < delay and not self.should_stop:
-            time.sleep(0.1)
-        
-        if self.should_stop:
-            return
+        waited = wait_for_retry_delay(
+            delay,
+            should_cancel=lambda: self.should_stop,
+            should_stop=self.retry_policy.should_stop_after_timeout,
+        )
+        if self.retry_policy.should_stop_after_timeout():
+            self._emit_reconnect_stop_status()
+            return False
+        return waited and not self.should_stop
+
+    def _emit_reconnect_stop_status(self):
+        """Emit a clear final status when the post-connect offline timeout expires."""
+        if self.retry_policy.should_stop_after_timeout():
+            message = (
+                "Stream stayed offline/disconnected for "
+                f"{POST_CONNECT_OFFLINE_TIMEOUT_SECONDS} seconds after connecting. Stopping."
+            )
+        else:
+            message = "Auto-reconnection stopped."
+        self.stream_status_changed.emit(message)
+        self.reconnection_failed.emit(message)
     
     def open_stream_with_proxy(self, stream, direct_url, preferred_quality, proxy_config=None):
         """Open stream with optional proxy support - adapted from translator.py"""
@@ -1129,10 +1279,10 @@ class AudioWorker(QThread):
             except Exception:
                 pass
             try:
-                process = (
+                process = _run_ffmpeg_async_hidden(
                     ffmpeg.input(stream, loglevel="panic")
-                    .output("pipe:", format="s16le", acodec="pcm_s16le", ac=1, ar=SAMPLE_RATE)
-                    .run_async(pipe_stdout=True)
+                    .output("pipe:", format="s16le", acodec="pcm_s16le", ac=1, ar=SAMPLE_RATE),
+                    pipe_stdout=True,
                 )
             except ffmpeg.Error as e:
                 raise RuntimeError(f"Failed to load audio: {e.stderr.decode()}") from e
@@ -1143,6 +1293,11 @@ class AudioWorker(QThread):
         import subprocess
         import threading
         
+        twitch_token = None
+        is_twitch_url = 'twitch.tv/' in stream.lower()
+        if is_twitch_url and hasattr(self, 'config'):
+            twitch_token = self.config.get('twitch_auth_token')
+
         # Configure streamlink session with proxy if provided
         session = streamlink.Streamlink()
         if proxy_config and proxy_config.get('host'):
@@ -1165,7 +1320,14 @@ class AudioWorker(QThread):
             self.stream_status_changed.emit(f"Using proxy: {proxy_type}://{proxy_host}:{proxy_port}")
         
         try:
-            stream_options = session.streams(stream)
+            streamlink_options = None
+            if twitch_token:
+                from streamlink.options import Options
+                streamlink_options = Options({
+                    'api-header': [('Authorization', f'OAuth {twitch_token}')]
+                })
+
+            stream_options = session.streams(stream, options=streamlink_options)
         except (ConnectionError, TimeoutError) as e:
             raise RuntimeError(f"Failed to get stream info - network error: {str(e)}") from e
         except subprocess.CalledProcessError as e:
@@ -1174,7 +1336,7 @@ class AudioWorker(QThread):
             raise RuntimeError(f"Failed to get stream info - unexpected error: {str(e)}") from e
             
         if not stream_options:
-            raise RuntimeError(f"No playable streams found on this URL: {stream}")
+            raise StreamUnavailableError(f"No playable streams found on this URL: {stream}")
     
         option = None
         for quality in [preferred_quality, 'audio_only', 'audio_mp4a', 'audio_opus', 'best']:
@@ -1212,8 +1374,8 @@ class AudioWorker(QThread):
                 except Exception:
                     pass
     
-        # Build streamlink command with proxy support
-        cmd = ['streamlink', stream, option, "-O"]
+        # Build streamlink command with proxy support.
+        cmd = [*_streamlink_command_base(), '-O']
         
         # Add proxy to streamlink command if configured
         if proxy_config and proxy_config.get('host'):
@@ -1233,38 +1395,36 @@ class AudioWorker(QThread):
             if proxy_type in ['https']:
                 cmd.extend(['--https-proxy', proxy_url])
         
-        # Twitch-specific options: auth token header and ad suppression
+        # Twitch-specific options: auth token header
         try:
-            if 'twitch.tv/' in stream:
+            if is_twitch_url:
                 # Apply user-provided token if present
-                token = self.config.get('twitch_auth_token') if hasattr(self, 'config') else None
-                if token:
-                    cmd.append(f'--twitch-api-header=Authorization=OAuth {token}')
+                if twitch_token:
+                    cmd.append(f'--twitch-api-header=Authorization=OAuth {twitch_token}')
                     self.debug_log.emit('Applied Twitch OAuth header to Streamlink command')
                     self.twitch_status_changed.emit('Twitch token applied to Streamlink request')
-                # Attempt to disable ads via Streamlink plugin
-                cmd.append('--twitch-disable-ads')
-                self.debug_log.emit('Enabled Streamlink --twitch-disable-ads')
-                if not token:
-                    self.twitch_status_changed.emit('No Twitch token set (using ad-skip filter only)')
+                if not twitch_token:
+                    self.twitch_status_changed.emit('No Twitch token set')
             else:
                 self.twitch_status_changed.emit('Not a Twitch URL: token not used')
         except Exception:
             # Non-fatal; proceed without twitch-specific flags
             pass
 
-        self.debug_log.emit(f"Launching Streamlink: {' '.join(cmd[:-1])} -O")
+        cmd.extend([stream, option])
+        self.debug_log.emit(f"Launching Streamlink: {' '.join(self._redact_command_args(cmd))}")
         
         # Suppress streamlink progress output to prevent console spam
         import os
         devnull = open(os.devnull, 'w')
-        streamlink_process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=devnull)
+        streamlink_process = _popen_hidden(cmd, stdout=subprocess.PIPE, stderr=devnull)
     
         try:
-            ffmpeg_process = (
-            	ffmpeg.input("pipe:", loglevel="panic")
-            	.output("pipe:", format="s16le", acodec="pcm_s16le", ac=1, ar=SAMPLE_RATE)
-            	.run_async(pipe_stdin=True, pipe_stdout=True)
+            ffmpeg_process = _run_ffmpeg_async_hidden(
+                ffmpeg.input("pipe:", loglevel="panic")
+                .output("pipe:", format="s16le", acodec="pcm_s16le", ac=1, ar=SAMPLE_RATE),
+                pipe_stdin=True,
+                pipe_stdout=True,
             )
         except ffmpeg.Error as e:
             raise RuntimeError(f"Failed to load audio: {e.stderr.decode()}") from e
@@ -1288,7 +1448,7 @@ class AudioWorker(QThread):
             try:
                 # For Metal/whisper.cpp, we need to call transcribe in transcribe mode
                 # to get the original language text (not translated)
-                print(f"🔍 DEBUG: Getting original text for Metal device, language: {detected_language}")
+                self._debug(f"Getting original text for Metal device, language: {detected_language}")
                 
                 # Check if this is pywhispercpp (returns list of segments)
                 if hasattr(self.model, 'transcribe') and hasattr(self.model, 'auto_detect_language'):
@@ -1301,14 +1461,14 @@ class AudioWorker(QThread):
                                 original_text += segment.text
                             else:
                                 original_text += str(segment)
-                    print(f"🔍 DEBUG: pywhispercpp original text: '{original_text[:50]}...'")
+                    self._debug("pywhispercpp original text captured")
                 else:
                     # Standard whispercpp API - call transcribe with language to avoid translation
                     result = self.model.transcribe(input_audio, language=detected_language)
                     original_text = result.get("text", "")
-                    print(f"🔍 DEBUG: whispercpp original text: '{original_text[:50]}...'")
+                    self._debug("whispercpp original text captured")
             except Exception as e:
-                print(f"🔍 DEBUG: Metal original text failed: {e}")
+                self._debug(f"Metal original text failed: {e}")
                 # Fall back to empty if whisper.cpp fails
                 original_text = ""
         elif faster_whisper_args:
@@ -1338,17 +1498,27 @@ class AudioWorker(QThread):
     def stop_processing(self):
         """Request graceful shutdown"""
         self.should_stop = True
-        self.cleanup()
+        self._set_processing_state(ProcessingState.STOPPING)
+        self._request_process_stop()
+
+    def _request_process_stop(self):
+        """Signal external processes to stop without running final worker cleanup."""
+        for proc in (self.ffmpeg_process, self.streamlink_process):
+            try:
+                if proc and proc.poll() is None:
+                    proc.terminate()
+            except Exception as e:
+                self._debug(f"Process stop request failed: {e}")
         
     def enable_auto_reconnect(self, enabled=True):
         """Enable or disable auto-reconnection"""
         self.auto_reconnect_enabled = enabled
         
     def set_reconnection_settings(self, max_attempts=5, delay=10, exponential_backoff=True):
-        """Update reconnection settings"""
-        self.max_reconnect_attempts = max_attempts
-        self.reconnect_delay = delay
-        self.exponential_backoff = exponential_backoff
+        """Legacy settings hook; retry timing is now fixed by policy."""
+        self.max_reconnect_attempts = 0
+        self.reconnect_delay = OFFLINE_RETRY_INTERVAL_SECONDS
+        self.exponential_backoff = False
         
     def force_reconnect(self):
         """Force an immediate reconnection attempt"""
@@ -1359,6 +1529,11 @@ class AudioWorker(QThread):
         
     def cleanup(self):
         """Clean up processes and resources"""
+        with self._cleanup_lock:
+            if self._cleanup_done:
+                return
+            self._cleanup_done = True
+
         # Finalize auto-save session if this is a final cleanup (not reconnection)
         if self.auto_save_manager and not self.is_reconnecting:
             try:

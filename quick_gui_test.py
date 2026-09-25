@@ -6,6 +6,9 @@ Quick GUI test to see device detection output
 import sys
 import os
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 def test_device_detection_in_gui():
     """Test the actual device detection in GUI context"""
     print("🔍 Testing Device Detection in GUI")

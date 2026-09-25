@@ -5,18 +5,28 @@ Handles streamlink and ffmpeg processes with proper resource management.
 
 import subprocess
 import threading
-import time
-import shlex
-from typing import Optional, Dict, Any, Tuple, Callable
+import sys
+from pathlib import Path
+from typing import Optional, Dict, Any, Callable
 from contextlib import contextmanager
 import logging
 import ffmpeg
-from whisper.audio import SAMPLE_RATE
 
 from core.config import ProxyConfig
-from core.resource_manager import managed_subprocess, managed_thread, process_manager
+from core.process_manager import ProcessManager
 
 logger = logging.getLogger(__name__)
+SAMPLE_RATE = 16000
+
+
+def get_streamlink_command_base():
+    """Prefer the Streamlink executable installed beside the current Python runtime."""
+    scripts_dir = Path(sys.executable).resolve().parent
+    for executable_name in ("streamlink.exe", "streamlink"):
+        candidate = scripts_dir / executable_name
+        if candidate.exists():
+            return [str(candidate)]
+    return ["streamlink"]
 
 
 class StreamConnectionError(Exception):
@@ -42,6 +52,7 @@ class StreamConnectionManager:
         self.streamlink_process: Optional[subprocess.Popen] = None
         self._writer_thread: Optional[threading.Thread] = None
         self._should_stop = False
+        self.process_manager = ProcessManager(timeout=5)
         
         # Callbacks for status updates
         self.on_status_change: Optional[Callable[[str], None]] = None
@@ -139,7 +150,7 @@ class StreamConnectionManager:
         
         # Build base command - use list format to prevent shell injection
         # Place output option before URL to comply with argparse
-        cmd = ['streamlink', '-O']
+        cmd = [*get_streamlink_command_base(), '-O']
         
         # Add proxy configuration
         cmd.extend(self._build_proxy_args())
@@ -149,14 +160,29 @@ class StreamConnectionManager:
             if twitch_token:
                 # Use API header form for compatibility across Streamlink versions
                 cmd.extend(['--twitch-api-header', f'Authorization=OAuth {twitch_token}'])
-            
-            # Enable ad suppression
-            cmd.append('--twitch-disable-ads')
         
         # Add stream URL and quality (already sanitized)
         cmd.extend([safe_url, quality])
         
         return cmd
+
+    def _redact_command(self, cmd: list) -> list:
+        """Redact credentials and token values before logging command arguments."""
+        redacted = []
+        redact_next = False
+        for arg in cmd:
+            if redact_next:
+                redacted.append("<redacted>")
+                redact_next = False
+                continue
+            if arg in {"--twitch-api-header"}:
+                redacted.append(arg)
+                redact_next = True
+            elif arg.startswith("Authorization=OAuth "):
+                redacted.append("Authorization=OAuth <redacted>")
+            else:
+                redacted.append(arg)
+        return redacted
 
     def _resolve_quality(self, stream_url: str, requested_quality: str) -> str:
         """
@@ -226,6 +252,7 @@ class StreamConnectionManager:
                     .output("pipe:", format="s16le", acodec="pcm_s16le", ac=1, ar=SAMPLE_RATE)
                     .run_async(pipe_stdout=True)
                 )
+                self.process_manager.register_process(self.ffmpeg_process)
                 
                 yield self.ffmpeg_process
             else:
@@ -242,54 +269,48 @@ class StreamConnectionManager:
                 # Build and execute streamlink command
                 streamlink_cmd = self._build_streamlink_command(stream_url, resolved_quality, twitch_token)
                 
-                # Log command (without sensitive info)
-                safe_cmd = [arg for arg in streamlink_cmd if 'token' not in arg.lower()]
-                logger.debug(f"Streamlink command: {' '.join(safe_cmd)}")
-                
-                # Use managed subprocess for better cleanup
-                with managed_subprocess(streamlink_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                      name="streamlink") as streamlink_proc:
-                    self.streamlink_process = streamlink_proc
-                    
-                    # Check if streamlink started successfully with a brief delay
-                    import time
-                    time.sleep(3)  # Give streamlink a bit more time to connect or fail
-                    
-                    if streamlink_proc.poll() is not None:
-                        # Process ended, check for errors
-                        try:
-                            # Read a small chunk of stderr to include helpful diagnostics
-                            _, stderr = streamlink_proc.communicate(timeout=1)
-                            err_text = stderr.decode(errors='ignore') if stderr else ''
-                            err_preview = err_text[-800:].strip() if err_text else ""
-                            error_msg = err_preview or "Streamlink process ended unexpectedly"
-                            raise StreamConnectionError(f"Streamlink failed: {error_msg}")
-                        except subprocess.TimeoutExpired:
-                            raise StreamConnectionError("Streamlink process unresponsive")
-                    
-                    # Create FFmpeg process with management
-                    try:
-                        ffmpeg_proc = (
-                            ffmpeg.input("pipe:", loglevel="panic")
-                            .output("pipe:", format="s16le", acodec="pcm_s16le", ac=1, ar=SAMPLE_RATE)
-                            .run_async(pipe_stdin=True, pipe_stdout=True)
-                        )
-                        
-                        # Register FFmpeg process for management
-                        process_manager.register_process(ffmpeg_proc, "ffmpeg")
-                        self.ffmpeg_process = ffmpeg_proc
-                        
-                    except ffmpeg.Error as e:
-                        raise StreamConnectionError(f"Failed to start FFmpeg: {e}")
-                    
-                    # Start managed writer thread
-                    self._should_stop = False
-                    self._writer_thread = managed_thread(
-                        target=self._stream_writer,
-                        name=f"stream_writer_{id(self)}",
-                        args=(self.streamlink_process, self.ffmpeg_process),
-                        daemon=True
+                # Log command without token values.
+                logger.debug(f"Streamlink command: {' '.join(self._redact_command(streamlink_cmd))}")
+
+                self.streamlink_process = subprocess.Popen(
+                    streamlink_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                self.process_manager.register_process(self.streamlink_process)
+
+                try:
+                    self.streamlink_process.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+
+                if self.streamlink_process.poll() is not None:
+                    _, stderr = self.streamlink_process.communicate(timeout=1)
+                    err_text = stderr.decode(errors='ignore') if stderr else ''
+                    err_preview = err_text[-800:].strip() if err_text else ""
+                    error_msg = err_preview or "Streamlink process ended unexpectedly"
+                    raise StreamConnectionError(f"Streamlink failed: {error_msg}")
+
+                # Create FFmpeg process with management.
+                try:
+                    ffmpeg_proc = (
+                        ffmpeg.input("pipe:", loglevel="panic")
+                        .output("pipe:", format="s16le", acodec="pcm_s16le", ac=1, ar=SAMPLE_RATE)
+                        .run_async(pipe_stdin=True, pipe_stdout=True)
                     )
+                    self.process_manager.register_process(ffmpeg_proc)
+                    self.ffmpeg_process = ffmpeg_proc
+                except ffmpeg.Error as e:
+                    raise StreamConnectionError(f"Failed to start FFmpeg: {e}") from e
+
+                self._should_stop = False
+                self._writer_thread = threading.Thread(
+                    target=self._stream_writer,
+                    name=f"stream_writer_{id(self)}",
+                    args=(self.streamlink_process, self.ffmpeg_process),
+                    daemon=True,
+                )
+                self._writer_thread.start()
                 
                 yield self.ffmpeg_process
                 
@@ -341,21 +362,10 @@ class StreamConnectionManager:
         if self._writer_thread and self._writer_thread.is_alive():
             self._writer_thread.join(timeout=2.0)
         
-        # Terminate processes
-        for proc_name, proc in [("FFmpeg", self.ffmpeg_process), 
-                               ("Streamlink", self.streamlink_process)]:
-            if proc:
-                try:
-                    if proc.poll() is None:  # Still running
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=3.0)
-                        except subprocess.TimeoutExpired:
-                            logger.warning(f"{proc_name} didn't terminate, killing...")
-                            proc.kill()
-                            proc.wait()
-                except Exception as e:
-                    logger.error(f"Error cleaning up {proc_name}: {e}")
+        try:
+            self.process_manager.cleanup_all(force_termination=True)
+        except Exception as e:
+            logger.error(f"Error cleaning up stream processes: {e}")
         
         # Reset state
         self.ffmpeg_process = None

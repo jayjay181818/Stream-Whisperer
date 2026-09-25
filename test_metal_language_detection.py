@@ -6,6 +6,12 @@ This script tests the language normalization logic that should be applied
 in Metal mode to ensure English text shows in white color.
 """
 
+import sys
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+
 def test_language_normalization():
     """Test the language normalization logic"""
     

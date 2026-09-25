@@ -9,6 +9,9 @@ import os
 from PySide6.QtWidgets import QApplication, QMainWindow, QVBoxLayout, QWidget
 from PySide6.QtCore import QTimer
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 # Add the project root to the path so we can import gui modules
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -17,7 +20,7 @@ try:
     
     def test_search_and_filters():
         """Test the search and filter functionality"""
-        app = QApplication(sys.argv)
+        app = QApplication.instance() or QApplication(sys.argv)
         
         # Create main window
         window = MainWindow()
@@ -86,23 +89,29 @@ try:
         # Populate test data
         window.all_transcript_entries = test_entries
         window.filtered_transcript_entries = test_entries.copy()
+        window._rebuild_filtered_transcript_display()
         
         # Test search functionality
         print("🔍 Testing search functionality...")
         window.main_search_input.setText("test")
-        print(f"   ✓ Search matches found: {len(window.main_search_matches)}")
+        match_count = len(window.main_search_matches)
+        assert match_count > 0, "Search for 'test' should find matches in sample transcript text"
+        assert window.main_search_results_label.text() != "0/0", "Search result label should reflect matches"
+        print(f"   ✓ Search matches found: {match_count}")
         
         # Test filter functionality
         print("🔧 Testing filter functionality...")
         window.language_filter_combo.setCurrentText("English Only")
         window.apply_filters()
         english_entries = len([e for e in window.filtered_transcript_entries if e.get('is_english', False)])
+        assert english_entries == 2, f"Expected 2 English entries, got {english_entries}"
         print(f"   ✓ English-only filter: {english_entries} entries")
         
         # Test time filter
         window.time_filter_combo.setCurrentText("Last 5min")
         window.apply_filters() 
         recent_entries = len(window.filtered_transcript_entries)
+        assert recent_entries == 2, f"Expected 2 recent English entries, got {recent_entries}"
         print(f"   ✓ Time filter (5min): {recent_entries} entries")
         
         # Test advanced filters visibility

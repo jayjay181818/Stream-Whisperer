@@ -21,7 +21,7 @@ class ModelConfig:
     
     def __post_init__(self):
         """Validate configuration after initialization"""
-        valid_models = ['tiny', 'tiny.en', 'small', 'small.en', 'medium', 'medium.en', 'large']
+        valid_models = ['tiny', 'tiny.en', 'small', 'small.en', 'medium', 'medium.en', 'large', 'large-v3']
         if self.name not in valid_models:
             raise ValueError(f"Model must be one of {valid_models}, got {self.name}")
         

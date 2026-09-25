@@ -141,6 +141,10 @@ downloads/
 *.temp
 *.log
 
+# Runtime transcript output
+transcripts/*
+!transcripts/.gitkeep
+
 # Spyder project settings
 .spyderproject
 .spyproject

@@ -5,11 +5,13 @@ Supports both OpenAI Whisper and faster-whisper implementations.
 """
 
 import argparse
+import importlib.util
 import sys
 import signal
 from datetime import datetime
 import subprocess
 import time
+from pathlib import Path
 
 import ffmpeg
 import numpy as np
@@ -30,6 +32,45 @@ from core.auto_save import create_auto_save_manager
 from core.config import AutoSaveConfig
 from core.performance_monitor import PerformanceMonitor
 from core.process_manager import ProcessManager
+from core.retry_policy import (
+    OFFLINE_RETRY_INTERVAL_SECONDS,
+    POST_CONNECT_OFFLINE_TIMEOUT_SECONDS,
+    OfflineRetryPolicy,
+    StreamUnavailableError,
+    wait_for_retry_delay,
+)
+
+
+def is_openai_whisper_available():
+    """Return True when the original OpenAI Whisper package is importable."""
+    return importlib.util.find_spec("whisper") is not None
+
+
+def is_faster_whisper_available():
+    """Return True when faster-whisper is importable."""
+    return importlib.util.find_spec("faster_whisper") is not None
+
+
+def build_faster_whisper_args(model_name, model_path=None, device="auto", compute_type=None):
+    """Build a safe faster-whisper config, preferring model IDs over stale local paths."""
+    args = {"device": device or "auto"}
+    if model_path:
+        args["model_path"] = model_path
+    else:
+        args["model_id"] = model_name
+    if compute_type:
+        args["compute_type"] = compute_type
+    return args
+
+
+def get_streamlink_command_base():
+    """Prefer the Streamlink executable installed beside the current Python runtime."""
+    scripts_dir = Path(sys.executable).resolve().parent
+    for executable_name in ("streamlink.exe", "streamlink"):
+        candidate = scripts_dir / executable_name
+        if candidate.exists():
+            return [str(candidate)]
+    return ["streamlink"]
 
 
 class RingBuffer:
@@ -90,8 +131,7 @@ def open_stream(stream, direct_url, preferred_quality):
     import threading
     stream_options = streamlink.streams(stream)
     if not stream_options:
-        print("No playable streams found on this URL:", stream)
-        sys.exit(0)
+        raise StreamUnavailableError(f"No playable streams found on this URL: {stream}")
 
     option = None
     for quality in [preferred_quality, 'audio_only', 'audio_mp4a', 'audio_opus', 'best']:
@@ -124,7 +164,7 @@ def open_stream(stream, direct_url, preferred_quality):
             except Exception:
                 pass
 
-    cmd = ['streamlink', stream, option, "-O"]
+    cmd = [*get_streamlink_command_base(), stream, option, "-O"]
     streamlink_process = subprocess.Popen(cmd, stdout=subprocess.PIPE)
 
     try:
@@ -209,6 +249,22 @@ def setup_models(model_name, faster_whisper_args=None, use_vad=True):
                 logger.error(f"Unexpected error loading faster-whisper model: {e}")
                 raise
     else:
+        if not is_openai_whisper_available():
+            if not is_faster_whisper_available():
+                raise ImportError(
+                    "OpenAI Whisper is not installed and faster-whisper is not available. "
+                    "Install one backend or pass a valid faster-whisper configuration."
+                )
+            logger.warning(
+                "OpenAI Whisper is not installed; falling back to faster-whisper with model '%s'.",
+                model_name,
+            )
+            return setup_models(
+                model_name,
+                build_faster_whisper_args(model_name, device="auto"),
+                use_vad=use_vad,
+            )
+
         import torch
         import whisper  # Import only when using the original Whisper path
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -253,8 +309,6 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
         processing_config: Dict with interval, history_buffer_size, language, decode_options
         faster_whisper_args: faster-whisper configuration (can be None)
     """
-    from whisper.audio import SAMPLE_RATE
-    
     logger = get_logger(__name__)
     transcript_logger = TranscriptLogger()
     
@@ -451,6 +505,7 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
     # Auto-reconnection state
     reconnect_attempts = 0
     should_exit = False
+    retry_policy = OfflineRetryPolicy()
     
     def handler(signum, frame):
         nonlocal should_exit
@@ -473,6 +528,55 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
     
     # Main loop with auto-reconnection
     process_manager = ProcessManager(timeout=5)  # 5 second timeout for cleanup
+
+    def reconnect_stop_message():
+        return (
+            "Stream stayed offline/disconnected for "
+            f"{POST_CONNECT_OFFLINE_TIMEOUT_SECONDS} seconds after connecting. Stopping."
+        )
+
+    def wait_before_reconnect(reason):
+        nonlocal should_exit
+        retry_policy.mark_offline()
+        if retry_policy.should_stop_after_timeout():
+            logger.warning(reconnect_stop_message())
+            return False
+
+        delay = OFFLINE_RETRY_INTERVAL_SECONDS
+        if retry_policy.has_connected:
+            elapsed = int(retry_policy.offline_elapsed())
+            remaining = int(retry_policy.offline_remaining())
+            logger.info(
+                "Stream offline/disconnected for %ss after %s. Retrying in %ss; "
+                "stopping in %ss if still offline. (attempt %s)",
+                elapsed,
+                reason,
+                delay,
+                remaining,
+                reconnect_attempts,
+            )
+        else:
+            logger.info(
+                "Channel appears offline/unavailable after %s. Retrying every %s seconds "
+                "until it goes online. (attempt %s)",
+                reason,
+                delay,
+                reconnect_attempts,
+            )
+
+        try:
+            waited = wait_for_retry_delay(
+                delay,
+                should_cancel=lambda: should_exit,
+                should_stop=retry_policy.should_stop_after_timeout,
+            )
+        except KeyboardInterrupt:
+            should_exit = True
+            return False
+        if retry_policy.should_stop_after_timeout():
+            logger.warning(reconnect_stop_message())
+            return False
+        return waited and not should_exit
     
     while not should_exit:
         ffmpeg_process = None
@@ -488,22 +592,33 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
             if streamlink_process:
                 process_manager.register_process(streamlink_process)
             
+            first_success = not retry_policy.has_connected
+            retry_policy.mark_connected()
             if reconnect_attempts > 0:
-                logger.info(f"Reconnected successfully after {reconnect_attempts} attempts")
+                if first_success:
+                    logger.info(f"Connected successfully after {reconnect_attempts} retry attempts")
+                else:
+                    logger.info(f"Reconnected successfully after {reconnect_attempts} attempts")
                 reconnect_attempts = 0  # Reset on successful connection
             
             try:
                 # Handle audio stream processing
                 handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, faster_whisper_args, auto_save_manager)
                 logger.info("Stream ended")
-                break  # Exit main loop if stream ends naturally
                 
             finally:
                 # Cleanup current connection using process manager
                 process_manager.cleanup_all(force_termination=True)
+
+            if not auto_reconnect or should_exit:
+                break
+
+            reconnect_attempts += 1
+            if not wait_before_reconnect("stream ended"):
+                break
                 
-        except ffmpeg.Error as e:
-            logger.error(f"FFmpeg error: {e.stderr.decode() if e.stderr else str(e)}")
+        except StreamUnavailableError as e:
+            logger.warning(str(e))
             
             # Register processes with process manager for cleanup
             if ffmpeg_process:
@@ -516,12 +631,28 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
             
             if not auto_reconnect or should_exit:
                 break
-                
-            if reconnect_attempts >= max_reconnect_attempts:
-                logger.warning(f"Maximum reconnection attempts ({max_reconnect_attempts}) reached. Exiting.")
-                break
-                
+
             reconnect_attempts += 1
+            if not wait_before_reconnect("no playable streams"):
+                break
+        except ffmpeg.Error as e:
+            logger.error(f"FFmpeg error: {e.stderr.decode() if e.stderr else str(e)}")
+
+            # Register processes with process manager for cleanup
+            if ffmpeg_process:
+                process_manager.register_process(ffmpeg_process)
+            if streamlink_process:
+                process_manager.register_process(streamlink_process)
+
+            # Cleanup processes
+            process_manager.cleanup_all(force_termination=True)
+
+            if not auto_reconnect or should_exit:
+                break
+
+            reconnect_attempts += 1
+            if not wait_before_reconnect("FFmpeg error"):
+                break
         except (ConnectionError, TimeoutError) as e:
             logger.error(f"Network connection error: {str(e)}")
             
@@ -537,11 +668,9 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
             if not auto_reconnect or should_exit:
                 break
                 
-            if reconnect_attempts >= max_reconnect_attempts:
-                logger.warning(f"Maximum reconnection attempts ({max_reconnect_attempts}) reached. Exiting.")
-                break
-                
             reconnect_attempts += 1
+            if not wait_before_reconnect("network error"):
+                break
         except subprocess.CalledProcessError as e:
             logger.error(f"Subprocess error (exit code {e.returncode}): {str(e)}")
             
@@ -557,11 +686,9 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
             if not auto_reconnect or should_exit:
                 break
                 
-            if reconnect_attempts >= max_reconnect_attempts:
-                logger.warning(f"Maximum reconnection attempts ({max_reconnect_attempts}) reached. Exiting.")
-                break
-                
             reconnect_attempts += 1
+            if not wait_before_reconnect("subprocess error"):
+                break
         except (FileNotFoundError, PermissionError) as e:
             logger.error(f"File system error: {str(e)}")
             
@@ -577,11 +704,9 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
             if not auto_reconnect or should_exit:
                 break
                 
-            if reconnect_attempts >= max_reconnect_attempts:
-                logger.warning(f"Maximum reconnection attempts ({max_reconnect_attempts}) reached. Exiting.")
-                break
-                
             reconnect_attempts += 1
+            if not wait_before_reconnect("file system error"):
+                break
         except Exception as e:
             logger.error(f"Unexpected connection error: {str(e)}", exc_info=True)
             
@@ -597,22 +722,8 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
             if not auto_reconnect or should_exit:
                 break
                 
-            if reconnect_attempts >= max_reconnect_attempts:
-                logger.warning(f"Maximum reconnection attempts ({max_reconnect_attempts}) reached. Exiting.")
-                break
-                
             reconnect_attempts += 1
-            
-            # Calculate delay using extracted function
-            delay = calculate_reconnection_delay(reconnect_attempts, reconnect_delay, exponential_backoff)
-            
-            logger.info(f"Attempting to reconnect in {delay} seconds... (attempt {reconnect_attempts}/{max_reconnect_attempts})")
-            
-            import time
-            try:
-                time.sleep(delay)
-            except KeyboardInterrupt:
-                should_exit = True
+            if not wait_before_reconnect("unexpected error"):
                 break
     
     # Final cleanup
@@ -667,9 +778,10 @@ def cli():
     parser.add_argument('--use_faster_whisper', action='store_true',
                         help='Set this flag to use faster-whisper implementation instead of the original OpenAI '
                              'implementation.')
-    parser.add_argument('--faster_whisper_model_path', type=str, default='whisper-large-v3-ct2/',
-                        help='Path to a directory containing a Whisper model in the CTranslate2 format.')
-    parser.add_argument('--faster_whisper_device', type=str, choices=['cuda', 'cpu', 'auto'], default='cuda',
+    parser.add_argument('--faster_whisper_model_path', type=str, default=None,
+                        help='Optional path to a directory containing a Whisper model in the CTranslate2 format. '
+                             'When omitted, faster-whisper downloads/uses the selected --model ID.')
+    parser.add_argument('--faster_whisper_device', type=str, choices=['cuda', 'cpu', 'auto'], default='auto',
                         help='Set the device to run faster-whisper on.')
     parser.add_argument('--faster_whisper_compute_type', type=str, choices=['int8', 'int8_float16', 'int16', 'float16'],
                         default=get_optimal_compute_type(),
@@ -678,11 +790,11 @@ def cli():
     parser.add_argument('--disable_auto_reconnect', action='store_true',
                         help='Disable automatic reconnection on stream connection failures.')
     parser.add_argument('--max_reconnect_attempts', type=int, default=5,
-                        help='Maximum number of reconnection attempts before giving up (default: 5).')
+                        help='Legacy compatibility option; retry count is fixed by the offline retry policy.')
     parser.add_argument('--reconnect_delay', type=int, default=10,
-                        help='Delay in seconds between reconnection attempts (default: 10).')
+                        help='Legacy compatibility option; retries use a fixed 10 second delay.')
     parser.add_argument('--disable_exponential_backoff', action='store_true',
-                        help='Disable exponential backoff for reconnection delays.')
+                        help='Legacy compatibility option; exponential backoff is not used by the fixed retry policy.')
     
     # Auto-save options
     parser.add_argument('--save_transcripts', action='store_true',
@@ -702,10 +814,22 @@ def cli():
     url = args.pop("URL")
     args["use_vad"] = not args.pop("disable_vad")
     use_faster_whisper = args.pop("use_faster_whisper")
-    faster_whisper_args = dict()
-    faster_whisper_args["model_path"] = args.pop("faster_whisper_model_path")
-    faster_whisper_args["device"] = args.pop("faster_whisper_device")
-    faster_whisper_args["compute_type"] = args.pop("faster_whisper_compute_type")
+    faster_whisper_model_path = args.pop("faster_whisper_model_path")
+    faster_whisper_device = args.pop("faster_whisper_device")
+    faster_whisper_compute_type = args.pop("faster_whisper_compute_type")
+    auto_faster_whisper = False
+    if not use_faster_whisper and not is_openai_whisper_available():
+        if is_faster_whisper_available():
+            print("OpenAI Whisper is not installed; using faster-whisper with the selected model.")
+            auto_faster_whisper = True
+        else:
+            print("OpenAI Whisper is not installed and faster-whisper is unavailable.")
+    faster_whisper_args = build_faster_whisper_args(
+        args["model"],
+        model_path=faster_whisper_model_path,
+        device=faster_whisper_device,
+        compute_type=faster_whisper_compute_type,
+    )
     
     # Handle auto-reconnection arguments
     args["auto_reconnect"] = not args.pop("disable_auto_reconnect")
@@ -729,7 +853,7 @@ def cli():
     if args['beam_size'] == 0:
         args['beam_size'] = None
 
-    main(url, faster_whisper_args=faster_whisper_args if use_faster_whisper else None, **args)
+    main(url, faster_whisper_args=faster_whisper_args if (use_faster_whisper or auto_faster_whisper) else None, **args)
 
 
 if __name__ == '__main__':

@@ -113,7 +113,7 @@ class ExportManager(QObject):
             self.export_error.emit(str(e))
             return False
     
-    def start_real_time_export(self, format_type='txt', file_path=None):
+    def start_real_time_export(self, format_type='jsonl', file_path=None):
         """
         Start real-time export mode where transcripts are appended as they arrive.
         """
@@ -207,6 +207,28 @@ class ExportManager(QObject):
                     lang_tag = f" ({language})" if language else ""
                     f.write(f"[{timestamp}]{lang_tag} {text}\n")
     
+    @staticmethod
+    def _timestamp_to_seconds(timestamp):
+        """Parse HH:MM:SS or MM:SS timestamps to seconds."""
+        parts = [int(part) for part in str(timestamp).split(':')]
+        if len(parts) == 3:
+            hours, minutes, seconds = parts
+        elif len(parts) == 2:
+            hours = 0
+            minutes, seconds = parts
+        else:
+            raise ValueError(f"Invalid timestamp: {timestamp}")
+        return hours * 3600 + minutes * 60 + seconds
+
+    @staticmethod
+    def _format_srt_timestamp(total_seconds):
+        """Format seconds as a valid SubRip timestamp."""
+        total_seconds = max(0, int(total_seconds))
+        hours = total_seconds // 3600
+        minutes = (total_seconds % 3600) // 60
+        seconds = total_seconds % 60
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d},000"
+
     def _export_srt(self, transcript_data, file_path):
         """Export to SubRip subtitle format"""
         with open(file_path, 'w', encoding='utf-8') as f:
@@ -221,26 +243,20 @@ class ExportManager(QObject):
                 
                 # Calculate start and end times (approximate)
                 try:
-                    time_parts = timestamp.split(':')
-                    start_time = f"00:{timestamp},000"
+                    start_seconds = self._timestamp_to_seconds(timestamp)
                     
                     # End time is start + 3 seconds or next entry timestamp
                     if i + 1 < len(transcript_data):
                         next_timestamp = transcript_data[i + 1].get('timestamp', timestamp)
-                        end_time = f"00:{next_timestamp},000"
+                        end_seconds = self._timestamp_to_seconds(next_timestamp)
+                        if end_seconds <= start_seconds:
+                            end_seconds = start_seconds + 3
                     else:
-                        # Add 3 seconds to current time
-                        h, m, s = map(int, time_parts)
-                        end_seconds = s + 3
-                        if end_seconds >= 60:
-                            end_seconds -= 60
-                            m += 1
-                            if m >= 60:
-                                m -= 60
-                                h += 1
-                        end_time = f"00:{h:02d}:{m:02d}:{end_seconds:02d},000"
+                        end_seconds = start_seconds + 3
+                    start_time = self._format_srt_timestamp(start_seconds)
+                    end_time = self._format_srt_timestamp(end_seconds)
                         
-                except:
+                except (TypeError, ValueError):
                     start_time = "00:00:00,000"
                     end_time = "00:00:03,000"
                 
@@ -317,47 +333,39 @@ class ExportManager(QObject):
     
     def _append_json_entry(self, entry, file_path):
         """Append single entry to JSON file (reload and rewrite - not ideal for large files)"""
-        try:
-            # Read existing data
+        if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
+            data = []
+        else:
             with open(file_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                
-            # Add new entry
-            if isinstance(data, list):
-                data.append(entry)
-            else:
-                # Handle structured format
-                if 'transcript' in data:
-                    data['transcript'].append(entry)
-                    data['metadata']['total_entries'] = len(data['transcript'])
-                else:
-                    data = [entry]
-            
-            # Write back
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-                
-        except:
-            # Fallback: create new structure
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump([entry], f, indent=2, ensure_ascii=False)
+                try:
+                    data = json.load(f)
+                except json.JSONDecodeError as e:
+                    raise ValueError(
+                        f"Existing JSON export is invalid; refusing to overwrite prior entries: {file_path}"
+                    ) from e
+
+        if isinstance(data, list):
+            data.append(entry)
+        elif isinstance(data, dict) and 'transcript' in data:
+            data['transcript'].append(entry)
+            data.setdefault('metadata', {})['total_entries'] = len(data['transcript'])
+        else:
+            raise ValueError(f"Unsupported JSON export structure in {file_path}")
+
+        temp_path = f"{file_path}.tmp"
+        with open(temp_path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(temp_path, file_path)
     
     def _append_jsonl_entry(self, entry, file_path):
         """Append single entry to JSON Lines file (efficient - just append one line)"""
-        try:
-            # Create the JSONL entry with metadata
-            jsonl_entry = {
-                'timestamp': entry.get('timestamp', ''),
-                'language': entry.get('language', ''),
-                'text': entry.get('text', '').strip(),
-                'export_time': datetime.now().isoformat()
-            }
-            
-            # Simply append as a new line - no need to read the entire file!
-            with open(file_path, 'a', encoding='utf-8') as f:
-                f.write(json.dumps(jsonl_entry, ensure_ascii=False) + '\n')
-                
-        except Exception as e:
-            # If file doesn't exist, create it
-            with open(file_path, 'w', encoding='utf-8') as f:
-                f.write(json.dumps(jsonl_entry, ensure_ascii=False) + '\n')
+        jsonl_entry = {
+            'timestamp': entry.get('timestamp', ''),
+            'language': entry.get('language', ''),
+            'text': entry.get('text', '').strip(),
+            'export_time': datetime.now().isoformat()
+        }
+        
+        # Append creates the file when it does not exist.
+        with open(file_path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(jsonl_entry, ensure_ascii=False) + '\n')

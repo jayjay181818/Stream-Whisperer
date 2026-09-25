@@ -1,6 +1,6 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
 
 ## Project Overview
 
@@ -205,7 +205,7 @@ python quick_gui_test.py
 python debug_device_detection.py
 
 # No formal test suite - testing is primarily manual/integration-based
-# Test results and validation are documented in TEST_RESULTS.md
+# Test results and validation are documented in docs/development/TEST_RESULTS.md
 ```
 
 ### Installation and Setup
@@ -323,7 +323,7 @@ python translator.py twitch.tv/channel --disable_auto_reconnect
 - **Resource Efficiency**: Models remain cached between reconnections
 - **User Control**: Manual override with force reconnection option
 
-See `AUTO_RECONNECTION.md` for detailed configuration and usage information.
+See `docs/features/AUTO_RECONNECTION.md` for detailed configuration and usage information.
 
 ## Common Issues and Debugging
 

@@ -146,6 +146,7 @@ def launch_gui(python_exe):
         
         # Launch the GUI application with MPS fallback on macOS (avoid unsupported op crashes)
         env = os.environ.copy()
+        env["PATH"] = str(get_venv_path()) + os.pathsep + env.get("PATH", "")
         if platform.system() == "Darwin":
             env.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 

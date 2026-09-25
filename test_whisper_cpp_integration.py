@@ -1,184 +1,143 @@
 #!/usr/bin/env python3
 """
-Test script to verify whisper.cpp Metal acceleration integration
-"""
-import sys
-import os
+Windows-safe smoke checks for whisper.cpp/Metal integration paths.
 
-# Add project root to path
+Metal-specific checks are skipped outside macOS; the remaining checks validate the
+actual ModelManager/MainWindow APIs used by the GUI today.
+"""
+
+import os
+import sys
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+
+def is_macos():
+    return sys.platform == "darwin"
+
+
 def test_whisper_cpp_availability():
-    """Test if whisper.cpp is available and can be imported"""
-    print("🔍 Testing whisper.cpp availability...")
-    try:
-        import whispercpp
-        print(f"✅ whispercpp imported successfully (version: {getattr(whispercpp, '__version__', 'unknown')})")
-        
-        # Test if Whisper class exists
-        if hasattr(whispercpp, 'Whisper'):
-            print("✅ whispercpp.Whisper class available")
-            if hasattr(whispercpp.Whisper, 'from_pretrained'):
-                print("✅ whispercpp.Whisper.from_pretrained method available")
-            else:
-                print("❌ whispercpp.Whisper.from_pretrained method not available")
-        else:
-            print("❌ whispercpp.Whisper class not available")
-            
+    print("Testing whisper.cpp availability...")
+    if not is_macos():
+        print("SKIP: whisper.cpp Metal checks are macOS-only")
         return True
-    except ImportError as e:
-        print(f"❌ Failed to import whispercpp: {e}")
+
+    try:
+        try:
+            from pywhispercpp.model import Model  # noqa: F401
+            print("pywhispercpp imported successfully")
+            return True
+        except ImportError:
+            import whispercpp
+            assert hasattr(whispercpp, "Whisper"), "whispercpp.Whisper missing"
+            print("whispercpp imported successfully")
+            return True
+    except Exception as e:
+        print(f"FAIL: whisper.cpp import check failed: {e}")
         return False
+
 
 def test_device_detection():
-    """Test device detection logic including Metal acceleration"""
-    print("\n🔍 Testing device detection...")
-    
+    print("\nTesting device/model detection...")
     try:
-        from gui.main_window import StreamWhispererGUI
-        
-        # Create a temporary GUI instance to test device detection
-        import sys
         from PySide6.QtWidgets import QApplication
-        
-        # Create QApplication if it doesn't exist
-        app = QApplication.instance()
-        if app is None:
-            app = QApplication(sys.argv)
-            
-        # Test device detection logic
-        print("✅ Main window module imported successfully")
-        
-        # Test model manager
+        from gui.main_window import MainWindow
         from gui.model_manager import ModelManager
+
+        app = QApplication.instance() or QApplication(sys.argv)
+        window = MainWindow()
+        assert hasattr(window, "device_combo"), "MainWindow.device_combo missing"
+        assert window.device_combo.count() > 0, "Device combo has no entries"
+        window.close()
+
         manager = ModelManager()
-        
-        # Test whisper.cpp availability detection
-        available_models = manager.get_available_models()
-        print(f"✅ Available models: {list(available_models.keys())}")
-        
-        # Test whisper.cpp engine detection
-        if 'whisper_cpp' in available_models:
-            print("✅ whisper.cpp engine detected in available models")
-        else:
-            print("❌ whisper.cpp engine not detected in available models")
-            
+        available_models = manager.detect_available_models()
+        assert isinstance(available_models, dict), "detect_available_models must return a dict"
+        assert "faster_whisper" in available_models, "faster_whisper key missing"
+        print(f"Available model groups: {list(available_models.keys())}")
         return True
-        
     except Exception as e:
-        print(f"❌ Device detection test failed: {e}")
+        print(f"FAIL: Device detection test failed: {e}")
         return False
+
 
 def test_model_configuration():
-    """Test model configuration with Metal device selection"""
-    print("\n🔍 Testing model configuration with Metal device...")
-    
+    print("\nTesting model configuration...")
     try:
         from gui.model_manager import ModelManager
+
         manager = ModelManager()
-        
-        # Test Metal device configuration
-        test_config = {
-            'model': 'small',
-            'device': 'metal',
-            'language': 'auto',
-            'task': 'transcribe'
-        }
-        
-        model_config = manager.get_model_config(**test_config)
-        print(f"✅ Model config generated: {model_config}")
-        
-        # Check if whisper.cpp is selected for Metal device
-        if model_config.get('model_type') == 'whisper_cpp':
-            print("✅ whisper.cpp correctly selected for Metal device")
-            
-            whisper_cpp_args = model_config.get('whisper_cpp_args')
-            if whisper_cpp_args and whisper_cpp_args.get('use_gpu'):
-                print("✅ Metal acceleration (use_gpu=True) correctly configured")
-            else:
-                print("❌ Metal acceleration not properly configured")
+        faster_config = manager.get_model_config(
+            model_name="large-v3",
+            model_type="faster_whisper",
+            device="auto",
+        )
+        assert faster_config["model_type"] == "faster_whisper"
+        assert faster_config["faster_whisper_args"]["model_id"] == "large-v3"
+        print(f"Faster-Whisper config: {faster_config}")
+
+        metal_config = manager.get_model_config(
+            model_name="small",
+            model_type="faster_whisper",
+            device="metal",
+        )
+        if is_macos():
+            assert metal_config["model_type"] == "whisper_cpp"
+            assert metal_config["whisper_cpp_args"]["use_gpu"] is True
+            print("Metal device selects whisper.cpp on macOS")
         else:
-            print(f"❌ Expected whisper.cpp for Metal device, got: {model_config.get('model_type')}")
-            
+            assert metal_config["model_type"] == "faster_whisper"
+            print("SKIP: Metal override is macOS-only")
         return True
-        
     except Exception as e:
-        print(f"❌ Model configuration test failed: {e}")
+        print(f"FAIL: Model configuration test failed: {e}")
         return False
+
 
 def test_fallback_logic():
-    """Test fallback logic simulation"""
-    print("\n🔍 Testing fallback logic simulation...")
-    
-    try:
-        # Simulate MPS sparse tensor error
-        mps_error = "Could not run 'aten::_sparse_coo_tensor_with_dims_and_tensors' with arguments from the 'SparseMPS' backend"
-        
-        if "_sparse_coo_tensor_with_dims_and_tensors" in mps_error:
-            print("✅ MPS sparse tensor error detection working")
-            
-            # Test whisper.cpp availability for fallback
-            if test_whisper_cpp_availability():
-                print("✅ whisper.cpp available as MPS fallback")
-            else:
-                print("❌ whisper.cpp not available for MPS fallback")
-        
-        return True
-        
-    except Exception as e:
-        print(f"❌ Fallback logic test failed: {e}")
-        return False
+    print("\nTesting fallback logic markers...")
+    mps_error = "Could not run 'aten::_sparse_coo_tensor_with_dims_and_tensors' with arguments from the 'SparseMPS' backend"
+    assert "_sparse_coo_tensor_with_dims_and_tensors" in mps_error
+    if not is_macos():
+        print("SKIP: MPS fallback runtime path is macOS-only")
+    else:
+        print("MPS sparse tensor marker detected")
+    return True
+
 
 def main():
-    """Run all tests"""
-    print("🧪 Stream Whisperer whisper.cpp Metal Acceleration Integration Test")
-    print("=" * 70)
-    
-    # System info
-    print(f"🖥️  Platform: {sys.platform}")
-    print(f"🐍 Python: {sys.version}")
-    
+    print("Stream Whisperer whisper.cpp integration smoke test")
+    print("=" * 60)
+    print(f"Platform: {sys.platform}")
+    print(f"Python: {sys.version}")
+
     tests = [
         ("whisper.cpp Availability", test_whisper_cpp_availability),
         ("Device Detection", test_device_detection),
         ("Model Configuration", test_model_configuration),
         ("Fallback Logic", test_fallback_logic),
     ]
-    
-    results = []
-    
+
+    failures = 0
     for test_name, test_func in tests:
-        print(f"\n{'='*50}")
-        print(f"🧪 Running: {test_name}")
-        print('='*50)
-        
+        print(f"\nRunning: {test_name}")
         try:
-            result = test_func()
-            results.append((test_name, result))
+            if not test_func():
+                failures += 1
         except Exception as e:
-            print(f"❌ Test '{test_name}' crashed: {e}")
-            results.append((test_name, False))
-    
-    # Summary
-    print(f"\n{'='*70}")
-    print("📊 TEST SUMMARY")
-    print('='*70)
-    
-    passed = 0
-    for test_name, result in results:
-        status = "✅ PASS" if result else "❌ FAIL"
-        print(f"{status}: {test_name}")
-        if result:
-            passed += 1
-    
-    print(f"\n📈 Results: {passed}/{len(results)} tests passed")
-    
-    if passed == len(results):
-        print("🎉 All tests passed! whisper.cpp Metal acceleration integration is working correctly.")
-        return 0
-    else:
-        print("⚠️  Some tests failed. Please review the output above.")
+            failures += 1
+            print(f"FAIL: {test_name} crashed: {e}")
+
+    if failures:
+        print(f"\n{failures} test(s) failed")
         return 1
+
+    print("\nAll tests passed or were safely skipped")
+    return 0
+
 
 if __name__ == "__main__":
     sys.exit(main())
