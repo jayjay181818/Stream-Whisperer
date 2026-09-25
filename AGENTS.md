@@ -279,7 +279,6 @@ Stream opening is implemented twice, once per front end:
 - **GUI**: `AudioWorker.open_stream_with_proxy()` in `gui/audio_worker.py`, which adds HTTP/HTTPS/SOCKS proxy support and quality resolution via the Streamlink API
 
 Both pipe `streamlink` into `ffmpeg` and use `core/retry_policy.py` for offline retries.
-`core/stream_manager.py` is not imported by either path.
 
 ### Cross-Platform Compatibility
 - **macOS**: Automatic compute type optimization (`int8` instead of `float16` for faster-whisper)
