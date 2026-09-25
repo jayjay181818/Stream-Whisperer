@@ -4,7 +4,7 @@ Provides type safety, validation, and documentation for all configuration option
 """
 
 from dataclasses import dataclass, field
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any
 from core.states import ReconnectionStrategy
 from core.utils import get_optimal_compute_type
 

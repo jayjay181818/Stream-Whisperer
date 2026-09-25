@@ -7,7 +7,7 @@ import subprocess
 import signal
 import time
 import os
-from typing import Optional, List
+from typing import List
 import logging
 
 logger = logging.getLogger(__name__)
@@ -132,4 +132,4 @@ class ProcessManager:
                 
             time.sleep(0.1)  # Small delay before checking again
             
-        logger.warning(f"Timeout reached while waiting for process termination")
+        logger.warning("Timeout reached while waiting for process termination")

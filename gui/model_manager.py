@@ -5,16 +5,13 @@ Supports both OpenAI Whisper and faster-whisper implementations.
 
 import os
 import sys
-from pathlib import Path
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtWidgets import QApplication
 import importlib.util
 
 # Add parent directory for imports
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Import shared utilities
-from core.utils import get_optimal_compute_type
 
 
 

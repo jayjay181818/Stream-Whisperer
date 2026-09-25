@@ -3,17 +3,14 @@ MainWindow: Primary GUI interface for Stream Whisperer application.
 Modern PySide6 interface with real-time transcript display and controls.
 """
 
-import os
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTextEdit, QLineEdit, QPushButton, QLabel, QStatusBar,
-    QGroupBox, QComboBox, QSpinBox, QCheckBox, QProgressBar,
-    QSplitter, QMessageBox, QTabWidget, QGridLayout, QSlider,
-    QSizePolicy, QSpacerItem, QFormLayout, QDialogButtonBox, QFrame,
-    QToolButton, QButtonGroup, QScrollArea
+    QProgressBar,
+    QSplitter, QMessageBox, QSlider
 )
-from PySide6.QtCore import Qt, QSettings, QRect, QTimer, QPropertyAnimation, QEasingCurve, Signal
-from PySide6.QtGui import QFont, QShortcut, QKeySequence, QPainter, QColor, QTextCharFormat, QTextCursor
+from PySide6.QtCore import Qt, QSettings, QPropertyAnimation, QEasingCurve
+from PySide6.QtGui import QShortcut, QKeySequence, QColor, QTextCharFormat, QTextCursor
 import re
 import datetime
 
@@ -417,7 +414,8 @@ class MainWindow(QMainWindow):
         self.full_geometry = None
         self.full_splitter_sizes = None
         
-        # Detachable transcript window - lazy initialization to avoid startup issues
+        # Created lazily: constructing a frameless/translucent window that is never shown
+        # crashed Windows on exit ("QThread: Destroyed while thread is still running").
         self._detached_window = None
         self.is_transcript_detached = False
 
@@ -1870,12 +1868,6 @@ class MainWindow(QMainWindow):
             # Always accept the close event
             event.accept()
 
-    def apply_dark_theme(self):
-        """Apply dark theme styling - DEPRECATED, now handled by theme_manager"""
-        # Theme is now applied globally by theme_manager in gui_translator.py
-        # This method is kept for backwards compatibility but does nothing
-        pass
-
     def on_proxy_enabled_changed(self, enabled):
         """Handle proxy enabled state change"""
         # Enable/disable proxy controls based on checkbox
@@ -1991,7 +1983,7 @@ class MainWindow(QMainWindow):
 
         except urllib.error.URLError as e:
             error_msg = str(e.reason) if hasattr(e, 'reason') else str(e)
-            self.proxy_status_label.setText(f"Proxy: ❌ Connection failed")
+            self.proxy_status_label.setText("Proxy: ❌ Connection failed")
             QMessageBox.critical(self, "Proxy Test", f"Connection failed: {error_msg}")
         except socket.timeout:
             self.proxy_status_label.setText("Proxy: ❌ Connection timeout")

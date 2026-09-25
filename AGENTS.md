@@ -21,9 +21,9 @@ This is a Python command-line utility for real-time transcription and translatio
 - **gui/audio_worker.py**: QThread-based audio processing worker
 - **gui/model_manager.py**: Handles model detection, loading, and switching
 - **gui/export_manager.py**: Multi-format export system (TXT, SRT, JSON, CSV)
-- **gui/styles/dark_theme.qss**: Modern dark theme styling
+- **gui/panels/**: Main window building blocks (connection bar, settings panel, transcript panel, collapsible sections)
+- **gui/style/**: Design tokens, the generated Qt stylesheet, and transcript HTML rendering
 - **install_gui.py**: Installation check and setup script
-- **test_gui.py**: Component testing script
 - **Audio Pipeline**: streamlink → ffmpeg → numpy audio processing → Whisper transcription → Qt signals → GUI display
 
 ### New Core Components (v1.0.7+)
@@ -31,7 +31,7 @@ This is a Python command-line utility for real-time transcription and translatio
 - **core/config.py**: Type-safe configuration management using dataclasses with validation
 - **core/performance_monitor.py**: Real-time performance metrics and scoring system
 - **core/process_manager.py**: Robust process management with timeout handling
-- **core/stream_manager.py**: Stream connection management with proxy support
+- **core/retry_policy.py**: Offline retry policy shared by the CLI and GUI stream loops
 - **core/auto_save.py**: Automatic transcript saving with crash recovery
 - **core/states.py**: Application state management and reconnection strategies
 - **core/utils.py**: Utility functions for device detection and platform optimization
@@ -53,7 +53,8 @@ This is a Python command-line utility for real-time transcription and translatio
 #### For GUI Application
 ```bash
 # Activate virtual environment (REQUIRED)
-source .venv/bin/activate
+source .venv/bin/activate    # macOS/Linux
+.venv\Scripts\activate       # Windows
 
 # Run installation checker and setup
 python install_gui.py
@@ -68,7 +69,8 @@ nvcc --version
 #### For CLI Only
 ```bash
 # Activate virtual environment (REQUIRED)
-source .venv/bin/activate
+source .venv/bin/activate    # macOS/Linux
+.venv\Scripts\activate       # Windows
 
 # Install dependencies (requires CUDA and ffmpeg system dependencies)
 pip install -r requirements.txt
@@ -94,13 +96,11 @@ start_gui.bat                     # Windows
 **Manual Startup:**
 ```bash
 # Activate virtual environment first
-source .venv/bin/activate
+source .venv/bin/activate    # macOS/Linux
+.venv\Scripts\activate       # Windows
 
 # Launch GUI application
 python gui_translator.py
-
-# Test GUI components
-python test_gui.py
 ```
 
 **GUI Features:**
@@ -123,7 +123,8 @@ python test_gui.py
 #### Command Line Interface
 ```bash
 # Activate virtual environment first
-source .venv/bin/activate
+source .venv/bin/activate    # macOS/Linux
+.venv\Scripts\activate       # Windows
 
 # Basic usage
 python translator.py twitch.tv/channelname
@@ -195,17 +196,18 @@ When using `--use_faster_whisper`, the code switches to the faster-whisper libra
 
 ### Running Tests
 ```bash
-# Test GUI components individually
-python test_gui.py
+# No pytest suite - each test_*.py is a standalone script that prints PASS/FAIL.
+# GUI tests run headless with QT_QPA_PLATFORM=offscreen.
+python test_runtime_smoke.py          # config, CLI backend args, HTML escaping, SRT export
+python test_offline_retry_policy.py   # CLI/GUI offline retry behaviour
+python test_minimal_gui.py            # main window, stylesheet, panels, detachable window
+python test_search_filters.py         # transcript search and filters
 
 # Quick GUI functionality test
 python quick_gui_test.py
 
 # Debug device detection issues
 python debug_device_detection.py
-
-# No formal test suite - testing is primarily manual/integration-based
-# Test results and validation are documented in docs/development/TEST_RESULTS.md
 ```
 
 ### Installation and Setup
@@ -258,7 +260,7 @@ The `ProcessManager` class in `core/process_manager.py` ensures robust cleanup:
 - **Cross-Platform**: Consistent behavior across Windows and Unix-like systems
 
 ### RingBuffer Implementation
-The `RingBuffer` class in `translator.py:18-56` is crucial for preventing repetition loops:
+The `RingBuffer` class in `translator.py` is crucial for preventing repetition loops:
 - Maintains circular buffer of audio chunks and text history
 - Detects repetition patterns with `has_repetition()` method
 - Automatically clears when unreliable segments detected (high temperature/no_speech_prob)
@@ -271,12 +273,13 @@ The `RingBuffer` class in `translator.py:18-56` is crucial for preventing repeti
 - **ExportManager**: Multi-format transcript export (TXT, SRT, JSON, CSV)
 - **Smart Auto-Scroll**: Intelligent scrolling that pauses when user scrolls up to read earlier messages
 
-### Stream Connection Management (v1.0.7+)
-The `StreamConnectionManager` class in `core/stream_manager.py` handles stream connectivity:
-- **Proxy Support**: Full HTTP/HTTPS/SOCKS4/SOCKS5 proxy configuration
-- **URL Sanitization**: Security-focused input validation to prevent command injection
-- **Quality Resolution**: Automatic quality detection via Streamlink API
-- **Resource Management**: Proper cleanup of streamlink and ffmpeg processes
+### Stream Connection Management
+Stream opening is implemented twice, once per front end:
+- **CLI**: `open_stream()` in `translator.py`
+- **GUI**: `AudioWorker.open_stream_with_proxy()` in `gui/audio_worker.py`, which adds HTTP/HTTPS/SOCKS proxy support and quality resolution via the Streamlink API
+
+Both pipe `streamlink` into `ffmpeg` and use `core/retry_policy.py` for offline retries.
+`core/stream_manager.py` is not imported by either path.
 
 ### Cross-Platform Compatibility
 - **macOS**: Automatic compute type optimization (`int8` instead of `float16` for faster-whisper)

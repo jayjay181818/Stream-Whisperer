@@ -5,7 +5,6 @@ Enhanced with automatic reconnection capabilities.
 """
 
 import sys
-import signal
 import time
 from datetime import datetime
 import json
@@ -14,7 +13,7 @@ import urllib.error
 import urllib.parse
 import threading
 from pathlib import Path
-from PySide6.QtCore import QThread, Signal, QTimer
+from PySide6.QtCore import QThread, Signal
 import subprocess
 import numpy as np
 import ffmpeg
@@ -27,7 +26,6 @@ if parent_dir not in sys.path:
 
 # Import shared utilities
 from core.utils import (
-    get_optimal_compute_type,
     add_torch_lib_to_dll_search_path,
     get_faster_whisper_compute_type_for_device,
     add_windows_cuda_search_paths,
@@ -103,7 +101,7 @@ def _streamlink_command_base():
 try:
     from translator import RingBuffer, open_stream
     from vad import VAD
-except ImportError as e:
+except ImportError:
     # Fallback for relative imports
     import translator
     import vad
@@ -546,7 +544,7 @@ class AudioWorker(QThread):
                                             self.stream_status_changed.emit(f"whisper.cpp CPU fallback failed ({e2}); falling back to standard Whisper...")
                                     else:
                                         self.stream_status_changed.emit(f"whisper.cpp failed ({e}); falling back to standard Whisper...")
-                        except ImportError as e:
+                        except ImportError:
                             # Provide helpful installation guidance
                             self.stream_status_changed.emit("whisper.cpp not available. To install: pip install pywhispercpp")
                             self.stream_status_changed.emit("Note: pywhispercpp provides better Metal acceleration support. Falling back to MPS/CPU...")
@@ -1560,7 +1558,7 @@ class AudioWorker(QThread):
         try:
             if self._writer_thread and self._writer_thread.is_alive():
                 self._writer_thread.join(timeout=1.0)
-        except Exception as e:
+        except Exception:
             pass
             
         # Clear process references

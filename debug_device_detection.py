@@ -26,7 +26,7 @@ def check_cuda_in_gui_context():
         print(f"   Location: {torch.__file__}")
         
         # Test CUDA
-        print(f"\n🔥 CUDA Testing:")
+        print("\n🔥 CUDA Testing:")
         print(f"   CUDA available: {torch.cuda.is_available()}")
         
         if torch.cuda.is_available():
@@ -46,8 +46,8 @@ def check_cuda_in_gui_context():
             
         # Test MPS on macOS
         if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
-            print(f"\n🔥 MPS Testing:")
-            print(f"   MPS available: True")
+            print("\n🔥 MPS Testing:")
+            print("   MPS available: True")
             print(f"   MPS built: {torch.backends.mps.is_built()}")
             
             try:
@@ -56,8 +56,8 @@ def check_cuda_in_gui_context():
             except Exception as e:
                 print(f"❌ MPS tensor creation failed: {e}")
         else:
-            print(f"\n🔥 MPS Testing:")
-            print(f"   MPS available: False")
+            print("\n🔥 MPS Testing:")
+            print("   MPS available: False")
             
     except ImportError as e:
         print(f"❌ PyTorch import failed: {e}")
@@ -67,7 +67,7 @@ def check_cuda_in_gui_context():
         return False
     
     # Test PySide6 import
-    print(f"\n🖥️ GUI Framework Testing:")
+    print("\n🖥️ GUI Framework Testing:")
     try:
         from PySide6.QtWidgets import QApplication
         print("✅ PySide6 import: SUCCESS")
@@ -87,7 +87,7 @@ def simulate_gui_device_detection():
     
     try:
         import torch
-        print(f"✅ Torch import successful in simulation")
+        print("✅ Torch import successful in simulation")
         
         if torch.cuda.is_available():
             device_options = ["auto", "cuda", "cpu"]
@@ -129,7 +129,6 @@ def test_gui_initialization():
     try:
         # Minimal GUI test without full window
         from PySide6.QtWidgets import QApplication, QComboBox
-        from PySide6.QtCore import Qt
         
         # Create minimal app (don't show window)
         app = QApplication.instance()

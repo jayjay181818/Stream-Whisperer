@@ -5,7 +5,6 @@ Provides structured logging with appropriate levels and formatters.
 
 import logging
 import sys
-from datetime import datetime
 from pathlib import Path
 
 

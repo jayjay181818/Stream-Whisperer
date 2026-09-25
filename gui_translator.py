@@ -6,9 +6,7 @@ Entry point for the PySide6-based GUI application.
 
 import sys
 import os
-import platform
 from PySide6.QtWidgets import QApplication
-from PySide6.QtCore import QDir
 from PySide6.QtGui import QIcon
 
 # Add current directory to path for imports

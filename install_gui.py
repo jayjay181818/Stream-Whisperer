@@ -299,7 +299,7 @@ def main():
     # Install missing dependencies
     if missing_deps:
         try:
-            install_choice = input(f"\nInstall missing dependencies? (y/n): ").lower()
+            install_choice = input("\nInstall missing dependencies? (y/n): ").lower()
         except (EOFError, KeyboardInterrupt):
             install_choice = 'y'
         if install_choice == 'y':

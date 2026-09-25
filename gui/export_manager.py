@@ -6,9 +6,9 @@ Supports multiple formats: TXT, SRT, JSON, CSV with real-time and batch export.
 import os
 import json
 import csv
-from datetime import datetime, timedelta
+from datetime import datetime
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtWidgets import QFileDialog, QMessageBox
+from PySide6.QtWidgets import QFileDialog
 
 
 class ExportManager(QObject):

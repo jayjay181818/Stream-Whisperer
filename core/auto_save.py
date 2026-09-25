@@ -3,11 +3,10 @@ Automatic transcript and log saving functionality for Stream Whisperer.
 Handles file rotation, naming schemes, and directory management.
 """
 
-import os
 import json
 from pathlib import Path
-from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any
+from datetime import datetime
+from typing import Optional, List
 from dataclasses import dataclass
 
 from .config import AutoSaveConfig
@@ -111,7 +110,7 @@ class AutoSaveManager:
     def _save_as_txt(self, filepath: Path) -> None:
         """Save transcript as plain text with timestamps"""
         with open(filepath, 'w', encoding='utf-8') as f:
-            f.write(f"# Stream Whisperer Transcript\n")
+            f.write("# Stream Whisperer Transcript\n")
             f.write(f"# Session: {self.current_session_id}\n")
             f.write(f"# Generated: {datetime.now().isoformat()}\n\n")
             

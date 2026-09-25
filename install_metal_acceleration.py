@@ -4,7 +4,6 @@ Install whisper.cpp Metal acceleration for Stream Whisperer
 """
 import sys
 import subprocess
-import os
 
 def install_whisper_cpp():
     """Install whisper-cpp-python with Metal acceleration support"""

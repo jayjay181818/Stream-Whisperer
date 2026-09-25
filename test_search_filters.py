@@ -6,8 +6,7 @@ Run this to verify the search and filter features work correctly.
 
 import sys
 import os
-from PySide6.QtWidgets import QApplication, QMainWindow, QVBoxLayout, QWidget
-from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
