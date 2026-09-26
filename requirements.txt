@@ -7,8 +7,8 @@ tokenizers>=0.14,<0.19
 ffmpeg-python==0.2.0
 openai-whisper==20250625; sys_platform != "win32"
 torch>=2.2
-faster-whisper==1.2.0
-ctranslate2==4.6.0
+faster-whisper==1.2.1
+ctranslate2==4.8.2
 streamlink==8.4.0
 # Optional Metal acceleration for Apple Silicon
 # For Metal acceleration: pip install pywhispercpp
