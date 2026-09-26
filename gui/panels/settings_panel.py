@@ -128,6 +128,15 @@ class SettingsPanel(QWidget):
         self.direct_url_check = QCheckBox("Direct URL")
         body.addWidget(self.direct_url_check)
 
+        self.low_latency_check = QCheckBox("Twitch Low Latency")
+        self.low_latency_check.setChecked(True)
+        self.low_latency_check.setToolTip(
+            "Fetch Twitch audio closer to live (about 5 s sooner) by prefetching segments.\n"
+            "Turn off if the stream stutters or keeps reconnecting on a slow connection.\n"
+            "Takes effect the next time you connect."
+        )
+        body.addWidget(self.low_latency_check)
+
         self.dual_processing_check = QCheckBox("Enable Dual Processing")
         self.dual_processing_check.setChecked(True)
         self.dual_processing_check.setToolTip(

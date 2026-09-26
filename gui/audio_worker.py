@@ -11,9 +11,7 @@ from datetime import datetime
 import json
 import urllib.request
 import urllib.error
-import urllib.parse
 import threading
-from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 import subprocess
 import numpy as np
@@ -46,6 +44,7 @@ from core.retry_policy import (
     StreamUnavailableError,
     wait_for_retry_delay,
 )
+from core.stream_source import open_stream_audio
 
 
 def _hidden_subprocess_kwargs():
@@ -66,32 +65,6 @@ def _popen_hidden(args, **kwargs):
     return subprocess.Popen(args, **kwargs)
 
 
-def _run_ffmpeg_async_hidden(stream_spec, pipe_stdin=False, pipe_stdout=False, pipe_stderr=False):
-    args = ffmpeg.compile(stream_spec)
-    return _popen_hidden(
-        args,
-        stdin=subprocess.PIPE if pipe_stdin else None,
-        stdout=subprocess.PIPE if pipe_stdout else None,
-        stderr=subprocess.PIPE if pipe_stderr else None,
-    )
-
-
-def _redact_url_credentials(value):
-    """Return a URL string with embedded proxy credentials removed."""
-    try:
-        parsed = urllib.parse.urlsplit(value)
-    except ValueError:
-        return value
-
-    if not parsed.scheme or not parsed.netloc or ("@" not in parsed.netloc):
-        return value
-
-    host = parsed.hostname or ""
-    if parsed.port:
-        host = f"{host}:{parsed.port}"
-    return urllib.parse.urlunsplit((parsed.scheme, f"***:***@{host}", parsed.path, parsed.query, parsed.fragment))
-
-
 def _confidence_from_logprobs(scored_segments):
     """
     Duration-weighted mean token probability (0-1) for (duration, avg_logprob) pairs,
@@ -107,26 +80,8 @@ def _confidence_from_logprobs(scored_segments):
     return math.exp(mean_logprob)
 
 
-def _streamlink_command_base():
-    """Prefer Streamlink from the same venv as the running GUI."""
-    scripts_dir = Path(sys.executable).resolve().parent
-    for executable_name in ("streamlink.exe", "streamlink"):
-        candidate = scripts_dir / executable_name
-        if candidate.exists():
-            return [str(candidate)]
-    return ["streamlink"]
-
-
-try:
-    from translator import RingBuffer, open_stream
-    from vad import VAD
-except ImportError:
-    # Fallback for relative imports
-    import translator
-    import vad
-    RingBuffer = translator.RingBuffer
-    open_stream = translator.open_stream
-    VAD = vad.VAD
+from translator import RingBuffer
+from vad import VAD
 
 
 
@@ -159,8 +114,8 @@ class AudioWorker(QThread):
         
         # Process management
         self.ffmpeg_process = None
-        self.streamlink_process = None
-        self._writer_thread = None
+        self._stream_audio = None  # Streamlink reader feeding ffmpeg
+        self._twitch_token_checked = False
         self.process_manager = ProcessManager(timeout=5)  # 5 second timeout for cleanup
         self._cleanup_lock = threading.Lock()
         self._cleanup_done = False
@@ -240,18 +195,6 @@ class AudioWorker(QThread):
         if os.environ.get("STREAM_WHISPERER_DEBUG_CONSOLE") == "1":
             print(message)
 
-    def _redact_command_args(self, args):
-        """Redact proxy credentials and Twitch tokens from command output."""
-        redacted = []
-        for arg in args:
-            if arg.startswith("--twitch-api-header"):
-                redacted.append("--twitch-api-header=<redacted>")
-            elif "Authorization=OAuth " in arg:
-                redacted.append("Authorization=OAuth <redacted>")
-            else:
-                redacted.append(_redact_url_credentials(arg))
-        return redacted
-    
     def _set_connection_state(self, state: ConnectionState):
         """Update connection state and emit status signals"""
         self.connection_state = state
@@ -406,9 +349,11 @@ class AudioWorker(QThread):
                 if not self.is_reconnecting:
                     self.stream_status_changed.emit(f"Using URL as-is: {url}")
             
-            # Preflight: validate Twitch token if applicable (non-blocking-ish)
+            # Preflight: validate the Twitch token once per session, not on every reconnect
+            # (it is a blocking HTTP request with a 5 s timeout)
             try:
-                if 'twitch.tv/' in url and not direct_url:
+                if 'twitch.tv/' in url and not direct_url and not self._twitch_token_checked:
+                    self._twitch_token_checked = True
                     token = self.config.get('twitch_auth_token')
                     if token:
                         self._validate_twitch_token(token)
@@ -673,7 +618,7 @@ class AudioWorker(QThread):
                     'password': self.config.get('proxy_password')
                 }
             
-            self.ffmpeg_process, self.streamlink_process = self.open_stream_with_proxy(
+            self.ffmpeg_process, _ = self.open_stream_with_proxy(
                 url, direct_url, preferred_quality, proxy_config
             )
             
@@ -1295,173 +1240,55 @@ class AudioWorker(QThread):
         self.reconnection_failed.emit(message)
     
     def open_stream_with_proxy(self, stream, direct_url, preferred_quality, proxy_config=None):
-        """Open stream with optional proxy support - adapted from translator.py"""
-        # Fixed sample rate used by Whisper paths (avoid importing whisper at module import time)
-        SAMPLE_RATE = 16000
-        import ffmpeg
-        
+        """Open the stream's audio as PCM. Returns (ffmpeg_process, None)."""
         if direct_url:
-            # Token cannot be applied in direct_url mode
-            try:
-                self.twitch_status_changed.emit("Direct URL mode: Twitch token not used")
-            except Exception:
-                pass
-            try:
-                process = _run_ffmpeg_async_hidden(
-                    ffmpeg.input(stream, loglevel="panic")
-                    .output("pipe:", format="s16le", acodec="pcm_s16le", ac=1, ar=SAMPLE_RATE),
-                    pipe_stdout=True,
-                )
-            except ffmpeg.Error as e:
-                raise RuntimeError(f"Failed to load audio: {e.stderr.decode()}") from e
-    
-            return process, None
-    
-        import streamlink
-        import subprocess
-        import threading
-        
-        twitch_token = None
-        is_twitch_url = 'twitch.tv/' in stream.lower()
-        if is_twitch_url and hasattr(self, 'config'):
-            twitch_token = self.config.get('twitch_auth_token')
+            self.twitch_status_changed.emit("Direct URL mode: Twitch token not used")
+            self._stream_audio = open_stream_audio(stream, direct_url=True, popen=_popen_hidden)
+            return self._stream_audio.process, None
 
-        # Configure streamlink session with proxy if provided
-        session = streamlink.Streamlink()
+        proxy_url = None
         if proxy_config and proxy_config.get('host'):
             proxy_type = proxy_config.get('type', 'http').lower()
             proxy_host = proxy_config.get('host')
             proxy_port = proxy_config.get('port', 8080)
-            proxy_username = proxy_config.get('username')
-            proxy_password = proxy_config.get('password')
-            
-            # Build proxy URL
-            if proxy_username and proxy_password:
-                proxy_url = f"{proxy_type}://{proxy_username}:{proxy_password}@{proxy_host}:{proxy_port}"
+            if proxy_config.get('username') and proxy_config.get('password'):
+                proxy_url = (f"{proxy_type}://{proxy_config['username']}:{proxy_config['password']}"
+                             f"@{proxy_host}:{proxy_port}")
             else:
                 proxy_url = f"{proxy_type}://{proxy_host}:{proxy_port}"
-                
-            # Configure proxy for both HTTP and HTTPS
-            session.set_option('http-proxy', proxy_url)
-            session.set_option('https-proxy', proxy_url)
-            
             self.stream_status_changed.emit(f"Using proxy: {proxy_type}://{proxy_host}:{proxy_port}")
-        
-        try:
-            streamlink_options = None
-            if twitch_token:
-                from streamlink.options import Options
-                streamlink_options = Options({
-                    'api-header': [('Authorization', f'OAuth {twitch_token}')]
-                })
 
-            stream_options = session.streams(stream, options=streamlink_options)
+        is_twitch_url = 'twitch.tv/' in stream.lower()
+        twitch_token = self.config.get('twitch_auth_token') if is_twitch_url else None
+        if not is_twitch_url:
+            self.twitch_status_changed.emit('Not a Twitch URL: token not used')
+        elif twitch_token:
+            self.twitch_status_changed.emit('Twitch token applied to Streamlink request')
+        else:
+            self.twitch_status_changed.emit('No Twitch token set')
+
+        low_latency = self.config.get('twitch_low_latency', True)
+        try:
+            self._stream_audio = open_stream_audio(
+                stream, preferred_quality,
+                twitch_token=twitch_token,
+                proxy_url=proxy_url,
+                low_latency=low_latency,
+                popen=_popen_hidden,
+            )
+        except StreamUnavailableError:
+            raise
         except (ConnectionError, TimeoutError) as e:
             raise RuntimeError(f"Failed to get stream info - network error: {str(e)}") from e
-        except subprocess.CalledProcessError as e:
-            raise RuntimeError(f"Failed to get stream info - streamlink error (exit code {e.returncode}): {str(e)}") from e
         except Exception as e:
-            raise RuntimeError(f"Failed to get stream info - unexpected error: {str(e)}") from e
-            
-        if not stream_options:
-            raise StreamUnavailableError(f"No playable streams found on this URL: {stream}")
-    
-        option = None
-        for quality in [preferred_quality, 'audio_only', 'audio_mp4a', 'audio_opus', 'best']:
-            if quality in stream_options:
-                option = quality
-                break
-        if option is None:
-            # Fallback to the first available quality name (string), not a Stream object
-            option = next(iter(stream_options.keys()))
-    
-        def writer(streamlink_proc, ffmpeg_proc):
-            try:
-                while (not streamlink_proc.poll()) and (not ffmpeg_proc.poll()):
-                    try:
-                        chunk = streamlink_proc.stdout.read(65536)
-                        if not chunk:
-                            break
-                        # Check if ffmpeg stdin is still open before writing
-                        if ffmpeg_proc.stdin and not ffmpeg_proc.stdin.closed:
-                            ffmpeg_proc.stdin.write(chunk)
-                        else:
-                            break
-                    except (BrokenPipeError, OSError, ValueError):
-                        # Handle pipe errors and closed file errors gracefully
-                        break
-            finally:
-                try:
-                    if ffmpeg_proc.stdin and not ffmpeg_proc.stdin.closed:
-                        ffmpeg_proc.stdin.close()
-                except Exception:
-                    pass
-                try:
-                    if streamlink_proc.stdout and not streamlink_proc.stdout.closed:
-                        streamlink_proc.stdout.close()
-                except Exception:
-                    pass
-    
-        # Build streamlink command with proxy support.
-        cmd = [*_streamlink_command_base(), '-O']
-        
-        # Add proxy to streamlink command if configured
-        if proxy_config and proxy_config.get('host'):
-            proxy_type = proxy_config.get('type', 'http').lower()
-            proxy_host = proxy_config.get('host')
-            proxy_port = proxy_config.get('port', 8080)
-            proxy_username = proxy_config.get('username')
-            proxy_password = proxy_config.get('password')
-            
-            # Build proxy URL for command line
-            if proxy_username and proxy_password:
-                proxy_url = f"{proxy_type}://{proxy_username}:{proxy_password}@{proxy_host}:{proxy_port}"
-            else:
-                proxy_url = f"{proxy_type}://{proxy_host}:{proxy_port}"
-                
-            cmd.extend(['--http-proxy', proxy_url])
-            if proxy_type in ['https']:
-                cmd.extend(['--https-proxy', proxy_url])
-        
-        # Twitch-specific options: auth token header
-        try:
-            if is_twitch_url:
-                # Apply user-provided token if present
-                if twitch_token:
-                    cmd.append(f'--twitch-api-header=Authorization=OAuth {twitch_token}')
-                    self.debug_log.emit('Applied Twitch OAuth header to Streamlink command')
-                    self.twitch_status_changed.emit('Twitch token applied to Streamlink request')
-                if not twitch_token:
-                    self.twitch_status_changed.emit('No Twitch token set')
-            else:
-                self.twitch_status_changed.emit('Not a Twitch URL: token not used')
-        except Exception:
-            # Non-fatal; proceed without twitch-specific flags
-            pass
+            raise RuntimeError(f"Failed to open stream: {str(e)}") from e
 
-        cmd.extend([stream, option])
-        self.debug_log.emit(f"Launching Streamlink: {' '.join(self._redact_command_args(cmd))}")
-        
-        # Suppress streamlink progress output to prevent console spam
-        import os
-        devnull = open(os.devnull, 'w')
-        streamlink_process = _popen_hidden(cmd, stdout=subprocess.PIPE, stderr=devnull)
-    
-        try:
-            ffmpeg_process = _run_ffmpeg_async_hidden(
-                ffmpeg.input("pipe:", loglevel="panic")
-                .output("pipe:", format="s16le", acodec="pcm_s16le", ac=1, ar=SAMPLE_RATE),
-                pipe_stdin=True,
-                pipe_stdout=True,
-            )
-        except ffmpeg.Error as e:
-            raise RuntimeError(f"Failed to load audio: {e.stderr.decode()}") from e
-    
-        thread = threading.Thread(target=writer, args=(streamlink_process, ffmpeg_process), daemon=True)
-        thread.start()
-        self._writer_thread = thread
-        return ffmpeg_process, streamlink_process
-    
+        self.debug_log.emit(
+            f"Opened '{self._stream_audio.quality}' via Streamlink"
+            f"{' (Twitch low latency)' if is_twitch_url and low_latency else ''}"
+        )
+        return self._stream_audio.process, None
+
     def _get_original_text(self, input_audio, detected_language, faster_whisper_args, decode_options):
         """Get original text by transcribing (not translating) the audio"""
         # Create transcribe-only options (remove translate task)
@@ -1531,12 +1358,11 @@ class AudioWorker(QThread):
 
     def _request_process_stop(self):
         """Signal external processes to stop without running final worker cleanup."""
-        for proc in (self.ffmpeg_process, self.streamlink_process):
-            try:
-                if proc and proc.poll() is None:
-                    proc.terminate()
-            except Exception as e:
-                self._debug(f"Process stop request failed: {e}")
+        try:
+            if self.ffmpeg_process and self.ffmpeg_process.poll() is None:
+                self.ffmpeg_process.terminate()
+        except Exception as e:
+            self._debug(f"Process stop request failed: {e}")
         
     def enable_auto_reconnect(self, enabled=True):
         """Enable or disable auto-reconnection"""
@@ -1578,20 +1404,14 @@ class AudioWorker(QThread):
         # Register processes with process manager
         if self.ffmpeg_process:
             self.process_manager.register_process(self.ffmpeg_process)
-        if self.streamlink_process:
-            self.process_manager.register_process(self.streamlink_process)
-            
+
         # Clean up all processes using process manager
         self.process_manager.cleanup_all(force_termination=True)
-        
-        # Clean up writer thread
-        try:
-            if self._writer_thread and self._writer_thread.is_alive():
-                self._writer_thread.join(timeout=1.0)
-        except Exception:
-            pass
-            
+
+        # Stop reading from Streamlink
+        if self._stream_audio is not None:
+            self._stream_audio.close()
+
         # Clear process references
         self.ffmpeg_process = None
-        self.streamlink_process = None
-        self._writer_thread = None
+        self._stream_audio = None

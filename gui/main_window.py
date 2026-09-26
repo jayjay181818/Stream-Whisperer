@@ -553,6 +553,7 @@ class MainWindow(QMainWindow):
         self.best_spin = sp.best_spin
         self.vad_check = sp.vad_check
         self.direct_url_check = sp.direct_url_check
+        self.low_latency_check = sp.low_latency_check
         self.dual_processing_check = sp.dual_processing_check
         self.device_combo = sp.device_combo
         self.auto_reconnect_check = sp.auto_reconnect_check
@@ -845,6 +846,7 @@ class MainWindow(QMainWindow):
             'best_of': self.best_spin.value(),
             'use_vad': self.vad_check.isChecked(),
             'direct_url': self.direct_url_check.isChecked(),
+            'twitch_low_latency': self.low_latency_check.isChecked(),
             'enable_dual_processing': self._dual_processing_needed(),
             'device': self.device_combo.currentText() if hasattr(self, 'device_combo') else 'auto',
             'history_buffer_size': 0,  # Start with 0 for simplicity
@@ -1730,6 +1732,8 @@ class MainWindow(QMainWindow):
         # Load dual processing preference
         if hasattr(self, 'dual_processing_check'):
             self.dual_processing_check.setChecked(self.settings.value('enable_dual_processing', True, type=bool))
+        if hasattr(self, 'low_latency_check'):
+            self.low_latency_check.setChecked(self.settings.value('twitch_low_latency', True, type=bool))
         
         # Load auto-save settings
         if hasattr(self, 'save_transcripts_check'):
@@ -1796,6 +1800,8 @@ class MainWindow(QMainWindow):
         # Save dual processing preference
         if hasattr(self, 'dual_processing_check'):
             self.settings.setValue('enable_dual_processing', self.dual_processing_check.isChecked())
+        if hasattr(self, 'low_latency_check'):
+            self.settings.setValue('twitch_low_latency', self.low_latency_check.isChecked())
 
     def closeEvent(self, event):
         """Handle window close"""

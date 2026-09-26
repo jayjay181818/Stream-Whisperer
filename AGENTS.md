@@ -274,11 +274,14 @@ The `RingBuffer` class in `translator.py` is crucial for preventing repetition l
 - **Smart Auto-Scroll**: Intelligent scrolling that pauses when user scrolls up to read earlier messages
 
 ### Stream Connection Management
-Stream opening is implemented twice, once per front end:
-- **CLI**: `open_stream()` in `translator.py`
-- **GUI**: `AudioWorker.open_stream_with_proxy()` in `gui/audio_worker.py`, which adds HTTP/HTTPS/SOCKS proxy support and quality resolution via the Streamlink API
-
-Both pipe `streamlink` into `ffmpeg` and use `core/retry_policy.py` for offline retries.
+`core/stream_source.py` (`open_stream_audio()`) is shared by the CLI (`translator.open_stream()`) and
+the GUI (`AudioWorker.open_stream_with_proxy()`, which adds proxy/token settings):
+- Streamlink runs **in-process**: the stream is resolved once and its reader is piped into ffmpeg
+  (no streamlink subprocess).
+- **Twitch low latency** is on by default (GUI checkbox "Twitch Low Latency", CLI `--disable_low_latency`);
+  it delivers audio ~4-5 s closer to live.
+- ffmpeg's input analysis is capped at 1 s so audio starts promptly.
+- Offline retries use `core/retry_policy.py`.
 
 ### Cross-Platform Compatibility
 - **macOS**: Automatic compute type optimization (`int8` instead of `float16` for faster-whisper)

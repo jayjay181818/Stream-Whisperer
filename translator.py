@@ -11,7 +11,6 @@ import signal
 from datetime import datetime
 import subprocess
 import time
-from pathlib import Path
 
 import ffmpeg
 import numpy as np
@@ -42,6 +41,7 @@ from core.retry_policy import (
     StreamUnavailableError,
     wait_for_retry_delay,
 )
+from core.stream_source import open_stream_audio
 
 
 def is_openai_whisper_available():
@@ -64,16 +64,6 @@ def build_faster_whisper_args(model_name, model_path=None, device="auto", comput
     if compute_type:
         args["compute_type"] = compute_type
     return args
-
-
-def get_streamlink_command_base():
-    """Prefer the Streamlink executable installed beside the current Python runtime."""
-    scripts_dir = Path(sys.executable).resolve().parent
-    for executable_name in ("streamlink.exe", "streamlink"):
-        candidate = scripts_dir / executable_name
-        if candidate.exists():
-            return [str(candidate)]
-    return ["streamlink"]
 
 
 class RingBuffer:
@@ -116,73 +106,14 @@ class RingBuffer:
         self.cur = 0
 
 
-def open_stream(stream, direct_url, preferred_quality):
-    if direct_url:
-        try:
-            process = (
-                ffmpeg.input(stream, loglevel="panic")
-                .output("pipe:", format="s16le", acodec="pcm_s16le", ac=1, ar=SAMPLE_RATE)
-                .run_async(pipe_stdout=True)
-            )
-        except ffmpeg.Error as e:
-            raise RuntimeError(f"Failed to load audio: {e.stderr.decode()}") from e
+def open_stream(stream, direct_url, preferred_quality, low_latency=True):
+    """
+    Start decoding the stream's audio to 16 kHz PCM.
 
-        return process, None
-
-    import streamlink
-    import subprocess
-    import threading
-    stream_options = streamlink.streams(stream)
-    if not stream_options:
-        raise StreamUnavailableError(f"No playable streams found on this URL: {stream}")
-
-    option = None
-    for quality in [preferred_quality, 'audio_only', 'audio_mp4a', 'audio_opus', 'best']:
-        if quality in stream_options:
-            option = quality
-            break
-    if option is None:
-        # Fallback to the first available quality name (string), not a Stream object
-        option = next(iter(stream_options.keys()))
-
-    def writer(streamlink_proc, ffmpeg_proc):
-        try:
-            while (not streamlink_proc.poll()) and (not ffmpeg_proc.poll()):
-                try:
-                    chunk = streamlink_proc.stdout.read(65536)
-                    if not chunk:
-                        break
-                    ffmpeg_proc.stdin.write(chunk)
-                except (BrokenPipeError, OSError):
-                    break
-        finally:
-            try:
-                if ffmpeg_proc.stdin:
-                    ffmpeg_proc.stdin.close()
-            except Exception:
-                pass
-            try:
-                if streamlink_proc.stdout:
-                    streamlink_proc.stdout.close()
-            except Exception:
-                pass
-
-    cmd = [*get_streamlink_command_base(), stream, option, "-O"]
-    streamlink_process = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-
-    try:
-        ffmpeg_process = (
-            ffmpeg.input("pipe:", loglevel="panic")
-            .output("pipe:", format="s16le", acodec="pcm_s16le", ac=1, ar=SAMPLE_RATE)
-            .run_async(pipe_stdin=True, pipe_stdout=True)
-        )
-    except ffmpeg.Error as e:
-        raise RuntimeError(f"Failed to load audio: {e.stderr.decode()}") from e
-
-    thread = threading.Thread(target=writer, args=(streamlink_process, ffmpeg_process), daemon=True)
-    thread.start()
-    return ffmpeg_process, streamlink_process
-
+    Returns (ffmpeg_process, None); Streamlink runs in-process and stops when ffmpeg exits.
+    """
+    audio = open_stream_audio(stream, preferred_quality, direct_url=direct_url, low_latency=low_latency)
+    return audio.process, None
 
 
 def setup_models(model_name, faster_whisper_args=None, use_vad=True):
@@ -471,7 +402,7 @@ def calculate_reconnection_delay(attempt, base_delay, exponential_backoff):
 
 
 def main(url, model="small", language=None, interval=5, history_buffer_size=0, preferred_quality="audio_only",
-         use_vad=True, direct_url=False, faster_whisper_args=None, auto_reconnect=True, 
+         use_vad=True, direct_url=False, low_latency=True, faster_whisper_args=None, auto_reconnect=True, 
          max_reconnect_attempts=5, reconnect_delay=10, exponential_backoff=True,
          save_transcripts=False, transcript_folder="./transcripts", transcript_format="txt",
          save_logs=False, log_folder="./logs", log_level="INFO", **decode_options):
@@ -588,7 +519,7 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
         
         try:
             logger.info("Opening stream...")
-            ffmpeg_process, streamlink_process = open_stream(url, direct_url, preferred_quality)
+            ffmpeg_process, streamlink_process = open_stream(url, direct_url, preferred_quality, low_latency)
             
             # Register processes with process manager
             if ffmpeg_process:
@@ -774,6 +705,9 @@ def cli():
     parser.add_argument('--preferred_quality', type=str, default='audio_only',
                         help='Preferred stream quality option. "best" and "worst" should always be available. Type '
                              '"streamlink URL" in the console to see quality options for your URL.')
+    parser.add_argument('--disable_low_latency', action='store_true',
+                        help='Disable Twitch low-latency streaming (on by default; delivers audio ~5 s sooner '
+                             'but can stutter on slow connections).')
     parser.add_argument('--disable_vad', action='store_true',
                         help='Set this flag to disable additional voice activity detection by Silero VAD.')
     parser.add_argument('--direct_url', action='store_true',
@@ -817,6 +751,7 @@ def cli():
     args = parser.parse_args().__dict__
     url = args.pop("URL")
     args["use_vad"] = not args.pop("disable_vad")
+    args["low_latency"] = not args.pop("disable_low_latency")
     use_faster_whisper = args.pop("use_faster_whisper")
     faster_whisper_model_path = args.pop("faster_whisper_model_path")
     faster_whisper_device = args.pop("faster_whisper_device")

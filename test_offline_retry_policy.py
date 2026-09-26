@@ -106,9 +106,18 @@ def test_wait_loop_stops_on_post_connect_timeout():
 
 
 def test_cli_open_stream_raises_for_offline_stream():
+    class OfflineSession:
+        def set_option(self, key, value):
+            pass
+
+        def streams(self, url, options=None):
+            return {}
+
     sentinel = object()
-    original_streamlink = sys.modules.get("streamlink", sentinel)
-    sys.modules["streamlink"] = types.SimpleNamespace(streams=lambda stream: {})
+    names = ("streamlink", "streamlink.options")
+    originals = {name: sys.modules.get(name, sentinel) for name in names}
+    sys.modules["streamlink"] = types.SimpleNamespace(Streamlink=OfflineSession)
+    sys.modules["streamlink.options"] = types.SimpleNamespace(Options=dict)
 
     try:
         import translator
@@ -121,10 +130,11 @@ def test_cli_open_stream_raises_for_offline_stream():
         else:
             raise AssertionError("open_stream should raise StreamUnavailableError for empty stream options")
     finally:
-        if original_streamlink is sentinel:
-            sys.modules.pop("streamlink", None)
-        else:
-            sys.modules["streamlink"] = original_streamlink
+        for name, original in originals.items():
+            if original is sentinel:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = original
 
 
 def main():
