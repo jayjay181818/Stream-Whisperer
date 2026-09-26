@@ -27,6 +27,7 @@ class ProcessingState(Enum):
     LOADING_MODEL = auto()
     PROCESSING_AUDIO = auto()
     TRANSCRIBING = auto()
+    STOPPING = auto()
     ERROR = auto()
 
 

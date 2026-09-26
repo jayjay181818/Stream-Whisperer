@@ -59,6 +59,24 @@ def test_srt_timestamps():
             pass
 
 
+def test_greedy_beam_for_faster_whisper():
+    from core.utils import faster_whisper_decode_options
+
+    # Beam 0 in the UI/CLI becomes beam_size=None, which faster-whisper rejects
+    assert faster_whisper_decode_options({"beam_size": None, "task": "translate"}) == {
+        "beam_size": 1, "task": "translate"}
+    assert faster_whisper_decode_options({})["beam_size"] == 1
+    assert faster_whisper_decode_options({"beam_size": 5})["beam_size"] == 5
+
+
+def test_worker_stop_before_start():
+    from gui.audio_worker import AudioWorker
+
+    worker = AudioWorker({"url": "twitch.tv/example", "save_transcripts": False})
+    worker.stop_processing()
+    assert worker.should_stop
+
+
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
     tests = [
@@ -66,6 +84,8 @@ def main():
         test_cli_faster_whisper_config,
         lambda: test_html_escaping(app),
         test_srt_timestamps,
+        test_greedy_beam_for_faster_whisper,
+        test_worker_stop_before_start,
     ]
 
     failures = 0

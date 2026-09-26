@@ -26,6 +26,7 @@ from core.utils import (
     add_torch_lib_to_dll_search_path,
     get_faster_whisper_compute_type_for_device,
     add_windows_cuda_search_paths,
+    faster_whisper_decode_options,
 )
 from core.logging_config import setup_logging, get_logger, TranscriptLogger
 from core.auto_save import create_auto_save_manager
@@ -316,7 +317,9 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
     history_buffer_size = processing_config['history_buffer_size']
     language = processing_config['language']
     decode_options = processing_config['decode_options']
-    
+    if faster_whisper_args:
+        decode_options = faster_whisper_decode_options(decode_options)
+
     # Initialize performance monitor
     performance_monitor = PerformanceMonitor()
     performance_monitor.target_interval = interval

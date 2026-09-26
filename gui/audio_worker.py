@@ -29,6 +29,7 @@ from core.utils import (
     add_torch_lib_to_dll_search_path,
     get_faster_whisper_compute_type_for_device,
     add_windows_cuda_search_paths,
+    faster_whisper_decode_options,
 )
 from core.states import ConnectionState, ProcessingState, ReconnectionStrategy
 from core.auto_save import create_auto_save_manager
@@ -766,7 +767,9 @@ class AudioWorker(QThread):
         faster_whisper_args = self.processing_config['faster_whisper_args']
         whisper_cpp_args = self.processing_config['whisper_cpp_args']
         decode_options = self.processing_config['decode_options']
-        
+        if faster_whisper_args:
+            decode_options = faster_whisper_decode_options(decode_options)
+
         # Set target interval for performance monitor
         self.performance_monitor.target_interval = interval
         

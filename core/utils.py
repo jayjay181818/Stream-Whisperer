@@ -82,6 +82,19 @@ def get_faster_whisper_compute_type_for_device(device: str) -> str:
     return get_optimal_compute_type()
 
 
+def faster_whisper_decode_options(decode_options: dict) -> dict:
+    """
+    Adapt shared decode options for faster-whisper.
+
+    The GUI and CLI use beam_size=None (beam 0) to mean greedy decoding, which
+    OpenAI Whisper accepts but faster-whisper rejects; greedy there is beam_size=1.
+    """
+    options = dict(decode_options)
+    if options.get('beam_size') is None:
+        options['beam_size'] = 1
+    return options
+
+
 def add_windows_cuda_search_paths() -> list:
     """
     Best-effort: add CUDA and cuDNN bin folders to the Windows DLL search path.
