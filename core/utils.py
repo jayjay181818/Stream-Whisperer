@@ -7,6 +7,10 @@ import sys
 import os
 from pathlib import Path
 
+# Handles from os.add_dll_directory(); a directory stays on the DLL search path only
+# while its handle is alive.
+_dll_directory_handles = []
+
 
 def get_optimal_compute_type():
     """
@@ -51,16 +55,24 @@ def add_torch_lib_to_dll_search_path() -> bool:
     try:
         if os.name != 'nt':
             return False
-        # Importing torch lazily to avoid hard dependency when not installed
-        import torch  # type: ignore
-        torch_lib_dir = Path(torch.__file__).parent / 'lib'
+        # Locate torch without importing it (importing torch costs ~1.5 s)
+        import importlib.util
+        spec = importlib.util.find_spec('torch')
+        if spec is None or not spec.submodule_search_locations:
+            return False
+        torch_lib_dir = Path(list(spec.submodule_search_locations)[0]) / 'lib'
         if torch_lib_dir.exists():
-            # Ensure Windows loader can resolve shipped CUDA/cuDNN DLLs
+            # Ensure Windows loader can resolve shipped CUDA/cuDNN DLLs. The directory is
+            # removed again when the returned handle is garbage-collected, so keep it.
             try:
-                os.add_dll_directory(str(torch_lib_dir))  # Python 3.8+ on Windows
+                _dll_directory_handles.append(os.add_dll_directory(str(torch_lib_dir)))
             except (AttributeError, FileNotFoundError):
-                # Fallback: prepend to PATH as a best-effort
-                os.environ['PATH'] = f"{str(torch_lib_dir)};{os.environ.get('PATH', '')}"
+                pass
+            # cuDNN loads its sub-libraries (cudnn_ops64_9.dll, ...) with plain LoadLibrary,
+            # which ignores add_dll_directory() and only searches PATH.
+            path = os.environ.get('PATH', '')
+            if str(torch_lib_dir) not in path.split(os.pathsep):
+                os.environ['PATH'] = f"{torch_lib_dir}{os.pathsep}{path}"
             return True
     except Exception:
         # Never crash callers on best-effort setup
@@ -80,6 +92,64 @@ def get_faster_whisper_compute_type_for_device(device: str) -> str:
         return 'int8'
     # For CUDA or auto → use platform-optimized default
     return get_optimal_compute_type()
+
+
+def import_faster_whisper():
+    """
+    Import and return the faster_whisper package without importing torch.
+
+    CTranslate2 imports torch whenever it is installed, but only uses it for model
+    conversion; hiding it cuts ~1.2 s from every model load. Falls back to a normal
+    import if faster-whisper ever genuinely needs torch.
+    """
+    if 'torch' not in sys.modules:
+        sys.modules['torch'] = None  # makes `import torch` raise ImportError
+        try:
+            import faster_whisper
+            return faster_whisper
+        except ImportError:
+            pass
+        finally:
+            if 'torch' in sys.modules and sys.modules['torch'] is None:
+                del sys.modules['torch']
+    import faster_whisper
+    return faster_whisper
+
+
+def cuda_device_count() -> int:
+    """
+    Count CUDA devices through the NVIDIA driver API.
+
+    Takes milliseconds, unlike importing torch or CTranslate2 (~1.5 s), so it is safe
+    to call while building the UI. Returns 0 when no driver or device is present.
+    """
+    import ctypes
+    if sys.platform == 'win32':
+        names = ['nvcuda.dll']
+    elif sys.platform.startswith('linux'):
+        names = ['libcuda.so.1', 'libcuda.so']
+    else:
+        return 0
+    for name in names:
+        try:
+            lib = ctypes.CDLL(name)
+        except OSError:
+            continue
+        count = ctypes.c_int(0)
+        if lib.cuInit(0) != 0 or lib.cuDeviceGetCount(ctypes.byref(count)) != 0:
+            return 0
+        return count.value
+    return 0
+
+
+def ctranslate2_cuda_available() -> bool:
+    """Whether faster-whisper (CTranslate2) can see a CUDA device."""
+    try:
+        import_faster_whisper()  # imports ctranslate2 without torch
+        import ctranslate2
+        return ctranslate2.get_cuda_device_count() > 0
+    except Exception:
+        return False
 
 
 def faster_whisper_decode_options(decode_options: dict) -> dict:
@@ -111,7 +181,7 @@ def add_windows_cuda_search_paths() -> list:
         try:
             if dir_path.exists():
                 try:
-                    os.add_dll_directory(str(dir_path))
+                    _dll_directory_handles.append(os.add_dll_directory(str(dir_path)))
                 except (AttributeError, FileNotFoundError):
                     os.environ['PATH'] = f"{str(dir_path)};{os.environ.get('PATH', '')}"
                 added.append(str(dir_path))

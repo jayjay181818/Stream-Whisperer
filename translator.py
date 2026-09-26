@@ -26,7 +26,9 @@ from core.utils import (
     add_torch_lib_to_dll_search_path,
     get_faster_whisper_compute_type_for_device,
     add_windows_cuda_search_paths,
+    ctranslate2_cuda_available,
     faster_whisper_decode_options,
+    import_faster_whisper,
 )
 from core.logging_config import setup_logging, get_logger, TranscriptLogger
 from core.auto_save import create_auto_save_manager
@@ -204,7 +206,7 @@ def setup_models(model_name, faster_whisper_args=None, use_vad=True):
         pass
 
     if faster_whisper_args:
-        from faster_whisper import WhisperModel
+        WhisperModel = import_faster_whisper().WhisperModel
         # Resolve identifier: prefer explicit model_id, then local model_path, then selected model_name
         model_identifier = (
             faster_whisper_args.get("model_id")
@@ -213,11 +215,10 @@ def setup_models(model_name, faster_whisper_args=None, use_vad=True):
         )
         device = faster_whisper_args.get("device", "auto")
         # Resolve 'auto' to a concrete device for compatibility decisions
-        try:
-            import torch as _torch
-            device_resolved = "cuda" if (device == 'auto' and _torch.cuda.is_available()) else (device if device != 'auto' else 'cpu')
-        except Exception:
-            device_resolved = 'cpu' if device == 'auto' else device
+        if device == 'auto':
+            device_resolved = "cuda" if ctranslate2_cuda_available() else "cpu"
+        else:
+            device_resolved = device
 
         # Avoid faster-whisper CUDA on Windows (missing DLLs / unsupported). Fallback to Whisper or CPU.
         # On Windows, permit experimental CUDA by attempting to use local CUDA/cuDNN if present

@@ -29,7 +29,9 @@ from core.utils import (
     add_torch_lib_to_dll_search_path,
     get_faster_whisper_compute_type_for_device,
     add_windows_cuda_search_paths,
+    ctranslate2_cuda_available,
     faster_whisper_decode_options,
+    import_faster_whisper,
 )
 from core.states import ConnectionState, ProcessingState, ReconnectionStrategy
 from core.auto_save import create_auto_save_manager
@@ -417,10 +419,9 @@ class AudioWorker(QThread):
 
                 faster_whisper_load_error = None
                 if faster_whisper_args:
-                    import torch
                     # Import inside a try so failures can produce actionable backend errors.
                     try:
-                        from faster_whisper import WhisperModel
+                        WhisperModel = import_faster_whisper().WhisperModel
                     except Exception as e:
                         faster_whisper_load_error = e
                         self.stream_status_changed.emit(f"Faster-Whisper unavailable: {e}")
@@ -430,7 +431,7 @@ class AudioWorker(QThread):
                     device_setting = self.config.get('device', 'auto')
                     if device_setting == 'auto':
                         # faster-whisper doesn't support MPS, so prefer CUDA then CPU
-                        device = "cuda" if torch.cuda.is_available() else "cpu"
+                        device = "cuda" if ctranslate2_cuda_available() else "cpu"
                     elif device_setting == 'mps':
                         # faster-whisper doesn't support MPS, fallback to CPU
                         self.stream_status_changed.emit("MPS not supported by Faster-Whisper; using CPU...")

@@ -150,8 +150,20 @@ class SettingsPanel(QWidget):
     def _detect_devices(self, device_label):
         """Populate device combo based on available acceleration backends."""
         try:
-            import torch
             import sys
+            from core.utils import cuda_device_count
+
+            # Ask the NVIDIA driver directly; importing torch or CTranslate2 here would
+            # add ~1.5 s to startup. Only macOS needs torch, for MPS detection.
+            cuda_available = cuda_device_count() > 0
+            mps_available = False
+            if sys.platform == 'darwin':
+                import torch
+                mps_available = hasattr(torch.backends, 'mps') and torch.backends.mps.is_available()
+            elif not cuda_available and not sys.platform.startswith('win'):
+                # Linux with OpenAI Whisper only: torch is needed for inference anyway
+                import torch
+                cuda_available = torch.cuda.is_available()
 
             # Check for whisper.cpp with Metal acceleration (macOS only)
             whisper_cpp_available = False
@@ -171,11 +183,11 @@ class SettingsPanel(QWidget):
                     except (ImportError, Exception):
                         pass
 
-            if torch.cuda.is_available():
+            if cuda_available:
                 self.device_combo.addItems(["auto", "cuda", "cpu"])
                 self.device_combo.setCurrentText("auto")
-                device_label.setToolTip(f"CUDA GPU detected: {torch.cuda.get_device_name(0)} - 'auto' will use GPU when available")
-            elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+                device_label.setToolTip("CUDA GPU detected - 'auto' will use GPU when available")
+            elif mps_available:
                 # Always show metal option on macOS, regardless of whisper.cpp availability
                 if sys.platform == 'darwin':
                     self.device_combo.addItems(["auto", "mps", "metal", "cpu"])
@@ -198,7 +210,7 @@ class SettingsPanel(QWidget):
         except ImportError:
             self.device_combo.addItems(["cpu"])
             self.device_combo.setCurrentText("cpu")
-            device_label.setToolTip("PyTorch not detected - using CPU only")
+            device_label.setToolTip("GPU backend not detected - using CPU only")
         except Exception as e:
             self.device_combo.addItems(["cpu"])
             self.device_combo.setCurrentText("cpu")
