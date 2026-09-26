@@ -42,6 +42,7 @@ from core.retry_policy import (
     wait_for_retry_delay,
 )
 from core.stream_source import open_stream_audio
+from core.audio_reader import PcmReader
 
 
 def is_openai_whisper_available():
@@ -257,21 +258,27 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
     performance_monitor.target_interval = interval
     
     # Initialize buffers
-    n_bytes = interval * SAMPLE_RATE * 2  # Factor 2 comes from reading the int16 stream as bytes
     audio_buffer = RingBuffer((history_buffer_size // interval) + 1)
     previous_text = RingBuffer(history_buffer_size // interval)
-    
-    consecutive_errors = 0
-    max_consecutive_errors = 5
-    
+
+    # Drain ffmpeg on a background thread; merge intervals when behind, skip to live
+    # when hopelessly behind (same policy as the GUI worker)
+    reader = PcmReader(ffmpeg_process.stdout)
+    interval_samples = interval * SAMPLE_RATE
+    max_samples = int(max(interval, min(interval * 3, 30)) * SAMPLE_RATE)
+    max_backlog_samples = 30 * SAMPLE_RATE
+
     # Performance metrics update timer
     last_metrics_log = time.time()
     metrics_log_interval = 10.0  # Log metrics every 10 seconds
-    
-    while ffmpeg_process.poll() is None:
-        # Mark start of processing for performance monitoring
-        performance_monitor.start_processing()
-        
+
+    while True:
+        chunk = reader.read_chunk(interval_samples, max_samples, max_backlog_samples)
+        if chunk is None:
+            break  # Stream ended
+        if chunk.dropped:
+            logger.warning(f"Falling behind: skipped {chunk.dropped / SAMPLE_RATE:.0f}s of audio to catch up to live")
+
         # Log performance metrics periodically
         current_time = time.time()
         if current_time - last_metrics_log >= metrics_log_interval:
@@ -296,28 +303,18 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
                        f"Processing: {processing_str}, "
                        f"Queue: {metrics['queue_size']}")
             last_metrics_log = current_time
-        
-        # Read audio from ffmpeg stream
-        in_bytes = ffmpeg_process.stdout.read(n_bytes)
-        if not in_bytes:
-            if ffmpeg_process.poll() is not None:
-                break  # Stream ended
-            else:
-                consecutive_errors += 1
-                if consecutive_errors >= max_consecutive_errors:
-                    raise RuntimeError("Multiple consecutive read failures - connection may be lost")
-                continue
 
-        consecutive_errors = 0  # Reset on successful read
-        audio = np.frombuffer(in_bytes, np.int16).flatten().astype(np.float32) / 32768.0
-        
-        # Record audio timestamp for backlog tracking
-        performance_monitor.add_audio_timestamp(current_time)
-        
+        audio = chunk.audio
+        # Mark start of processing for performance monitoring
+        performance_monitor.start_processing()
+
+        def record_chunk():
+            performance_monitor.end_processing(
+                len(audio) / SAMPLE_RATE, chunk.ready_time, chunk.backlog / SAMPLE_RATE, chunk.end / SAMPLE_RATE)
+
         if vad_obj and vad_obj.no_speech(audio):
             transcript_logger.log_transcript(datetime.now().strftime("%H:%M:%S"), "", "")
-            # Record processing time for performance monitoring
-            performance_monitor.end_processing(len(in_bytes))
+            record_chunk()
             continue
         audio_buffer.append(audio)
 
@@ -366,7 +363,7 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
         transcript_logger.log_transcript(timestamp_str, decoded_language, decoded_text)
         
         # Record processing time for performance monitoring
-        performance_monitor.end_processing(len(in_bytes))
+        record_chunk()
         
         # Auto-save transcript if enabled
         if auto_save_manager and decoded_text.strip():

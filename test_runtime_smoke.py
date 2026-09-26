@@ -135,6 +135,33 @@ def test_transcript_filters(app):
         window.close()
 
 
+def test_pcm_reader_catch_up_policy():
+    import io
+    import numpy as np
+    from core.audio_reader import PcmReader, SAMPLE_RATE
+
+    def reader_for(seconds):
+        samples = (np.arange(int(seconds * SAMPLE_RATE)) % 30000).astype(np.int16)
+        reader = PcmReader(io.BytesIO(samples.tobytes()))
+        reader._thread.join(5)  # consume the whole "stream"
+        return reader
+
+    sec = SAMPLE_RATE
+    # Behind by 12 s with a 5 s interval: merge up to 10 s, then the 2 s tail, then end
+    reader = reader_for(12)
+    first = reader.read_chunk(5 * sec, 10 * sec)
+    assert (first.start, first.end, first.backlog, first.dropped) == (0, 10 * sec, 2 * sec, 0)
+    assert first.audio[1] * 32768 == 1  # samples in order, scaled to [-1, 1]
+    tail = reader.read_chunk(5 * sec, 10 * sec)
+    assert (tail.start, tail.end) == (10 * sec, 12 * sec)
+    assert reader.read_chunk(5 * sec, 10 * sec) is None
+
+    # More than the allowed backlog: skip to the newest interval
+    reader = reader_for(40)
+    chunk = reader.read_chunk(5 * sec, 15 * sec, max_backlog_samples=30 * sec)
+    assert chunk.dropped == 35 * sec and (chunk.start, chunk.end) == (35 * sec, 40 * sec)
+
+
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
     tests = [
@@ -146,6 +173,7 @@ def main():
         test_worker_stop_before_start,
         lambda: test_dual_processing_follows_display_mode(app),
         lambda: test_transcript_filters(app),
+        test_pcm_reader_catch_up_policy,
     ]
 
     failures = 0

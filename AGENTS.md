@@ -246,11 +246,15 @@ The `StreamConfig` class in `core/config.py` provides type-safe configuration ma
 
 ### Performance Monitoring (v1.0.7+)
 The `PerformanceMonitor` class in `core/performance_monitor.py` tracks real-time metrics:
-- **Delay Tracking**: Real-time transcription delay monitoring
-- **Processing Time**: Average processing time per audio chunk
-- **Queue Size**: Estimated backlog of pending audio chunks
+- **Delay**: time from a chunk's last sample arriving (timestamped by `core/audio_reader.py`) to its caption
+- **Processing Time / Real-time factor**: model time per chunk and per second of audio
+- **Queue Size**: audio still waiting in the reader's buffer, in intervals
 - **Score System**: 0-100 performance scoring with color-coded UI indicators
 - **Memory Efficient**: Rolling window of recent metrics to prevent memory growth
+
+`core/audio_reader.py` (`PcmReader`) drains ffmpeg on a background thread for both CLI and GUI. When the
+model falls behind it merges up to 3 intervals per call, and beyond 30 s of backlog it skips old audio to
+return to live.
 
 ### Process Management (v1.0.7+)
 The `ProcessManager` class in `core/process_manager.py` ensures robust cleanup:

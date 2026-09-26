@@ -45,6 +45,12 @@ from core.retry_policy import (
     wait_for_retry_delay,
 )
 from core.stream_source import open_stream_audio
+from core.audio_reader import PcmReader, SAMPLE_RATE
+
+# Catch-up policy when the model can't keep up with the stream
+MAX_MERGED_INTERVALS = 3   # process up to this many intervals in one model call when behind
+MAX_CHUNK_SECONDS = 30     # Whisper's context window
+MAX_LAG_SECONDS = 30       # beyond this backlog, skip old audio and resume at live
 
 
 def _hidden_subprocess_kwargs():
@@ -736,55 +742,50 @@ class AudioWorker(QThread):
         # Set target interval for performance monitor
         self.performance_monitor.target_interval = interval
         
-        n_bytes = interval * 16000 * 2  # 16kHz sample rate, 2 bytes per sample
         audio_buffer = RingBuffer((history_buffer_size // interval) + 1)
         previous_text = RingBuffer(history_buffer_size // interval)
-        
+
         consecutive_errors = 0
         max_consecutive_errors = 5
-        
-        # Performance metrics update timer
-        last_metrics_update = time.time()
-        metrics_update_interval = 1.0  # Update metrics every second
-        
+
+        # Drain ffmpeg on a background thread so the stream keeps flowing while the model
+        # runs. When behind, merge up to MAX_MERGED_INTERVALS intervals per model call;
+        # beyond MAX_LAG_SECONDS of backlog, skip ahead to live.
+        reader = PcmReader(self.ffmpeg_process.stdout)
+        interval_samples = interval * SAMPLE_RATE
+        merged = self.config.get('max_merged_intervals', MAX_MERGED_INTERVALS)
+        max_samples = int(max(interval, min(interval * merged, MAX_CHUNK_SECONDS)) * SAMPLE_RATE)
+        max_backlog_samples = self.config.get('max_lag_seconds', MAX_LAG_SECONDS) * SAMPLE_RATE
+
+        def record_chunk(chunk):
+            self.performance_monitor.end_processing(
+                len(chunk.audio) / SAMPLE_RATE, chunk.ready_time,
+                chunk.backlog / SAMPLE_RATE, chunk.end / SAMPLE_RATE)
+            self.performance_metrics.emit(self.performance_monitor.get_metrics_summary())
+
         # Main processing loop
-        while not self.should_stop and self.ffmpeg_process.poll() is None:
+        while not self.should_stop:
             try:
-                # Update performance metrics periodically
-                current_time = time.time()
-                if current_time - last_metrics_update >= metrics_update_interval:
-                    self.performance_metrics.emit(self.performance_monitor.get_metrics_summary())
-                    last_metrics_update = current_time
-                
+                chunk = reader.read_chunk(interval_samples, max_samples, max_backlog_samples,
+                                          should_stop=lambda: self.should_stop)
+                if chunk is None:
+                    if not self.should_stop:
+                        self.stream_status_changed.emit("Stream ended")
+                    return
+                if chunk.dropped:
+                    self.stream_status_changed.emit(
+                        f"Falling behind: skipped {chunk.dropped / SAMPLE_RATE:.0f}s of audio to catch up to live"
+                    )
+                audio = chunk.audio
+
                 # Mark start of processing for performance monitoring
                 self.performance_monitor.start_processing()
-                
-                # Read audio from ffmpeg stream
-                in_bytes = self.ffmpeg_process.stdout.read(n_bytes)
-                if not in_bytes:
-                    # No data received - check if stream ended or connection lost
-                    if self.ffmpeg_process.poll() is not None:
-                        self.stream_status_changed.emit("Stream ended")
-                        return
-                    else:
-                        consecutive_errors += 1
-                        if consecutive_errors >= max_consecutive_errors:
-                            raise RuntimeError("Multiple consecutive read failures - connection may be lost")
-                        time.sleep(0.1)  # Brief pause before retry
-                        continue
 
-                consecutive_errors = 0  # Reset error counter on successful read
-                audio = np.frombuffer(in_bytes, np.int16).flatten().astype(np.float32) / 32768.0
-                
-                # Record audio timestamp for backlog tracking
-                self.performance_monitor.add_audio_timestamp(current_time)
-                
                 # Check for speech using VAD
                 if use_vad and hasattr(self, 'vad') and self.vad.no_speech(audio):
                     timestamp = datetime.now().strftime("%H:%M:%S")
                     self.transcript_ready.emit("", timestamp, "", "", "", -1.0)
-                    # Record processing time for performance monitoring
-                    self.performance_monitor.end_processing(len(in_bytes))
+                    record_chunk(chunk)
                     continue
                     
                 audio_buffer.append(audio)
@@ -1117,7 +1118,7 @@ class AudioWorker(QThread):
                                            translated_text, confidence)
                 
                 # Record processing time for performance monitoring
-                self.performance_monitor.end_processing(len(in_bytes))
+                record_chunk(chunk)
                 
                 # Auto-save transcript if enabled
                 if self.auto_save_manager and decoded_text.strip():
