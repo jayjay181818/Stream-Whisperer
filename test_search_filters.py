@@ -59,7 +59,7 @@ try:
                 'language': 'en',
                 'text': 'Hello world, this is a test message',
                 'is_english': True,
-                'avg_logprob': 0.95,
+                'confidence': 0.95,
                 'task_mode': 'transcribe',
                 'original_text': 'Hello world, this is a test message'
             },
@@ -69,7 +69,7 @@ try:
                 'language': 'es',
                 'text': 'Hola mundo, este es un mensaje de prueba',
                 'is_english': False,
-                'avg_logprob': 0.88,
+                'confidence': 0.88,
                 'task_mode': 'transcribe', 
                 'original_text': 'Hola mundo, este es un mensaje de prueba'
             },
@@ -79,7 +79,7 @@ try:
                 'language': 'en',
                 'text': 'Another English message for testing search',
                 'is_english': True,
-                'avg_logprob': 0.92,
+                'confidence': 0.92,
                 'task_mode': 'transcribe',
                 'original_text': 'Another English message for testing search'
             }
@@ -87,8 +87,7 @@ try:
         
         # Populate test data
         window.all_transcript_entries = test_entries
-        window.filtered_transcript_entries = test_entries.copy()
-        window._rebuild_filtered_transcript_display()
+        window._rebuild_transcript_display()
         
         # Test search functionality
         print("🔍 Testing search functionality...")

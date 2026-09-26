@@ -102,6 +102,39 @@ def test_dual_processing_follows_display_mode(app):
         window.close()
 
 
+def test_transcript_filters(app):
+    from gui.main_window import MainWindow
+
+    window = MainWindow()
+    try:
+        # The overlay window is only built when first detached
+        assert window._detached_window is None
+
+        def lines():
+            text = window.transcript_display.toPlainText().strip()
+            return text.splitlines() if text else []
+
+        window.clear_transcript()
+        window.language_filter_combo.setCurrentText("Non-English Only")
+        window.on_transcript_ready("hola amigos", "12:00:00", "es", "", "", 0.95)
+        window.on_transcript_ready("hello friends", "12:00:05", "en", "", "", 0.95)
+        assert lines() == ["[12:00:00] hola amigos"], lines()  # shown once, English filtered
+
+        window.language_filter_combo.setCurrentText("All Languages")
+        window.contains_filter_input.setText("friends")
+        assert lines() == ["[12:00:05] hello friends"], lines()
+        window.contains_filter_input.clear()
+
+        window.on_transcript_ready("mumble", "12:00:10", "en", "", "", 0.4)
+        window.on_transcript_ready("no score", "12:00:15", "en", "", "", -1.0)
+        window.confidence_filter_combo.setCurrentText("Medium (>70%)")
+        assert "[12:00:10] mumble" not in lines() and "[12:00:15] no score" in lines(), lines()
+        window.confidence_filter_combo.setCurrentText("All")
+        assert len(lines()) == 4, lines()
+    finally:
+        window.close()
+
+
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
     tests = [
@@ -112,6 +145,7 @@ def main():
         test_greedy_beam_for_faster_whisper,
         test_worker_stop_before_start,
         lambda: test_dual_processing_follows_display_mode(app),
+        lambda: test_transcript_filters(app),
     ]
 
     failures = 0

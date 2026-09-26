@@ -439,6 +439,10 @@ class MainWindow(QMainWindow):
         """Lazy initialization of detached window"""
         if self._detached_window is None:
             self._detached_window = DetachableTranscriptWindow()
+            self._detached_window.attach_btn.clicked.connect(self.toggle_detach_transcript)
+            transparency = self.settings.value('transparency', 100, type=int)
+            self._detached_window.transparency_slider.setValue(transparency)
+            self._detached_window.on_transparency_changed(transparency)
         return self._detached_window
 
     def init_ui(self):
@@ -608,7 +612,6 @@ class MainWindow(QMainWindow):
         self.detach_btn.clicked.connect(self.toggle_detach_transcript)
         self.minimal_mode_btn.clicked.connect(self.toggle_minimal_mode)
         self.always_on_top_btn.clicked.connect(self.toggle_always_on_top)
-        self.detached_window.attach_btn.clicked.connect(self.toggle_detach_transcript)
 
         # Display options
         self.hide_english_check.toggled.connect(self.on_language_filter_changed)
@@ -1001,8 +1004,9 @@ class MainWindow(QMainWindow):
             if hasattr(self, 'twitch_token_status'):
                 self.audio_worker.twitch_status_changed.connect(self.on_twitch_status_changed)
 
-    def on_transcript_ready(self, text, timestamp, language, original_text="", translated_text=""):
-        """Handle new transcript text"""
+    def on_transcript_ready(self, text, timestamp, language, original_text="", translated_text="",
+                            confidence=-1.0):
+        """Handle new transcript text (confidence is 0-1, or -1 when the backend has none)"""
         if text.strip():  # Only add non-empty transcripts
             # Create transcript entry with current task mode
             task_mode = self.task_combo.currentText()
@@ -1023,27 +1027,21 @@ class MainWindow(QMainWindow):
                 if original_text:
                     entry['original_non_english_text'] = original_text
                 
-            # Store all entries (including those that might be filtered out)
-            self.all_transcript_entries.append(entry)
             # Add timestamp object for time filtering
             entry['timestamp_obj'] = datetime.datetime.now()
-            
-            # Update filtered entries if no active filters, or reapply all filters
-            if self._has_active_filters():
-                self.apply_filters()
-            else:
-                self.filtered_transcript_entries = self.all_transcript_entries.copy()
-            
-            # Check if this entry should be displayed based on current filters  
-            if self._should_display_entry(entry):
-                display_text = self._format_display_text(entry)
-                
-                # Add to appropriate display based on detached state
-                colored_text = self.get_colored_text(display_text, language)
-                if self.is_transcript_detached:
-                    self.detached_window.append_text(colored_text)
-                else:
-                    self.transcript_display.append(colored_text)
+            entry['confidence'] = confidence
+            # Store all entries (including those that might be filtered out)
+            self.all_transcript_entries.append(entry)
+
+            # Check just the new entry against the filters instead of rebuilding the view
+            if self._entry_passes_filters(entry):
+                self.filtered_transcript_entries.append(entry)
+                if self._should_display_entry(entry):
+                    colored_text = self._render_entry(entry)
+                    if self.is_transcript_detached:
+                        self.detached_window.append_text(colored_text)
+                    else:
+                        self.transcript_display.append(colored_text)
 
             # Store for export (always store, regardless of display filters)
             self.transcript_data.append({
@@ -1149,24 +1147,29 @@ class MainWindow(QMainWindow):
         # Save the new filter settings
         self.save_settings()
 
+    def _render_entry(self, entry):
+        """HTML line for an entry in the current display mode and colours."""
+        return self.get_colored_text(self._format_display_text(entry), entry['language'])
+
     def _rebuild_transcript_display(self):
-        """Rebuild the entire transcript display based on current filter settings"""
+        """Rebuild the transcript display from all entries using the display options and filters"""
         # Clear both displays
         self.transcript_display.clear()
-        if hasattr(self, 'detached_window'):
-            self.detached_window.clear_text()
-        
-        # Re-add all entries that should be displayed
-        for entry in self.all_transcript_entries:
+        if self._detached_window is not None:
+            self._detached_window.clear_text()
+
+        now = datetime.datetime.now()
+        self.filtered_transcript_entries = [
+            entry for entry in self.all_transcript_entries if self._entry_passes_filters(entry, now)
+        ]
+        for entry in self.filtered_transcript_entries:
             if self._should_display_entry(entry):
-                display_text = self._format_display_text(entry)
-                colored_text = self.get_colored_text(display_text, entry['language'])
-                
+                colored_text = self._render_entry(entry)
                 if self.is_transcript_detached:
                     self.detached_window.append_text(colored_text)
                 else:
                     self.transcript_display.append(colored_text)
-        
+
         # Smart auto-scroll to bottom
         if not self.is_transcript_detached:
             self._smart_auto_scroll(self.transcript_display)
@@ -1470,78 +1473,49 @@ class MainWindow(QMainWindow):
                 self.filter_animation.start()
     
     def apply_filters(self):
-        """Apply all active filters to transcript entries"""        
-        # Start with all entries
-        self.filtered_transcript_entries = self.all_transcript_entries.copy()
-        
-        # Time filter
+        """Re-render the transcript after a filter-bar change"""
+        self._rebuild_transcript_display()
+
+    def _entry_passes_filters(self, entry, now=None):
+        """Whether an entry passes the time, language, confidence and keyword filters"""
         time_filter = self.time_filter_combo.currentText()
-        if time_filter != "All Time":
-            minutes_map = {
-                "Last 5min": 5, "Last 10min": 10, "Last 30min": 30,
-                "Last 1hr": 60, "Last 2hr": 120
-            }
-            if time_filter in minutes_map:
-                cutoff_time = datetime.datetime.now() - datetime.timedelta(minutes=minutes_map[time_filter])
-                self.filtered_transcript_entries = [
-                    entry for entry in self.filtered_transcript_entries
-                    if entry.get('timestamp_obj', datetime.datetime.now()) >= cutoff_time
-                ]
-        
-        # Language filter
+        minutes = {
+            "Last 5min": 5, "Last 10min": 10, "Last 30min": 30,
+            "Last 1hr": 60, "Last 2hr": 120
+        }.get(time_filter)
+        if minutes:
+            cutoff = (now or datetime.datetime.now()) - datetime.timedelta(minutes=minutes)
+            if entry.get('timestamp_obj', cutoff) < cutoff:
+                return False
+
         language_filter = self.language_filter_combo.currentText()
-        if language_filter != "All Languages":
-            if language_filter == "English Only":
-                self.filtered_transcript_entries = [
-                    entry for entry in self.filtered_transcript_entries
-                    if entry.get('language', 'en').startswith('en')
-                ]
-            elif language_filter == "Non-English Only":
-                self.filtered_transcript_entries = [
-                    entry for entry in self.filtered_transcript_entries
-                    if not entry.get('language', 'en').startswith('en')
-                ]
-        
-        # Confidence filter
-        confidence_filter = self.confidence_filter_combo.currentText()
-        if confidence_filter != "All":
-            confidence_thresholds = {
-                "High (>90%)": 0.9, "Medium (>70%)": 0.7,
-                "Low (>50%)": 0.5, "Very Low (>30%)": 0.3
-            }
-            if confidence_filter in confidence_thresholds:
-                threshold = confidence_thresholds[confidence_filter]
-                self.filtered_transcript_entries = [
-                    entry for entry in self.filtered_transcript_entries
-                    if entry.get('avg_logprob', 0) >= threshold
-                ]
-        
-        # Contains filter
+        is_english = (entry.get('language') or 'en').startswith('en')
+        if language_filter == "English Only" and not is_english:
+            return False
+        if language_filter == "Non-English Only" and is_english:
+            return False
+
+        threshold = {
+            "High (>90%)": 0.9, "Medium (>70%)": 0.7,
+            "Low (>50%)": 0.5, "Very Low (>30%)": 0.3
+        }.get(self.confidence_filter_combo.currentText())
+        # Entries without a confidence (backend doesn't report one) are kept
+        confidence = entry.get('confidence', -1.0)
+        if threshold and confidence >= 0 and confidence < threshold:
+            return False
+
         contains_text = self.contains_filter_input.text().strip()
-        if contains_text:
-            keywords = [kw.strip().lower() for kw in contains_text.split(',') if kw.strip()]
-            if keywords:
-                self.filtered_transcript_entries = [
-                    entry for entry in self.filtered_transcript_entries
-                    if any(keyword in entry.get('text', '').lower() for keyword in keywords)
-                ]
-        
-        # Rebuild transcript display with filtered entries
-        self._rebuild_filtered_transcript_display()
-    
-    def _rebuild_filtered_transcript_display(self):
-        """Rebuild transcript display with filtered entries"""
-        self.transcript_display.clear()
+        keywords = [kw.strip().lower() for kw in contains_text.split(',') if kw.strip()]
+        if keywords:
+            haystack = " ".join(
+                entry.get(key) or "" for key in
+                ('original_text', 'translated_text', 'original_non_english_text')
+            ).lower()
+            if not any(keyword in haystack for keyword in keywords):
+                return False
 
-        for entry in self.filtered_transcript_entries:
-            text = f"[{entry.get('timestamp', '')}] {entry.get('text') or entry.get('original_text', '')}"
-            language = None if entry.get('is_english', True) else entry.get('language')
-            self.transcript_display.append(self.get_colored_text(text, language))
+        return True
 
-        # Maintain smart auto-scroll behavior
-        if self._should_auto_scroll(self.transcript_display):
-            self._smart_auto_scroll(self.transcript_display)
-    
     def clear_all_filters(self):
         """Clear all active filters"""
         self.time_filter_combo.setCurrentText("All Time")
@@ -1549,10 +1523,7 @@ class MainWindow(QMainWindow):
         self.confidence_filter_combo.setCurrentText("All")
         self.contains_filter_input.clear()
         self.main_search_input.clear()
-        
-        # Reset to show all entries
-        self.filtered_transcript_entries = self.all_transcript_entries.copy()
-        self._rebuild_filtered_transcript_display()
+        self._rebuild_transcript_display()
     
     def focus_search(self):
         """Focus on the search input field"""
@@ -1568,25 +1539,6 @@ class MainWindow(QMainWindow):
             return non_english_color(color_name)
         return tokens.TRANSCRIPT_TEXT
     
-    def _has_active_filters(self):
-        """Check if any filters are currently active"""
-        # Check if any UI filters are set
-        if (hasattr(self, 'time_filter_combo') and 
-            self.time_filter_combo.currentText() != "All Time"):
-            return True
-        if (hasattr(self, 'language_filter_combo') and 
-            self.language_filter_combo.currentText() != "All Languages"):
-            return True
-        if (hasattr(self, 'confidence_filter_combo') and 
-            self.confidence_filter_combo.currentText() != "All"):
-            return True
-        if (hasattr(self, 'contains_filter_input') and 
-            self.contains_filter_input.text().strip()):
-            return True
-        if (hasattr(self, 'main_search_input') and 
-            self.main_search_input.text().strip()):
-            return True
-        return False
 
     def on_reconnect_settings_changed(self):
         """Handle changes to reconnection settings"""
@@ -1670,8 +1622,8 @@ class MainWindow(QMainWindow):
         # Clear main transcript display
         self.transcript_display.clear()
         # Clear detached window if it exists
-        if hasattr(self, 'detached_window'):
-            self.detached_window.clear_text()
+        if self._detached_window is not None:
+            self._detached_window.clear_text()
         # Clear transcript data
         self.transcript_data.clear()
         # Clear all entries storage
@@ -1737,12 +1689,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'twitch_token_input'):
             self.twitch_token_input.setText(self.settings.value('twitch_auth_token', ''))
 
-        # Load overlay settings
-        # Save/restore transparency on the detached window slider
-        if hasattr(self, 'detached_window') and hasattr(self.detached_window, 'transparency_slider'):
-            transparency = self.settings.value('transparency', 100, type=int)
-            self.detached_window.transparency_slider.setValue(transparency)
-            self.detached_window.on_transparency_changed(transparency)
+        # Overlay transparency is restored when the detached window is first created
 
         if hasattr(self, 'always_on_top_btn'):
             always_on_top = self.settings.value('always_on_top', False, type=bool)
@@ -1809,8 +1756,8 @@ class MainWindow(QMainWindow):
             self.settings.setValue('proxy_password', self.proxy_password_input.text())
 
         # Save overlay settings
-        if hasattr(self, 'detached_window') and hasattr(self.detached_window, 'transparency_slider'):
-            self.settings.setValue('transparency', self.detached_window.transparency_slider.value())
+        if self._detached_window is not None:
+            self.settings.setValue('transparency', self._detached_window.transparency_slider.value())
         if hasattr(self, 'always_on_top_btn'):
             self.settings.setValue('always_on_top', self.always_on_top_btn.isChecked())
         # Save auto-save settings
@@ -1875,8 +1822,8 @@ class MainWindow(QMainWindow):
                 self.is_minimal_mode = False
 
             # Close detached window
-            if hasattr(self, 'detached_window'):
-                self.detached_window.close()
+            if self._detached_window is not None:
+                self._detached_window.close()
 
         except Exception as e:
             print(f"Error during close: {e}")

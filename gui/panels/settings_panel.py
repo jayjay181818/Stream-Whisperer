@@ -427,4 +427,6 @@ class SettingsPanel(QWidget):
         self.debug_log_view.setObjectName("debug_log_view")
         self.debug_log_view.setReadOnly(True)
         self.debug_log_view.setMinimumHeight(120)
+        # The worker logs several lines per chunk; keep only the most recent ones
+        self.debug_log_view.document().setMaximumBlockCount(2000)
         body.addWidget(self.debug_log_view)

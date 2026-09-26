@@ -4,6 +4,7 @@ Adapts existing translator.py logic for non-blocking GUI operation.
 Enhanced with automatic reconnection capabilities.
 """
 
+import math
 import sys
 import time
 from datetime import datetime
@@ -91,6 +92,21 @@ def _redact_url_credentials(value):
     return urllib.parse.urlunsplit((parsed.scheme, f"***:***@{host}", parsed.path, parsed.query, parsed.fragment))
 
 
+def _confidence_from_logprobs(scored_segments):
+    """
+    Duration-weighted mean token probability (0-1) for (duration, avg_logprob) pairs,
+    or -1.0 when there is nothing to score.
+    """
+    total = sum(max(duration, 0.0) for duration, _ in scored_segments)
+    if not scored_segments:
+        return -1.0
+    if total <= 0:
+        mean_logprob = sum(lp for _, lp in scored_segments) / len(scored_segments)
+    else:
+        mean_logprob = sum(max(d, 0.0) * lp for d, lp in scored_segments) / total
+    return math.exp(mean_logprob)
+
+
 def _streamlink_command_base():
     """Prefer Streamlink from the same venv as the running GUI."""
     scripts_dir = Path(sys.executable).resolve().parent
@@ -122,7 +138,8 @@ class AudioWorker(QThread):
     """
     
     # Signals for GUI communication
-    transcript_ready = Signal(str, str, str, str, str)  # text, timestamp, language, original_text, translated_text
+    # text, timestamp, language, original_text, translated_text, confidence (0-1, -1 = unknown)
+    transcript_ready = Signal(str, str, str, str, str, float)
     stream_status_changed = Signal(str)  # status message
     error_occurred = Signal(str)  # error message
     model_loading_progress = Signal(int)  # progress percentage
@@ -820,7 +837,7 @@ class AudioWorker(QThread):
                 # Check for speech using VAD
                 if use_vad and hasattr(self, 'vad') and self.vad.no_speech(audio):
                     timestamp = datetime.now().strftime("%H:%M:%S")
-                    self.transcript_ready.emit("", timestamp, "", "", "")
+                    self.transcript_ready.emit("", timestamp, "", "", "", -1.0)
                     # Record processing time for performance monitoring
                     self.performance_monitor.end_processing(len(in_bytes))
                     continue
@@ -841,6 +858,7 @@ class AudioWorker(QThread):
                 # Process audio through model
                 # Use rolling window (history + current interval) for all paths
                 input_audio = self._rolling_audio if history_buffer_size > 0 else audio
+                confidence = -1.0  # whisper.cpp paths don't report token probabilities
                 
                 if faster_whisper_args:
                     segments, info = self.model.transcribe(
@@ -850,10 +868,13 @@ class AudioWorker(QThread):
                     decoded_language = "" if language else info.language
                     decoded_text = ""
                     previous_segment = ""
+                    segment_scores = []
                     for segment in segments:
+                        segment_scores.append((segment.end - segment.start, segment.avg_logprob))
                         if segment.text != previous_segment:
                             decoded_text += segment.text
                             previous_segment = segment.text
+                    confidence = _confidence_from_logprobs(segment_scores)
                             
                     new_prefix = decoded_text
                     
@@ -1065,6 +1086,10 @@ class AudioWorker(QThread):
                     else:  # Standard Whisper result format
                         decoded_language = "" if language else result.get("language", "")
                         decoded_text = result.get("text", "")
+                        confidence = _confidence_from_logprobs([
+                            (seg["end"] - seg["start"], seg["avg_logprob"])
+                            for seg in result.get("segments", []) if "avg_logprob" in seg
+                        ])
                         new_prefix = ""
                         clear_buffers = False
                         
@@ -1143,7 +1168,8 @@ class AudioWorker(QThread):
                         original_text = ""
                 
                 self._debug(f"Emitting transcript event, language: '{decoded_language}', device: {self.current_device}")
-                self.transcript_ready.emit(decoded_text, timestamp, decoded_language, original_text, translated_text)
+                self.transcript_ready.emit(decoded_text, timestamp, decoded_language, original_text,
+                                           translated_text, confidence)
                 
                 # Record processing time for performance monitoring
                 self.performance_monitor.end_processing(len(in_bytes))
