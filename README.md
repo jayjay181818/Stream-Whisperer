@@ -38,6 +38,18 @@ Supports all platforms compatible with Streamlink, including:
 - Facebook Live
 - And [many more](https://streamlink.github.io/plugins.html)
 
+## 🆕 What's New in v1.1.0
+
+- **Faster captions**: Twitch low-latency mode (on by default) delivers audio ~4.5 s closer to live,
+  and connecting takes ~2 s instead of ~10 s
+- **Less work per chunk**: faster voice detection, no torch at startup, ctranslate2 4.8.2 with native
+  RTX 50-series support, and dual processing only when you display the original text
+- **Keeps up on slow hardware**: merges chunks when behind and skips ahead instead of lagging forever
+- **New options**: Lock Language After Detection, and experimental Streaming Captions (~1.3 s word latency on a fast GPU)
+- **Fixes**: Force Reconnect, Stop, greedy decoding, transcript filters
+
+Full details: [changelog/v1.1.0_CHANGELOG.MD](changelog/v1.1.0_CHANGELOG.MD)
+
 ## 🔧 System Requirements
 
 ### Prerequisites

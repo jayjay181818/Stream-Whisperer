@@ -337,18 +337,11 @@ options are ignored. See `docs/features/AUTO_RECONNECTION.md`.
 3. **Debugging**: Use `debug_device_detection.py` for hardware issues
 4. **Running**: Prefer startup scripts (`start_gui.sh`, `start_gui.py`, `start_gui.bat`)
 
-## Latest Changes (v1.0.7)
+## Latest Changes (v1.1.0)
 
-### Major New Features
-- **Smart Auto-Scroll**: Transcript display pauses auto-scroll when user scrolls up to read earlier messages
-- **Performance Monitoring**: Real-time metrics with delay, processing time, and performance scoring
-- **Enhanced Auto-Save**: Robust transcript saving with crash recovery and immediate saving
-- **Process Management**: Improved process cleanup with timeout handling and force termination
+- Twitch low latency (default on), optional language lock, experimental streaming captions
+- In-process Streamlink, background audio reader with catch-up, Silero ONNX VAD, torch-free startup
+- ctranslate2 4.8.2 (Blackwell/CUDA 12.8 build), faster-whisper 1.2.1
+- Fixed Force Reconnect, Stop, greedy decoding with Faster-Whisper, transcript filters
 
-### New Architecture Components
-- **core/ Module**: Modularized core functionality for better maintainability
-- **Type-Safe Configuration**: Dataclass-based configuration with validation
-- **Resource Management**: Centralized process and thread management
-- **Stream Connection**: Dedicated stream management with proxy support
-
-See `changelog/v1.0.7_CHANGELOG.MD` for complete details.
+See `changelog/v1.1.0_CHANGELOG.MD` for details and measurements.

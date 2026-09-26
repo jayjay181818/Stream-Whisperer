@@ -1,5 +1,8 @@
 # Stream Whisperer v1.0.9 Release Notes
 
+> Never released on its own: these changes shipped in v1.1.0 (see `v1.1.0_CHANGELOG.MD`).
+> Parts of the Streamlink notes below were superseded: v1.1.0 runs Streamlink in-process.
+
 Release date: 2026-05-09
 
 ## Summary
