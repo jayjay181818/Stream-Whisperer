@@ -304,40 +304,13 @@ Both CLI and GUI properly handle process termination:
 - GUI uses QThread-based `AudioWorker` for non-blocking audio processing
 - Proper cleanup prevents zombie processes
 
-## Auto-Reconnection Feature (NEW!)
+## Auto-Reconnection
 
-Stream Whisperer now includes robust automatic reconnection capabilities:
-
-### GUI Auto-Reconnection
-- **Settings Panel**: Configure in "Basic Settings" → "Auto-Reconnection" section
-- **Real-time Controls**: Enable/disable, set max attempts and delays
-- **Force Reconnect**: Manual reconnection button for immediate retry
-- **Status Indicators**: Clear feedback on connection status and retry attempts
-- **Smart Notifications**: Success/failure alerts with detailed information
-
-### CLI Auto-Reconnection
-```bash
-# Auto-reconnection enabled by default
-python translator.py twitch.tv/channel
-
-# Custom settings
-python translator.py twitch.tv/channel \
-  --max_reconnect_attempts 10 \
-  --reconnect_delay 5 \
-  --disable_exponential_backoff
-
-# Disable auto-reconnection
-python translator.py twitch.tv/channel --disable_auto_reconnect
-```
-
-### Key Features
-- **Automatic Detection**: Connection loss detected within seconds
-- **Exponential Backoff**: Smart delay scaling to reduce server load
-- **Configurable Strategy**: Customizable retry attempts and delays  
-- **Resource Efficiency**: Models remain cached between reconnections
-- **User Control**: Manual override with force reconnection option
-
-See `docs/features/AUTO_RECONNECTION.md` for detailed configuration and usage information.
+Both CLI and GUI use the fixed offline retry policy in `core/retry_policy.py`: retry every 10 s
+until the channel first goes live, then give up if a connected stream stays offline for 120 s.
+The GUI has an on/off checkbox and a **Force Reconnect** button (the button only sets a flag; the
+reconnect runs on the worker thread). CLI: `--disable_auto_reconnect`. The old attempt/delay/backoff
+options are ignored. See `docs/features/AUTO_RECONNECTION.md`.
 
 ## Common Issues and Debugging
 

@@ -265,36 +265,10 @@ class SettingsPanel(QWidget):
         )
         body.addWidget(self.auto_reconnect_check)
 
-        self.max_attempts_spin = QSpinBox()
-        self.max_attempts_spin.setRange(1, 20)
-        self.max_attempts_spin.setValue(5)
-        row, dec, inc = _spin_row("Max Attempts:", self.max_attempts_spin)
-        self.max_attempts_spin.setEnabled(False)
-        self.max_attempts_spin.setToolTip("Unused by the fixed offline retry policy; retries are unlimited before first connection.")
-        dec.setEnabled(False)
-        inc.setEnabled(False)
-        body.addLayout(row)
-
-        self.reconnect_delay_spin = QSpinBox()
-        self.reconnect_delay_spin.setRange(5, 300)
-        self.reconnect_delay_spin.setValue(10)
-        self.reconnect_delay_spin.setSuffix("s")
-        row, dec, inc = _spin_row("Retry Delay:", self.reconnect_delay_spin)
-        self.reconnect_delay_spin.setEnabled(False)
-        self.reconnect_delay_spin.setToolTip("Fixed at 10 seconds by the offline retry policy.")
-        dec.setEnabled(False)
-        inc.setEnabled(False)
-        body.addLayout(row)
-
-        self.exponential_backoff_check = QCheckBox("Exponential Backoff")
-        self.exponential_backoff_check.setChecked(False)
-        self.exponential_backoff_check.setEnabled(False)
-        self.exponential_backoff_check.setToolTip("Disabled by the fixed 10-second offline retry policy.")
-        body.addWidget(self.exponential_backoff_check)
-
         self.force_reconnect_btn = QPushButton("Force Reconnect")
         self.force_reconnect_btn.setEnabled(False)
-        self.force_reconnect_btn.setToolTip("Force an immediate reconnection attempt")
+        self.force_reconnect_btn.setToolTip(
+            "Drop the connection and reconnect now, or start again if auto-reconnection gave up")
         body.addWidget(self.force_reconnect_btn)
 
     # --- Auto-Save ---

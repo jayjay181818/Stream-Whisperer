@@ -389,29 +389,9 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
                 logger.warning(f"Auto-save failed - unexpected error: {e}")
 
 
-def calculate_reconnection_delay(attempt, base_delay, exponential_backoff):
-    """
-    Calculate delay for reconnection attempt.
-    
-    Args:
-        attempt: Current attempt number (1-based)
-        base_delay: Base delay in seconds
-        exponential_backoff: Whether to use exponential backoff
-    
-    Returns:
-        float: Delay in seconds, capped at 120 seconds
-    """
-    if exponential_backoff:
-        delay = base_delay * (2 ** (attempt - 1))
-        return min(delay, 120)  # Cap at 2 minutes
-    else:
-        return base_delay
-
-
 def main(url, model="small", language=None, interval=5, history_buffer_size=0, preferred_quality="audio_only",
          use_vad=True, direct_url=False, low_latency=True, lock_language=False,
          faster_whisper_args=None, auto_reconnect=True, 
-         max_reconnect_attempts=5, reconnect_delay=10, exponential_backoff=True,
          save_transcripts=False, transcript_folder="./transcripts", transcript_format="txt",
          save_logs=False, log_folder="./logs", log_level="INFO", **decode_options):
 
@@ -739,12 +719,11 @@ def cli():
                              'https://opennmt.net/CTranslate2/quantization.html for more info.')
     parser.add_argument('--disable_auto_reconnect', action='store_true',
                         help='Disable automatic reconnection on stream connection failures.')
-    parser.add_argument('--max_reconnect_attempts', type=int, default=5,
-                        help='Legacy compatibility option; retry count is fixed by the offline retry policy.')
-    parser.add_argument('--reconnect_delay', type=int, default=10,
-                        help='Legacy compatibility option; retries use a fixed 10 second delay.')
-    parser.add_argument('--disable_exponential_backoff', action='store_true',
-                        help='Legacy compatibility option; exponential backoff is not used by the fixed retry policy.')
+    # Accepted so existing scripts keep working; retries follow the fixed offline policy
+    # (every 10 s until first connection, give up 120 s after a live stream drops).
+    parser.add_argument('--max_reconnect_attempts', type=int, help=argparse.SUPPRESS)
+    parser.add_argument('--reconnect_delay', type=int, help=argparse.SUPPRESS)
+    parser.add_argument('--disable_exponential_backoff', action='store_true', help=argparse.SUPPRESS)
     
     # Auto-save options
     parser.add_argument('--save_transcripts', action='store_true',
@@ -784,7 +763,9 @@ def cli():
     
     # Handle auto-reconnection arguments
     args["auto_reconnect"] = not args.pop("disable_auto_reconnect")
-    args["exponential_backoff"] = not args.pop("disable_exponential_backoff")
+    for legacy in ("max_reconnect_attempts", "reconnect_delay", "disable_exponential_backoff"):
+        if args.pop(legacy):
+            print(f"--{legacy} is ignored: reconnection uses a fixed 10 s retry policy.")
 
     if args['model'].endswith('.en'):
         if args['model'] == 'large.en':

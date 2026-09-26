@@ -559,9 +559,6 @@ class MainWindow(QMainWindow):
         self.dual_processing_check = sp.dual_processing_check
         self.device_combo = sp.device_combo
         self.auto_reconnect_check = sp.auto_reconnect_check
-        self.max_attempts_spin = sp.max_attempts_spin
-        self.reconnect_delay_spin = sp.reconnect_delay_spin
-        self.exponential_backoff_check = sp.exponential_backoff_check
         self.force_reconnect_btn = sp.force_reconnect_btn
         self.save_transcripts_check = sp.save_transcripts_check
         self.transcript_folder_input = sp.transcript_folder_input
@@ -624,9 +621,6 @@ class MainWindow(QMainWindow):
 
         # Reconnection settings
         self.auto_reconnect_check.toggled.connect(self.on_reconnect_settings_changed)
-        self.max_attempts_spin.valueChanged.connect(self.on_reconnect_settings_changed)
-        self.reconnect_delay_spin.valueChanged.connect(self.on_reconnect_settings_changed)
-        self.exponential_backoff_check.toggled.connect(self.on_reconnect_settings_changed)
         self.force_reconnect_btn.clicked.connect(self.force_reconnect)
 
         # Auto-save settings
@@ -880,18 +874,12 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'auto_reconnect_check'):
             reconnect_config = {
                 'auto_reconnect_enabled': self.auto_reconnect_check.isChecked(),
-                'max_reconnect_attempts': 0,
-                'reconnect_delay': 10,
-                'exponential_backoff': False,
             }
             config.update(reconnect_config)
         else:
             # Default values if UI not yet initialized
             config.update({
                 'auto_reconnect_enabled': True,
-                'max_reconnect_attempts': 0,
-                'reconnect_delay': 10,
-                'exponential_backoff': False,
             })
 
         # Add model-specific configuration
@@ -1550,20 +1538,17 @@ class MainWindow(QMainWindow):
         """Handle changes to reconnection settings"""
         # Update the worker settings if it's running
         if self.audio_worker and self.audio_worker.isRunning():
-            self.audio_worker.set_reconnection_settings(
-                max_attempts=self.max_attempts_spin.value(),
-                delay=self.reconnect_delay_spin.value(),
-                exponential_backoff=self.exponential_backoff_check.isChecked()
-            )
             self.audio_worker.enable_auto_reconnect(self.auto_reconnect_check.isChecked())
     
     def force_reconnect(self):
-        """Force an immediate reconnection attempt"""
+        """Reconnect now; if auto-reconnection already gave up, start a new session"""
+        self.force_reconnect_btn.setEnabled(False)
         if self.audio_worker and self.audio_worker.isRunning():
             self.status_bar.showMessage("Forcing reconnection...")
-            self.audio_worker.force_reconnect()
-            # Disable button temporarily
-            self.force_reconnect_btn.setEnabled(False)
+            self.audio_worker.force_reconnect()  # handled on the worker thread
+        else:
+            self.status_bar.showMessage("Starting a new session...")
+            self.start_transcription()
 
     def browse_transcript_folder(self):
         """Browse for transcript save folder"""
@@ -1706,9 +1691,6 @@ class MainWindow(QMainWindow):
         # Load auto-reconnection settings
         if hasattr(self, 'auto_reconnect_check'):
             self.auto_reconnect_check.setChecked(self.settings.value('auto_reconnect_enabled', True, type=bool))
-            self.max_attempts_spin.setValue(5)
-            self.reconnect_delay_spin.setValue(10)
-            self.exponential_backoff_check.setChecked(False)
 
         # Load Non-English color preference
         if hasattr(self, 'non_english_color_combo'):
@@ -1797,9 +1779,8 @@ class MainWindow(QMainWindow):
         # Save auto-reconnection settings
         if hasattr(self, 'auto_reconnect_check'):
             self.settings.setValue('auto_reconnect_enabled', self.auto_reconnect_check.isChecked())
-            self.settings.setValue('max_reconnect_attempts', 0)
-            self.settings.setValue('reconnect_delay', 10)
-            self.settings.setValue('exponential_backoff', False)
+            for legacy_key in ('max_reconnect_attempts', 'reconnect_delay', 'exponential_backoff'):
+                self.settings.remove(legacy_key)  # settings from before the fixed retry policy
 
         # Save device preference
         if hasattr(self, 'device_combo'):

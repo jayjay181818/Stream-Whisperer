@@ -27,7 +27,7 @@ Stream Whisperer is a powerful application that provides real-time transcription
 
 ### 🔄 **Robust Connectivity**
 - **Auto-Reconnection**: Handles temporary network issues automatically
-- **Smart Retry Logic**: Exponential backoff with configurable attempts
+- **Fixed Retry Policy**: Retries every 10 s; gives up 2 minutes after a live stream drops
 - **Connection Monitoring**: Real-time status updates and manual retry options
 - **Resource Efficiency**: Models stay loaded between reconnections
 
@@ -165,8 +165,8 @@ python translator.py twitch.tv/forsen --use_faster_whisper --faster_whisper_devi
 | `--language` | `auto` | Source language (auto-detect or specific) |
 | `--interval` | `5` | Processing interval in seconds |
 | `--preferred_quality` | `audio_only` | Stream quality preference |
-| `--max_reconnect_attempts` | `5` | Auto-reconnection attempts |
-| `--reconnect_delay` | `10` | Delay between reconnection attempts |
+| `--disable_low_latency` | `False` | Turn off Twitch low-latency streaming |
+| `--lock_language` | `False` | Stop auto-detecting once the language is stable |
 | `--use_faster_whisper` | `False` | Use faster-whisper implementation |
 | `--disable_vad` | `False` | Disable voice activity detection |
 
@@ -175,18 +175,15 @@ python translator.py twitch.tv/forsen --use_faster_whisper --faster_whisper_devi
 Stream Whisperer includes robust automatic reconnection to handle network issues:
 
 ### Features
-- **Automatic Detection**: Connection failures detected within seconds
-- **Smart Retry Logic**: Configurable attempts with exponential backoff
-- **Manual Override**: Force reconnect button for immediate retry
+- **Offline channels**: Retries every 10 seconds until the channel goes live
+- **Dropped streams**: Retries every 10 seconds; stops if the stream stays offline for 2 minutes
+- **Manual Override**: Force Reconnect button reconnects immediately (or starts again after giving up)
 - **Resource Efficient**: Models stay loaded between reconnections
 
 ### Configuration
 ```bash
 # Enable auto-reconnection (default)
 python translator.py twitch.tv/channel
-
-# Custom settings
-python translator.py twitch.tv/channel --max_reconnect_attempts 10 --reconnect_delay 5
 
 # Disable if not needed
 python translator.py twitch.tv/channel --disable_auto_reconnect

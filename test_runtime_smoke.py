@@ -222,6 +222,31 @@ def test_streaming_local_agreement():
     assert [w.text for w in streamer.flush()] == [" warm"]  # hyphen dropped at a pause
 
 
+def test_force_reconnect(app):
+    import time
+    from gui.audio_worker import AudioWorker
+    from gui.main_window import MainWindow
+
+    # The worker only records the request; the reconnect runs on its own thread
+    worker = AudioWorker({"url": "twitch.tv/example", "save_transcripts": False})
+    stopped = []
+    worker._request_process_stop = lambda: stopped.append(True)
+    start = time.perf_counter()
+    worker.force_reconnect()
+    assert time.perf_counter() - start < 0.1
+    assert worker._reconnect_requested and stopped
+
+    # After auto-reconnection gave up (no running worker), the button starts a new session
+    window = MainWindow()
+    try:
+        started = []
+        window.start_transcription = lambda: started.append(True)
+        window.force_reconnect()
+        assert started
+    finally:
+        window.close()
+
+
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
     tests = [
@@ -236,6 +261,7 @@ def main():
         test_pcm_reader_catch_up_policy,
         test_language_lock,
         test_streaming_local_agreement,
+        lambda: test_force_reconnect(app),
     ]
 
     failures = 0

@@ -32,7 +32,7 @@ from core.utils import (
     faster_whisper_decode_options,
     import_faster_whisper,
 )
-from core.states import ConnectionState, ProcessingState, ReconnectionStrategy
+from core.states import ConnectionState, ProcessingState
 from core.auto_save import create_auto_save_manager
 from core.config import AutoSaveConfig
 from core.performance_monitor import PerformanceMonitor
@@ -147,9 +147,7 @@ class AudioWorker(QThread):
         
         # Auto-reconnection settings
         self.auto_reconnect_enabled = config.get('auto_reconnect_enabled', True)
-        self.max_reconnect_attempts = 0  # 0 means unlimited in GUI status signals
-        self.reconnect_delay = OFFLINE_RETRY_INTERVAL_SECONDS
-        self.reconnection_strategy = ReconnectionStrategy.LINEAR_BACKOFF
+        self._reconnect_requested = False  # set from the GUI thread by force_reconnect()
         
         # Reconnection tracking
         self.reconnect_attempts = 0
@@ -159,9 +157,6 @@ class AudioWorker(QThread):
         
         # Performance monitoring
         self.performance_monitor = PerformanceMonitor()
-        
-        # Legacy compatibility attributes
-        self.exponential_backoff = False
         
         # Dual processing configuration
         self.enable_dual_processing = config.get('enable_dual_processing', True)  # Enable by default when needed
@@ -247,6 +242,13 @@ class AudioWorker(QThread):
                     self._process_audio_stream()
                     
                 # If we reach here, either stream ended naturally or connection was lost
+                if self._reconnect_requested and not self.should_stop:
+                    # Force Reconnect: drop the connection and reconnect without the retry delay
+                    self._reconnect_requested = False
+                    self.is_reconnecting = True
+                    self.cleanup()
+                    self.stream_status_changed.emit("Reconnecting now...")
+                    continue
                 if not self.should_stop and self.auto_reconnect_enabled:
                     if self._should_attempt_reconnection():
                         if not self._attempt_reconnection():
@@ -306,7 +308,9 @@ class AudioWorker(QThread):
         try:
             self._cleanup_done = False
             if self.is_reconnecting:
-                self.stream_status_changed.emit(f"Reconnecting... (attempt {self.reconnect_attempts}, unlimited)")
+                self.stream_status_changed.emit(
+                    f"Reconnecting... (attempt {self.reconnect_attempts}, unlimited)"
+                    if self.reconnect_attempts else "Reconnecting...")
             else:
                 self.stream_status_changed.emit("Initializing...")
             
@@ -756,7 +760,7 @@ class AudioWorker(QThread):
                 if chunk is None:
                     line.extend(streamer.flush())
                     emit_line()
-                    if not self.should_stop:
+                    if not self.should_stop and not self._reconnect_requested:
                         self.stream_status_changed.emit("Stream ended")
                     return
                 if chunk.dropped:
@@ -883,7 +887,7 @@ class AudioWorker(QThread):
                 chunk = reader.read_chunk(interval_samples, max_samples, max_backlog_samples,
                                           should_stop=lambda: self.should_stop)
                 if chunk is None:
-                    if not self.should_stop:
+                    if not self.should_stop and not self._reconnect_requested:
                         self.stream_status_changed.emit("Stream ended")
                     return
                 if chunk.dropped:
@@ -919,6 +923,7 @@ class AudioWorker(QThread):
                 # Use rolling window (history + current interval) for all paths
                 input_audio = self._rolling_audio if history_buffer_size > 0 else audio
                 confidence = -1.0  # whisper.cpp paths don't report token probabilities
+                clear_buffers = False  # set when Whisper reports an unreliable segment
                 
                 if faster_whisper_args:
                     segments, info = self.model.transcribe(
@@ -1151,7 +1156,6 @@ class AudioWorker(QThread):
                             for seg in result.get("segments", []) if "avg_logprob" in seg
                         ])
                         new_prefix = ""
-                        clear_buffers = False
                         
                         # Only process segments if they exist (standard Whisper format)
                         if "segments" in result:
@@ -1163,8 +1167,9 @@ class AudioWorker(QThread):
 
                 previous_text.append(new_prefix)
 
-                # Handle repetition
-                if previous_text.has_repetition():
+                # Unreliable segments or repetition: drop the context so prompting on it
+                # doesn't cause loops (same as the CLI)
+                if clear_buffers or previous_text.has_repetition():
                     audio_buffer.clear()
                     previous_text.clear()
                     self._rolling_audio = np.zeros(0, dtype=np.float32)
@@ -1337,9 +1342,12 @@ class AudioWorker(QThread):
         # Wait before reconnection attempt
         waited = wait_for_retry_delay(
             delay,
-            should_cancel=lambda: self.should_stop,
+            should_cancel=lambda: self.should_stop or self._reconnect_requested,
             should_stop=self.retry_policy.should_stop_after_timeout,
         )
+        if self._reconnect_requested and not self.should_stop:
+            self._reconnect_requested = False  # Force Reconnect skips the rest of the wait
+            return True
         if self.retry_policy.should_stop_after_timeout():
             self._emit_reconnect_stop_status()
             return False
@@ -1486,18 +1494,15 @@ class AudioWorker(QThread):
         """Enable or disable auto-reconnection"""
         self.auto_reconnect_enabled = enabled
         
-    def set_reconnection_settings(self, max_attempts=5, delay=10, exponential_backoff=True):
-        """Legacy settings hook; retry timing is now fixed by policy."""
-        self.max_reconnect_attempts = 0
-        self.reconnect_delay = OFFLINE_RETRY_INTERVAL_SECONDS
-        self.exponential_backoff = False
-        
     def force_reconnect(self):
-        """Force an immediate reconnection attempt"""
+        """
+        Ask the worker thread to drop the current connection and reconnect immediately.
+        Safe to call from the GUI thread: it only sets a flag and stops ffmpeg; the
+        reconnect itself runs on the worker thread.
+        """
         if not self.should_stop:
-            self.reconnect_attempts = 0  # Reset attempt counter
-            self.cleanup()
-            self._attempt_reconnection()
+            self._reconnect_requested = True
+            self._request_process_stop()
         
     def cleanup(self):
         """Clean up processes and resources"""
