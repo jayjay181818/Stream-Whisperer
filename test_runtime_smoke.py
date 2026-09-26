@@ -162,6 +162,20 @@ def test_pcm_reader_catch_up_policy():
     assert chunk.dropped == 35 * sec and (chunk.start, chunk.end) == (35 * sec, 40 * sec)
 
 
+def test_language_lock():
+    from gui.audio_worker import AudioWorker
+
+    worker = AudioWorker({"url": "twitch.tv/example", "save_transcripts": False, "lock_language": True})
+    worker._update_language_lock("de", "hallo")
+    worker._update_language_lock("en", "hello")   # disagreement restarts the count
+    worker._update_language_lock("de", "")        # silent chunks don't count
+    worker._update_language_lock("de", "ja")
+    worker._update_language_lock("de", "genau")
+    assert worker._locked_language is None
+    worker._update_language_lock("de", "gut")
+    assert worker._locked_language == "de"
+
+
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
     tests = [
@@ -174,6 +188,7 @@ def main():
         lambda: test_dual_processing_follows_display_mode(app),
         lambda: test_transcript_filters(app),
         test_pcm_reader_catch_up_policy,
+        test_language_lock,
     ]
 
     failures = 0

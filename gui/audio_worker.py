@@ -51,6 +51,7 @@ from core.audio_reader import PcmReader, SAMPLE_RATE
 MAX_MERGED_INTERVALS = 3   # process up to this many intervals in one model call when behind
 MAX_CHUNK_SECONDS = 30     # Whisper's context window
 MAX_LAG_SECONDS = 30       # beyond this backlog, skip old audio and resume at live
+LANGUAGE_LOCK_CHUNKS = 3   # consecutive agreeing detections before the language is locked
 
 
 def _hidden_subprocess_kwargs():
@@ -122,6 +123,9 @@ class AudioWorker(QThread):
         self.ffmpeg_process = None
         self._stream_audio = None  # Streamlink reader feeding ffmpeg
         self._twitch_token_checked = False
+        # Optional language lock: stop auto-detecting once one language is stable
+        self._locked_language = None
+        self._recent_languages = []
         self.process_manager = ProcessManager(timeout=5)  # 5 second timeout for cleanup
         self._cleanup_lock = threading.Lock()
         self._cleanup_done = False
@@ -700,6 +704,20 @@ class AudioWorker(QThread):
                 self.error_occurred.emit(f"Connection failed - unexpected error: {str(e)}")
             return False
 
+    def _update_language_lock(self, detected_language, text):
+        """
+        Lock the language once LANGUAGE_LOCK_CHUNKS consecutive speech chunks agree.
+        Detection runs an extra encoder pass per chunk, roughly doubling CPU time.
+        """
+        if not detected_language or not text.strip():
+            return
+        self._recent_languages = (self._recent_languages + [detected_language])[-LANGUAGE_LOCK_CHUNKS:]
+        if len(self._recent_languages) == LANGUAGE_LOCK_CHUNKS and len(set(self._recent_languages)) == 1:
+            self._locked_language = detected_language
+            self.stream_status_changed.emit(
+                f"Language locked to '{detected_language}' (auto-detection off for this session)"
+            )
+
     def _validate_twitch_token(self, token: str) -> bool:
         """Attempt to validate a Twitch OAuth token and emit status."""
         try:
@@ -808,7 +826,7 @@ class AudioWorker(QThread):
                 
                 if faster_whisper_args:
                     segments, info = self.model.transcribe(
-                        input_audio, language=language, **decode_options
+                        input_audio, language=language or self._locked_language, **decode_options
                     )
                     
                     decoded_language = "" if language else info.language
@@ -945,7 +963,7 @@ class AudioWorker(QThread):
                         result = self.model.transcribe(
                             input_audio,
                             prefix="".join(previous_text.get_all()),
-                            language=language,
+                            language=language or self._locked_language,
                             without_timestamps=True,
                             **decode_options
                         )
@@ -1001,7 +1019,7 @@ class AudioWorker(QThread):
                                 result = self.model.transcribe(
                                     input_audio,
                                     prefix="".join(previous_text.get_all()),
-                                    language=language,
+                                    language=language or self._locked_language,
                                     without_timestamps=True,
                                     **decode_options
                                 )
@@ -1084,6 +1102,9 @@ class AudioWorker(QThread):
                         # Handle other common formatting issues
                         decoded_language = decoded_language.lower().strip()
                 
+                if self.config.get('lock_language') and not language and not self._locked_language:
+                    self._update_language_lock(decoded_language, decoded_text)
+
                 # Debug logging to track language detection
                 if original_lang != decoded_language:
                     self._debug(f"Language normalized: '{original_lang}' -> '{decoded_language}'")

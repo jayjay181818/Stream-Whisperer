@@ -250,6 +250,10 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
     history_buffer_size = processing_config['history_buffer_size']
     language = processing_config['language']
     decode_options = processing_config['decode_options']
+    # Optional language lock: stop auto-detecting once 3 consecutive speech chunks agree
+    lock_language = processing_config.get('lock_language') and not language
+    locked_language = None
+    recent_languages = []
     if faster_whisper_args:
         decode_options = faster_whisper_decode_options(decode_options)
 
@@ -322,7 +326,7 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
         clear_buffers = False
         if faster_whisper_args:
             segments, info = model_obj.transcribe(audio,
-                                              language=language,
+                                              language=language or locked_language,
                                               **decode_options)
             
             decoded_language = "" if language else "(" + info.language + ")"
@@ -338,7 +342,7 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
         else:
             result = model_obj.transcribe(np.concatenate(audio_buffer.get_all()),
                                       prefix="".join(previous_text.get_all()),
-                                      language=language,
+                                      language=language or locked_language,
                                       without_timestamps=True,
                                       **decode_options)
             
@@ -354,6 +358,12 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
                     clear_buffers = True
 
         previous_text.append(new_prefix)
+
+        if lock_language and locked_language is None and decoded_text.strip():
+            recent_languages = (recent_languages + [decoded_language.strip("()")])[-3:]
+            if len(recent_languages) == 3 and len(set(recent_languages)) == 1:
+                locked_language = recent_languages[0]
+                logger.info(f"Language locked to '{locked_language}' (auto-detection off for this session)")
 
         if clear_buffers or previous_text.has_repetition():
             audio_buffer.clear()
@@ -399,7 +409,8 @@ def calculate_reconnection_delay(attempt, base_delay, exponential_backoff):
 
 
 def main(url, model="small", language=None, interval=5, history_buffer_size=0, preferred_quality="audio_only",
-         use_vad=True, direct_url=False, low_latency=True, faster_whisper_args=None, auto_reconnect=True, 
+         use_vad=True, direct_url=False, low_latency=True, lock_language=False,
+         faster_whisper_args=None, auto_reconnect=True, 
          max_reconnect_attempts=5, reconnect_delay=10, exponential_backoff=True,
          save_transcripts=False, transcript_folder="./transcripts", transcript_format="txt",
          save_logs=False, log_folder="./logs", log_level="INFO", **decode_options):
@@ -455,6 +466,7 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
         'interval': interval,
         'history_buffer_size': history_buffer_size,
         'language': language,
+        'lock_language': lock_language,
         'decode_options': decode_options
     }
     
@@ -705,6 +717,9 @@ def cli():
     parser.add_argument('--disable_low_latency', action='store_true',
                         help='Disable Twitch low-latency streaming (on by default; delivers audio ~5 s sooner '
                              'but can stutter on slow connections).')
+    parser.add_argument('--lock_language', action='store_true',
+                        help='With --language auto, stop auto-detecting once the same language is detected on '
+                             '3 chunks in a row (roughly halves CPU time per chunk).')
     parser.add_argument('--disable_vad', action='store_true',
                         help='Set this flag to disable additional voice activity detection by Silero VAD.')
     parser.add_argument('--direct_url', action='store_true',

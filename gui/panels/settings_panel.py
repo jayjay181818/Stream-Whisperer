@@ -146,6 +146,16 @@ class SettingsPanel(QWidget):
         )
         body.addWidget(self.dual_processing_check)
 
+        self.lock_language_check = QCheckBox("Lock Language After Detection")
+        self.lock_language_check.setChecked(False)
+        self.lock_language_check.setToolTip(
+            "With Language set to 'auto': once the same language is detected on 3 chunks in a row,\n"
+            "stop auto-detecting for the rest of the session. Detection runs an extra model pass,\n"
+            "so this roughly halves CPU time per chunk (~15% on GPU).\n"
+            "Leave off for streams that switch between languages."
+        )
+        body.addWidget(self.lock_language_check)
+
         device_label = QLabel("Device:")
         self.device_combo = QComboBox()
         self._detect_devices(device_label)
