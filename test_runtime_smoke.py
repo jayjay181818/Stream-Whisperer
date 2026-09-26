@@ -77,6 +77,31 @@ def test_worker_stop_before_start():
     assert worker.should_stop
 
 
+def test_dual_processing_follows_display_mode(app):
+    from types import SimpleNamespace
+    from gui.main_window import MainWindow
+
+    window = MainWindow()
+    try:
+        window.dual_processing_check.setChecked(True)
+        window.language_display_combo.setCurrentText("Translated Only")
+        assert not window._dual_processing_needed()
+        window.language_display_combo.setCurrentText("Both Languages")
+        assert window._dual_processing_needed()
+
+        # A running session picks up display-mode changes immediately
+        window.audio_worker = SimpleNamespace(enable_dual_processing=True)
+        window.language_display_combo.setCurrentText("Translated Only")
+        assert window.audio_worker.enable_dual_processing is False
+        window.language_display_combo.setCurrentText("Original Only")
+        assert window.audio_worker.enable_dual_processing is True
+        window.dual_processing_check.setChecked(False)
+        assert window.audio_worker.enable_dual_processing is False
+    finally:
+        window.audio_worker = None
+        window.close()
+
+
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
     tests = [
@@ -86,6 +111,7 @@ def main():
         test_srt_timestamps,
         test_greedy_beam_for_faster_whisper,
         test_worker_stop_before_start,
+        lambda: test_dual_processing_follows_display_mode(app),
     ]
 
     failures = 0

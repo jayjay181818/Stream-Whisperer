@@ -132,8 +132,8 @@ class SettingsPanel(QWidget):
         self.dual_processing_check.setChecked(True)
         self.dual_processing_check.setToolTip(
             "When translating, also transcribe the original language to show both texts.\n"
-            "Provides better support for 'Both Languages' and 'Original Only' display modes.\n"
-            "Slightly slower but gives access to both original and translated text."
+            "Only runs while the display mode is 'Both Languages' or 'Original Only'.\n"
+            "Roughly doubles model time for non-English speech while active."
         )
         body.addWidget(self.dual_processing_check)
 

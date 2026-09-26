@@ -613,6 +613,8 @@ class MainWindow(QMainWindow):
         # Display options
         self.hide_english_check.toggled.connect(self.on_language_filter_changed)
         self.language_display_combo.currentTextChanged.connect(self.on_language_filter_changed)
+        self.language_display_combo.currentTextChanged.connect(self._update_worker_dual_processing)
+        self.dual_processing_check.toggled.connect(self._update_worker_dual_processing)
 
         # Reconnection settings
         self.auto_reconnect_check.toggled.connect(self.on_reconnect_settings_changed)
@@ -840,7 +842,7 @@ class MainWindow(QMainWindow):
             'best_of': self.best_spin.value(),
             'use_vad': self.vad_check.isChecked(),
             'direct_url': self.direct_url_check.isChecked(),
-            'enable_dual_processing': self.dual_processing_check.isChecked(),
+            'enable_dual_processing': self._dual_processing_needed(),
             'device': self.device_combo.currentText() if hasattr(self, 'device_combo') else 'auto',
             'history_buffer_size': 0,  # Start with 0 for simplicity
         }
@@ -916,6 +918,20 @@ class MainWindow(QMainWindow):
                 config['twitch_auth_token'] = token_val
 
         return config
+
+    def _dual_processing_needed(self):
+        """
+        Dual processing re-transcribes every non-English chunk in its original language,
+        doubling model time. Only the 'Both Languages' and 'Original Only' views show
+        that text, so skip it in 'Translated Only'.
+        """
+        return (self.dual_processing_check.isChecked()
+                and self.language_display_combo.currentText() != "Translated Only")
+
+    def _update_worker_dual_processing(self, *_):
+        """Apply display-mode changes to a running session."""
+        if self.audio_worker:
+            self.audio_worker.enable_dual_processing = self._dual_processing_needed()
 
     def start_transcription(self):
         """Start transcription process"""
