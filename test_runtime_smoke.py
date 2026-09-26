@@ -176,6 +176,52 @@ def test_language_lock():
     assert worker._locked_language == "de"
 
 
+def test_streaming_local_agreement():
+    from types import SimpleNamespace
+    import numpy as np
+    from core.streaming import StreamingTranscriber, SAMPLE_RATE
+
+    class ScriptedModel:
+        """Returns one scripted pass per transcribe() call: [(start, end, word), ...]"""
+        def __init__(self, passes):
+            self.passes = list(passes)
+
+        def transcribe(self, audio, **kwargs):
+            words = [SimpleNamespace(start=s, end=e, word=w) for s, e, w in self.passes.pop(0)]
+            segment = SimpleNamespace(start=0.0, end=words[-1].end if words else 0.0,
+                                      avg_logprob=-0.1, words=words)
+            return iter([segment]), SimpleNamespace(language="en")
+
+    model = ScriptedModel([
+        [(0.0, 0.4, " hello"), (0.5, 0.9, " world")],
+        [(0.0, 0.4, " hello"), (0.5, 0.9, " world"), (1.0, 1.3, " how")],
+        # boundaries jitter between passes; "world" must not be committed twice
+        [(0.05, 0.45, " hello"), (0.45, 0.85, " world"), (1.0, 1.3, " how"), (1.4, 1.8, " are")],
+    ])
+    streamer = StreamingTranscriber(model)
+    streamer.insert_audio(np.zeros(SAMPLE_RATE, np.float32))
+    assert streamer.process() == []                      # nothing confirmed after one pass
+    assert [w.text for w in streamer.process()] == [" hello", " world"]
+    assert [w.text for w in streamer.process()] == [" how"]
+    assert [w.text for w in streamer.flush()] == [" are"]  # a pause commits what is pending
+    assert streamer.buffered_seconds == 0 and streamer.offset == 1.0
+
+    # A word cut off by the end of the buffer ("of-") is only confirmed once it continues
+    model = ScriptedModel([
+        [(0.0, 0.3, " kind"), (0.3, 0.5, " of-")],
+        [(0.0, 0.3, " kind"), (0.3, 0.5, " of-")],
+        [(0.0, 0.3, " kind"), (0.3, 0.5, " of"), (0.6, 1.0, " warm")],
+        [(0.0, 0.3, " kind"), (0.3, 0.5, " of"), (0.6, 1.0, " warm-")],
+    ])
+    streamer = StreamingTranscriber(model)
+    streamer.insert_audio(np.zeros(SAMPLE_RATE, np.float32))
+    streamer.process()
+    assert [w.text for w in streamer.process()] == [" kind"]
+    assert [w.text for w in streamer.process()] == [" of"]
+    streamer.process()
+    assert [w.text for w in streamer.flush()] == [" warm"]  # hyphen dropped at a pause
+
+
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
     tests = [
@@ -189,6 +235,7 @@ def main():
         lambda: test_transcript_filters(app),
         test_pcm_reader_catch_up_policy,
         test_language_lock,
+        test_streaming_local_agreement,
     ]
 
     failures = 0

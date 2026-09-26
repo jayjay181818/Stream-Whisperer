@@ -555,6 +555,7 @@ class MainWindow(QMainWindow):
         self.direct_url_check = sp.direct_url_check
         self.low_latency_check = sp.low_latency_check
         self.lock_language_check = sp.lock_language_check
+        self.streaming_mode_check = sp.streaming_mode_check
         self.dual_processing_check = sp.dual_processing_check
         self.device_combo = sp.device_combo
         self.auto_reconnect_check = sp.auto_reconnect_check
@@ -849,6 +850,7 @@ class MainWindow(QMainWindow):
             'direct_url': self.direct_url_check.isChecked(),
             'twitch_low_latency': self.low_latency_check.isChecked(),
             'lock_language': self.lock_language_check.isChecked(),
+            'streaming_mode': self.streaming_mode_check.isChecked(),
             'enable_dual_processing': self._dual_processing_needed(),
             'device': self.device_combo.currentText() if hasattr(self, 'device_combo') else 'auto',
             'history_buffer_size': 0,  # Start with 0 for simplicity
@@ -1738,6 +1740,8 @@ class MainWindow(QMainWindow):
             self.low_latency_check.setChecked(self.settings.value('twitch_low_latency', True, type=bool))
         if hasattr(self, 'lock_language_check'):
             self.lock_language_check.setChecked(self.settings.value('lock_language', False, type=bool))
+        if hasattr(self, 'streaming_mode_check'):
+            self.streaming_mode_check.setChecked(self.settings.value('streaming_mode', False, type=bool))
         
         # Load auto-save settings
         if hasattr(self, 'save_transcripts_check'):
@@ -1808,6 +1812,8 @@ class MainWindow(QMainWindow):
             self.settings.setValue('twitch_low_latency', self.low_latency_check.isChecked())
         if hasattr(self, 'lock_language_check'):
             self.settings.setValue('lock_language', self.lock_language_check.isChecked())
+        if hasattr(self, 'streaming_mode_check'):
+            self.settings.setValue('streaming_mode', self.streaming_mode_check.isChecked())
 
     def closeEvent(self, event):
         """Handle window close"""

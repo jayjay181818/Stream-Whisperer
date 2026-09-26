@@ -252,6 +252,11 @@ The `PerformanceMonitor` class in `core/performance_monitor.py` tracks real-time
 - **Score System**: 0-100 performance scoring with color-coded UI indicators
 - **Memory Efficient**: Rolling window of recent metrics to prevent memory growth
 
+**Streaming captions (experimental, GUI only, off by default):** `core/streaming.py` re-transcribes a
+growing buffer every 0.5 s with word timestamps and shows words once two consecutive passes agree
+(LocalAgreement-2). Median word latency ~1.3 s vs ~2.6 s in 5 s chunk mode on an RTX 5090 with large-v3;
+on CPU it is slower than chunk mode. Faster-Whisper only; Interval and Dual Processing are ignored.
+
 `core/audio_reader.py` (`PcmReader`) drains ffmpeg on a background thread for both CLI and GUI. When the
 model falls behind it merges up to 3 intervals per call, and beyond 30 s of backlog it skips old audio to
 return to live.

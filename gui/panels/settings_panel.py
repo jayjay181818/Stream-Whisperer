@@ -156,6 +156,16 @@ class SettingsPanel(QWidget):
         )
         body.addWidget(self.lock_language_check)
 
+        self.streaming_mode_check = QCheckBox("Streaming Captions (experimental)")
+        self.streaming_mode_check.setChecked(False)
+        self.streaming_mode_check.setToolTip(
+            "Show words about 1-2 s after they are spoken instead of waiting for each\n"
+            "Interval chunk (Faster-Whisper models only; Interval and Dual Processing are ignored).\n"
+            "Re-transcribes recent audio twice a second, so it needs a fast GPU:\n"
+            "on CPU it is slower than the normal mode."
+        )
+        body.addWidget(self.streaming_mode_check)
+
         device_label = QLabel("Device:")
         self.device_combo = QComboBox()
         self._detect_devices(device_label)

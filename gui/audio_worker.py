@@ -46,12 +46,17 @@ from core.retry_policy import (
 )
 from core.stream_source import open_stream_audio
 from core.audio_reader import PcmReader, SAMPLE_RATE
+from core.streaming import StreamingTranscriber, ends_sentence
 
 # Catch-up policy when the model can't keep up with the stream
 MAX_MERGED_INTERVALS = 3   # process up to this many intervals in one model call when behind
 MAX_CHUNK_SECONDS = 30     # Whisper's context window
 MAX_LAG_SECONDS = 30       # beyond this backlog, skip old audio and resume at live
 LANGUAGE_LOCK_CHUNKS = 3   # consecutive agreeing detections before the language is locked
+STREAM_STEP_SECONDS = 0.5      # streaming mode: new audio per model pass
+STREAM_MAX_LINE_SECONDS = 3.0  # streaming mode: show confirmed words at least this often
+STREAM_PAUSE_SECONDS = 1.0     # streaming mode: silence this long ends an utterance
+STREAM_KEEP_AFTER_PAUSE_SECONDS = 0.3  # audio kept after a pause in case a word starts
 
 
 def _hidden_subprocess_kwargs():
@@ -704,6 +709,91 @@ class AudioWorker(QThread):
                 self.error_occurred.emit(f"Connection failed - unexpected error: {str(e)}")
             return False
 
+    def _process_audio_streaming(self, language, use_vad, decode_options):
+        """
+        Experimental streaming captions (faster-whisper only): re-transcribe a growing
+        buffer every STREAM_STEP_SECONDS and show words once two passes agree on them.
+        Dual processing and the history buffer do not apply in this mode.
+        """
+        streamer = StreamingTranscriber(
+            self.model,
+            language=language or self._locked_language,
+            task=decode_options.get('task', 'transcribe'),
+            beam_size=decode_options.get('beam_size') or 1,
+        )
+        reader = PcmReader(self.ffmpeg_process.stdout)
+        step_seconds = self.config.get('stream_step_seconds', STREAM_STEP_SECONDS)
+        max_line_seconds = self.config.get('stream_max_line_seconds', STREAM_MAX_LINE_SECONDS)
+        step_samples = int(step_seconds * SAMPLE_RATE)
+        max_backlog_samples = self.config.get('max_lag_seconds', MAX_LAG_SECONDS) * SAMPLE_RATE
+        self.performance_monitor.target_interval = step_seconds
+        line = []  # confirmed words not yet shown
+
+        def emit_line():
+            text = "".join(w.text for w in line).strip()
+            line.clear()
+            if not text:
+                return
+            detected = streamer.detected_language
+            if self.config.get('lock_language') and not language and not self._locked_language:
+                self._update_language_lock(detected, text)
+                streamer.language = self._locked_language
+            timestamp = datetime.now().strftime("%H:%M:%S")
+            self.transcript_ready.emit(text, timestamp, "" if language else detected, "", "",
+                                       streamer.last_confidence)
+            if self.auto_save_manager:
+                try:
+                    self.auto_save_manager.add_transcript_entry(text, timestamp, "" if language else detected)
+                except Exception as e:
+                    self.debug_log.emit(f"Auto-save failed: {e}")
+
+        consecutive_errors = 0
+        speech_since_flush = False
+        while not self.should_stop:
+            try:
+                chunk = reader.read_chunk(step_samples, MAX_CHUNK_SECONDS * SAMPLE_RATE, max_backlog_samples,
+                                          should_stop=lambda: self.should_stop)
+                if chunk is None:
+                    line.extend(streamer.flush())
+                    emit_line()
+                    if not self.should_stop:
+                        self.stream_status_changed.emit("Stream ended")
+                    return
+                if chunk.dropped:
+                    streamer.flush()
+                    streamer.skip_audio(chunk.dropped / SAMPLE_RATE)
+                    self.stream_status_changed.emit(
+                        f"Falling behind: skipped {chunk.dropped / SAMPLE_RATE:.0f}s of audio to catch up to live"
+                    )
+
+                self.performance_monitor.start_processing()
+                streamer.insert_audio(chunk.audio)
+                # Judge pauses on the last second of audio (steps can be shorter than a word)
+                if use_vad and hasattr(self, 'vad') and self.vad.no_speech(streamer.tail(STREAM_PAUSE_SECONDS)):
+                    # A pause ends the utterance: one last pass picks up the final words, then
+                    # show everything pending. Pure silence is never transcribed.
+                    if speech_since_flush:
+                        line.extend(streamer.process())
+                    line.extend(streamer.flush(keep_seconds=STREAM_KEEP_AFTER_PAUSE_SECONDS))
+                    speech_since_flush = False
+                    emit_line()
+                else:
+                    speech_since_flush = True
+                    line.extend(streamer.process())
+                    if line and (ends_sentence(line[-1]) or line[-1].end - line[0].start >= max_line_seconds):
+                        emit_line()
+                self.performance_monitor.end_processing(
+                    len(chunk.audio) / SAMPLE_RATE, chunk.ready_time,
+                    chunk.backlog / SAMPLE_RATE, chunk.end / SAMPLE_RATE)
+                self.performance_metrics.emit(self.performance_monitor.get_metrics_summary())
+                consecutive_errors = 0
+            except Exception as e:
+                consecutive_errors += 1
+                if consecutive_errors >= 5:
+                    self.connection_lost.emit()
+                    raise RuntimeError(f"Streaming transcription failed repeatedly: {e}")
+                self.stream_status_changed.emit(f"Streaming transcription error (attempt {consecutive_errors}/5): {e}")
+
     def _update_language_lock(self, detected_language, text):
         """
         Lock the language once LANGUAGE_LOCK_CHUNKS consecutive speech chunks agree.
@@ -756,6 +846,12 @@ class AudioWorker(QThread):
         decode_options = self.processing_config['decode_options']
         if faster_whisper_args:
             decode_options = faster_whisper_decode_options(decode_options)
+
+        if self.config.get('streaming_mode'):
+            if faster_whisper_args:
+                return self._process_audio_streaming(language, use_vad, decode_options)
+            self.stream_status_changed.emit(
+                "Streaming captions need a Faster-Whisper model; using chunk mode")
 
         # Set target interval for performance monitor
         self.performance_monitor.target_interval = interval
