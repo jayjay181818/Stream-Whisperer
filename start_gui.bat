@@ -88,7 +88,7 @@ if errorlevel 1 (
     echo       python install_gui.py
     echo.
     echo    2. Test components individually:
-    echo       python test_gui.py
+    echo       python test_minimal_gui.py
     echo.
     echo    3. Re-run the installer:
     echo       python install_gui.py

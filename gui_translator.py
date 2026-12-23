@@ -61,7 +61,7 @@ def main():
     
     # Set application properties
     app.setApplicationName("Stream Whisperer")
-    app.setApplicationVersion("1.1.0")
+    app.setApplicationVersion("1.1.1")
     app.setOrganizationName("StreamWhisperer")
     
     # Set application icon when available.

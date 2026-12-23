@@ -1,10 +1,10 @@
 # AGENTS.md
 
-This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
+This file provides guidance to coding agents working in this repository.
 
 ## Project Overview
 
-This is a Python command-line utility for real-time transcription and translation of audio from livestreams. It combines streamlink for obtaining stream URLs, ffmpeg for audio processing, and OpenAI's Whisper (or faster-whisper) for speech recognition.
+Stream Whisperer transcribes and translates livestream audio in real time. It has a PySide6 GUI (`gui_translator.py`) and a command-line version (`translator.py`), and combines streamlink for stream URLs, ffmpeg for audio, and a Whisper backend for speech recognition.
 
 ## Architecture
 
@@ -20,17 +20,20 @@ This is a Python command-line utility for real-time transcription and translatio
 - **gui/main_window.py**: Main PySide6 interface with real-time transcript display
 - **gui/audio_worker.py**: QThread-based audio processing worker
 - **gui/model_manager.py**: Handles model detection, loading, and switching
-- **gui/export_manager.py**: Multi-format export system (TXT, SRT, JSON, CSV)
+- **gui/export_manager.py**: Multi-format export system (TXT, SRT, JSON, JSONL, CSV)
 - **gui/panels/**: Main window building blocks (connection bar, settings panel, transcript panel, collapsible sections)
 - **gui/style/**: Design tokens, the generated Qt stylesheet, and transcript HTML rendering
-- **install_gui.py**: Installation check and setup script
+- **install_gui.py**: Interactive installer; reinstalls PyTorch on every run
 - **Audio Pipeline**: streamlink → ffmpeg → numpy audio processing → Whisper transcription → Qt signals → GUI display
 
-### New Core Components (v1.0.7+)
+### Core Modules
 
-- **core/config.py**: Type-safe configuration management using dataclasses with validation
+- **core/config.py**: Configuration dataclasses; the apps use only `AutoSaveConfig`
 - **core/performance_monitor.py**: Real-time performance metrics and scoring system
 - **core/process_manager.py**: Robust process management with timeout handling
+- **core/stream_source.py**: Opens the stream in-process and pipes it into ffmpeg (CLI and GUI)
+- **core/audio_reader.py**: Background ffmpeg reader with catch-up when processing falls behind
+- **core/streaming.py**: Experimental streaming captions (GUI only)
 - **core/retry_policy.py**: Offline retry policy shared by the CLI and GUI stream loops
 - **core/auto_save.py**: Automatic transcript saving with crash recovery
 - **core/states.py**: Application state management and reconnection strategies
@@ -40,9 +43,9 @@ This is a Python command-line utility for real-time transcription and translatio
 
 - **streamlink**: Extracts stream URLs from various platforms (Twitch, etc.)
 - **ffmpeg-python**: Audio processing and format conversion  
-- **whisper**: OpenAI's speech recognition model
-- **faster-whisper**: Optional high-performance alternative (~4x faster, ~2x less memory)
-- **torch**: PyTorch for VAD and model inference
+- **whisper**: OpenAI's speech recognition model (not installed on Windows)
+- **faster-whisper**: CTranslate2 version of Whisper (~4x faster, ~2x less memory); the backend used on Windows, and the source of the Silero VAD model
+- **torch**: Runs OpenAI Whisper; on Windows it also supplies the CUDA libraries faster-whisper loads
 - **numpy**: Audio data manipulation
 - **PySide6**: Qt6 framework for GUI application (GUI only)
 
@@ -56,7 +59,8 @@ This is a Python command-line utility for real-time transcription and translatio
 source .venv/bin/activate    # macOS/Linux
 .venv\Scripts\activate       # Windows
 
-# Run installation checker and setup
+# Interactive installer: picks a CUDA, Metal or CPU build, then reinstalls PyTorch and
+# upgrades faster-whisper every time, so don't run it just to check an environment
 python install_gui.py
 
 # OR manual setup:
@@ -72,10 +76,10 @@ nvcc --version
 source .venv/bin/activate    # macOS/Linux
 .venv\Scripts\activate       # Windows
 
-# Install dependencies (requires CUDA and ffmpeg system dependencies)
+# Install dependencies (ffmpeg must be on PATH; CUDA is optional)
 pip install -r requirements.txt
 
-# Verify CUDA installation
+# Verify CUDA installation (optional, for GPU acceleration)
 nvcc --version
 ```
 
@@ -105,17 +109,17 @@ python gui_translator.py
 
 **GUI Features:**
 - Real-time transcript display with timestamps
-- Model selection (OpenAI Whisper and faster-whisper support)
-- Configuration panel with all CLI options
-- Multi-format export (TXT, SRT, JSON, CSV)
+- Model selection (OpenAI Whisper, faster-whisper, and whisper.cpp on Apple Silicon)
+- Settings panel for the common CLI options (not history buffer size, compute type or model path)
+- Multi-format export (TXT, SRT, JSON, JSONL, CSV)
 - Modern dark theme interface
 - Settings persistence
 - **Proxy support**: HTTP/HTTPS/SOCKS4/SOCKS5 proxy configuration to bypass advertisements
-  - Configurable via "Proxy Settings" tab
+  - Set in the "Proxy & Twitch" section of the settings panel
   - Authentication support (username/password)
   - Connection testing functionality
 - **Stream Overlay Mode**: Perfect for overlaying on Twitch streams
-  - Transparency slider (10%-100% opacity)
+  - Transparency slider (0-100) on the detached transcript window
   - Minimal mode showing only transcript
   - Always-on-top window option
   - Frameless overlay for distraction-free viewing
@@ -129,8 +133,8 @@ source .venv/bin/activate    # macOS/Linux
 # Basic usage
 python translator.py twitch.tv/channelname
 
-# With faster-whisper (requires model conversion)
-python translator.py URL --use_faster_whisper --faster_whisper_model_path path/to/ct2/model
+# With faster-whisper (downloads the --model size if no path is given)
+python translator.py URL --use_faster_whisper
 
 # Direct URL (bypass streamlink)  
 python translator.py URL --direct_url
@@ -141,7 +145,7 @@ python translator.py URL --disable_vad
 
 ### Key Configuration Options
 
-- `--model`: Whisper model size (tiny, small, medium, large)
+- `--model`: Whisper model size (tiny, small, medium, large, large-v3; `.en` variants up to medium; default small)
 - `--task`: transcribe (keep original) or translate (to English)
 - `--interval`: Seconds between model calls (default 5)  
 - `--history_buffer_size`: Seconds of context for conditioning
@@ -154,22 +158,7 @@ The GUI application includes comprehensive proxy support:
 - **Authentication**: Optional username/password credentials
 - **Testing**: Built-in connection testing via "Test Connection" button
 - **Use Cases**: Bypass advertisements, corporate firewalls, regional restrictions
-- **Configuration**: Access via "Proxy Settings" tab in the GUI configuration panel
-
-#### Stream Overlay Usage
-For overlaying transcripts on Twitch streams or other content:
-
-1. **Setup Transparency**: Use the transparency slider to make the window semi-transparent (recommended: 70-85%)
-2. **Enable Always On Top**: Click "📌 Stay On Top" to keep the window above your stream
-3. **Switch to Minimal Mode**: Click "📺 Minimal Mode" for a clean overlay showing only the transcript
-4. **Position Window**: Drag the minimal overlay to your preferred screen position
-5. **Start Transcription**: Connect to your stream URL and enjoy real-time captions
-
-**Overlay Tips**:
-- Use 75% transparency for good balance between visibility and see-through
-- Position the overlay in a corner or bottom of the screen
-- Minimal mode removes all distractions - perfect for streaming overlays
-- The transcript text remains highly readable even with transparency
+- **Configuration**: The "Proxy & Twitch" section of the settings panel
 
 ## Implementation Notes
 
@@ -181,16 +170,13 @@ For overlaying transcripts on Twitch streams or other content:
 5. **Transcription**: Whisper processes audio with optional context conditioning
 6. **Output**: Timestamped transcription/translation to console
 
-### Signal Handling
-The application properly handles SIGINT (Ctrl+C) to terminate both ffmpeg and streamlink child processes.
-
 ### Buffer Management
 - Audio buffer stores recent audio chunks for context
 - Text buffer stores previous transcriptions for conditioning
-- Buffers are cleared on repetition detection or unreliable segments (high temperature/no_speech_prob)
+- Both buffers are cleared when the text starts repeating or, with OpenAI Whisper, after an unreliable segment (high temperature or no_speech_prob)
 
 ### Faster-Whisper Integration
-When using `--use_faster_whisper`, the code switches to the faster-whisper library which requires CTranslate2 model format. Models must be converted separately using faster-whisper tools.
+`--use_faster_whisper` switches to the faster-whisper library, which downloads the `--model` size on first use. To use a local CTranslate2 model instead, pass its folder with `--faster_whisper_model_path`. The CLI also uses faster-whisper on its own when OpenAI Whisper isn't installed.
 
 ## Development and Testing Commands
 
@@ -202,9 +188,11 @@ python test_runtime_smoke.py          # config, CLI backend args, HTML escaping,
 python test_offline_retry_policy.py   # CLI/GUI offline retry behaviour
 python test_minimal_gui.py            # main window, stylesheet, panels, detachable window
 python test_search_filters.py         # transcript search and filters
+python test_whisper_cpp_integration.py  # whisper.cpp backend (Metal parts are skipped off macOS)
 
-# Quick GUI functionality test
-python quick_gui_test.py
+# These print results without checking them; read the output
+python test_metal_language_detection.py
+python quick_gui_test.py              # devices the GUI detects
 
 # Debug device detection issues
 python debug_device_detection.py
@@ -212,9 +200,6 @@ python debug_device_detection.py
 
 ### Installation and Setup
 ```bash
-# Check and install GUI dependencies (RECOMMENDED FIRST STEP)
-python install_gui.py
-
 # Create virtual environment
 python -m venv .venv
 
@@ -225,26 +210,21 @@ pip install -r requirements-gui.txt     # GUI + CLI
 
 ### Debugging and Troubleshooting
 ```bash
-# Check Python compatibility and dependency status
-python install_gui.py
-
 # Debug CUDA/device detection issues
 python debug_device_detection.py
 
-# Test specific components
+# Print the devices the GUI detects (always exits 0)
 python quick_gui_test.py
 ```
 
 ## Core Implementation Details
 
-### Configuration Architecture (v1.0.7+)
-The `StreamConfig` class in `core/config.py` provides type-safe configuration management:
-- **Dataclass-based**: Uses Python dataclasses for type safety and validation
-- **Modular Configuration**: Separate config classes for model, audio, reconnection, etc.
-- **Validation**: Post-init validation with specific error messages
-- **Legacy Compatibility**: `to_dict()` and `from_dict()` methods for backward compatibility
+### Configuration
+- **CLI**: `cli()` in `translator.py` parses the options with `argparse` and passes them to `main()`.
+- **GUI**: `MainWindow.get_config` in `gui/main_window.py` builds a plain dict that `AudioWorker` reads.
+- `StreamConfig` in `core/config.py` isn't used by either app, so an option added there has no effect.
 
-### Performance Monitoring (v1.0.7+)
+### Performance Monitoring
 The `PerformanceMonitor` class in `core/performance_monitor.py` tracks real-time metrics:
 - **Delay**: time from a chunk's last sample arriving (timestamped by `core/audio_reader.py`) to its caption
 - **Processing Time / Real-time factor**: model time per chunk and per second of audio
@@ -261,25 +241,23 @@ on CPU it is slower than chunk mode. Faster-Whisper only; Interval and Dual Proc
 model falls behind it merges up to 3 intervals per call, and beyond 30 s of backlog it skips old audio to
 return to live.
 
-### Process Management (v1.0.7+)
+### Process Management
 The `ProcessManager` class in `core/process_manager.py` ensures robust cleanup:
-- **Graceful Shutdown**: SIGTERM followed by timeout
-- **Force Termination**: SIGKILL fallback for unresponsive processes
+- **Shutdown**: `cleanup_all` closes each process's pipes and terminates it, kills any still running straight away, then waits up to the timeout for them to exit
 - **Pipe Management**: Proper closure of stdin/stdout/stderr pipes
 - **Cross-Platform**: Consistent behavior across Windows and Unix-like systems
 
 ### RingBuffer Implementation
-The `RingBuffer` class in `translator.py` is crucial for preventing repetition loops:
-- Maintains circular buffer of audio chunks and text history
-- Detects repetition patterns with `has_repetition()` method
-- Automatically clears when unreliable segments detected (high temperature/no_speech_prob)
-- Size controlled by `--history_buffer_size` parameter
+The `RingBuffer` class in `translator.py` holds recent audio chunks and text, and clearing it breaks repetition loops:
+- Both buffers are cleared when `has_repetition()` finds repeated text or, with OpenAI Whisper, when a segment is unreliable (temperature of 0.5 or more, or no_speech_prob of 0.6 or more).
+- `--history_buffer_size` sets the size in seconds (default 0). It is a CLI option; the GUI always uses 0.
+- With faster-whisper, the CLI transcribes only the current chunk, so `--history_buffer_size` has no effect.
 
 ### QThread Architecture (GUI)
 - **AudioWorker**: Main processing thread that runs audio pipeline without blocking GUI
 - **DetachableTranscriptWindow**: Overlay-capable window with transparency and always-on-top features
-- **ModelManager**: Handles Whisper model loading and switching between OpenAI/faster-whisper
-- **ExportManager**: Multi-format transcript export (TXT, SRT, JSON, CSV)
+- **ModelManager**: Handles Whisper model loading and switching between OpenAI Whisper, faster-whisper and whisper.cpp
+- **ExportManager**: Multi-format transcript export (TXT, SRT, JSON, JSONL, CSV)
 - **Smart Auto-Scroll**: Intelligent scrolling that pauses when user scrolls up to read earlier messages
 
 ### Stream Connection Management
@@ -299,10 +277,9 @@ the GUI (`AudioWorker.open_stream_with_proxy()`, which adds proxy/token settings
 
 ## Signal Handling and Process Management
 
-Both CLI and GUI properly handle process termination:
-- SIGINT (Ctrl+C) handling terminates ffmpeg and streamlink child processes
-- GUI uses QThread-based `AudioWorker` for non-blocking audio processing
-- Proper cleanup prevents zombie processes
+ffmpeg is the only child process; Streamlink runs in-process.
+- **CLI**: `main()` in `translator.py` handles SIGINT (Ctrl+C) by exiting; its `finally` block stops ffmpeg through `ProcessManager`.
+- **GUI**: There is no signal handler. The window calls `AudioWorker.stop_processing()`, and the worker's `cleanup()` stops ffmpeg through `ProcessManager`.
 
 ## Auto-Reconnection
 
@@ -315,7 +292,7 @@ options are ignored. See `docs/features/AUTO_RECONNECTION.md`.
 ## Common Issues and Debugging
 
 ### Installation Issues
-- **Missing dependencies**: Always run `python install_gui.py` first for dependency checking
+- **Missing dependencies**: Install only the missing package into `.venv`, at the version `requirements.txt` or `requirements-gui.txt` gives
 - **Virtual environment**: Always activate `.venv` before running - startup scripts handle this automatically
 - **PySide6 issues**: GUI requires PySide6 >= 6.9.0; CLI works without it
 
@@ -324,7 +301,7 @@ options are ignored. See `docs/features/AUTO_RECONNECTION.md`.
 - **Stream access**: Some streams may require specific quality settings via `--preferred_quality`
 - **Repetition loops**: Increase beam_size or reduce history_buffer_size if stuck in loops
 - **Performance**: Use faster-whisper for real-time processing on lower-end hardware
-- **Connection drops**: Auto-reconnection feature now handles temporary network issues automatically
+- **Connection drops**: The app retries on its own; see Auto-Reconnection for when it stops
 
 ### Platform-Specific Issues
 - **macOS GPU**: Automatic MPS fallback and compute type optimization
@@ -332,16 +309,7 @@ options are ignored. See `docs/features/AUTO_RECONNECTION.md`.
 - **Linux audio**: May require additional ALSA/PulseAudio packages
 
 ### Development Workflow
-1. **Setup**: `python install_gui.py` → activate venv → install requirements
-2. **Testing**: Use `quick_gui_test.py` for rapid component testing
+1. **Setup**: Create and activate `.venv` → `python install_gui.py` or `pip install -r requirements-gui.txt`
+2. **Testing**: Run the scripts under Running Tests
 3. **Debugging**: Use `debug_device_detection.py` for hardware issues
 4. **Running**: Prefer startup scripts (`start_gui.sh`, `start_gui.py`, `start_gui.bat`)
-
-## Latest Changes (v1.1.0)
-
-- Twitch low latency (default on), optional language lock, experimental streaming captions
-- In-process Streamlink, background audio reader with catch-up, Silero ONNX VAD, torch-free startup
-- ctranslate2 4.8.2 (Blackwell/CUDA 12.8 build), faster-whisper 1.2.1
-- Fixed Force Reconnect, Stop, greedy decoding with Faster-Whisper, transcript filters
-
-See `changelog/v1.1.0_CHANGELOG.MD` for details and measurements.

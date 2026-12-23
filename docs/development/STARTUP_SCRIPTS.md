@@ -85,10 +85,10 @@ If the startup script fails, it will show you helpful commands:
       python install_gui.py
 
    2. Test components individually:
-      python test_gui.py
+      python test_minimal_gui.py
 
-   3. Run in debug mode:
-      python debug_gui.py
+   3. Re-run the installer:
+      python install_gui.py
 ```
 
 ## 🎯 First Time Setup

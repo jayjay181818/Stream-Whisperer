@@ -50,6 +50,9 @@ Supports all platforms compatible with Streamlink, including:
 
 Full details: [changelog/v1.1.0_CHANGELOG.MD](changelog/v1.1.0_CHANGELOG.MD)
 
+**v1.1.1** corrects the developer guide and the startup scripts' troubleshooting tips; the app itself is
+unchanged. See [changelog/v1.1.1_CHANGELOG.MD](changelog/v1.1.1_CHANGELOG.MD).
+
 ## 🔧 System Requirements
 
 ### Prerequisites

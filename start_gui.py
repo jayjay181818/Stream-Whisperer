@@ -158,7 +158,7 @@ def launch_gui(python_exe):
             print("   1. Check if all dependencies are installed:")
             print("      python install_gui.py")
             print("\n   2. Test components individually:")
-            print("      python test_gui.py")
+            print("      python test_minimal_gui.py")
             print("\n   3. Re-run the installer:")
             print("      python install_gui.py")
             return False
