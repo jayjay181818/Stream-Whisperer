@@ -1,6 +1,7 @@
 """Exercise audio and connection handling with local PCM and scripted model responses."""
 
 import io
+import subprocess
 import sys
 import unittest
 from types import SimpleNamespace
@@ -11,9 +12,10 @@ import numpy as np
 
 import translator
 from core.audio_reader import AudioChunk, SAMPLE_RATE
-from core.retry_policy import OfflineRetryPolicy
+from core.retry_policy import OfflineRetryPolicy, StreamUnavailableError
 from core.stream_source import build_proxy_url, is_twitch_url, streamlink_url
 from core.streaming import StreamingTranscriber, Word
+from core.whisper_cpp import transcribe_whisper_cpp
 from gui.audio_worker import AudioWorker
 
 
@@ -71,7 +73,8 @@ class AudioTests(unittest.TestCase):
     def test_first_audio_controls_offline_clock_in_both_apps(self):
         worker = worker_for()
         self.assertFalse(worker.retry_policy.has_connected)
-        worker._process_audio_stream()
+        with self.assertRaises(StreamUnavailableError):
+            worker._process_audio_stream()
         self.assertFalse(worker.retry_policy.has_connected)
         now = [1.0]
         worker.retry_policy = OfflineRetryPolicy(clock=lambda: now[0])
@@ -80,7 +83,8 @@ class AudioTests(unittest.TestCase):
         for attempt in range(1, 13):
             now[0] += 10
             self.assertTrue(worker._establish_connection())
-            worker._process_audio_stream()
+            with self.assertRaises(StreamUnavailableError):
+                worker._process_audio_stream()
             self.assertEqual(worker.retry_policy.should_stop_after_timeout(), attempt == 12)
         callback = Mock()
         for data in (b"", bytes(2 * SAMPLE_RATE)):
@@ -97,6 +101,8 @@ class AudioTests(unittest.TestCase):
         worker.transcript_ready.connect(lambda *args: events.append(args))
         worker._process_audio_stream()
         self.assertEqual(events[0][2:5], ("ja", "こんにちは", "hello"))
+        self.assertEqual(events[0][-2:], (0.0, 1.0))
+        self.assertEqual(worker.auto_save_manager.add_transcript_entry.call_args.kwargs["original_text"], "こんにちは")
         calls = worker.model.transcribe.call_args_list
         self.assertEqual([(c.kwargs["language"], c.kwargs["task"]) for c in calls],
                          [("ja", "translate"), ("ja", "transcribe")])
@@ -108,32 +114,167 @@ class AudioTests(unittest.TestCase):
             item for _ in range(5) for item in (ValueError("bad chunk"), segment("ok"))]
         events = []
         worker.transcript_ready.connect(lambda *args: events.append(args))
-        with patch("gui.audio_worker.time.sleep"):
-            worker._process_audio_stream()
+        worker._process_audio_stream()
         self.assertEqual(len(events), 5)
+
+    def test_english_only_model_rejects_incompatible_source_before_opening_stream(self):
+        worker = AudioWorker({"url": "twitch.tv/example", "model": "small.en", "language": "ja"})
+        with patch.object(worker, "_load_model") as load, patch.object(worker, "open_stream_with_proxy") as opened:
+            with self.assertRaisesRegex(ValueError, "multilingual"):
+                worker._establish_connection()
+            load.assert_not_called()
+            opened.assert_not_called()
 
     def test_model_cached_with_vad_disabled(self):
         worker = AudioWorker(dict(url="twitch.tv/sample", use_vad=False, device="cpu",
                                   faster_whisper_args={"model_id": "tiny"}))
         worker.open_stream_with_proxy = Mock(return_value=(object(), None))
-        with patch("gui.audio_worker.import_faster_whisper") as backend:
+        with patch("core.utils.import_faster_whisper") as backend:
             self.assertTrue(worker._establish_connection())
             worker.is_reconnecting = True
             self.assertTrue(worker._establish_connection())
             backend.return_value.WhisperModel.assert_called_once()
+
+    def test_device_probe_survives_crash_timeout_and_malformed_output(self):
+        from core.utils import cuda_device_count
+        self.addCleanup(cuda_device_count.cache_clear)
+        for outcome, expected in [
+            (SimpleNamespace(returncode=0xC0000005, stdout=b"1"), 0),
+            (subprocess.TimeoutExpired("probe", 3), 0),
+            (SimpleNamespace(returncode=0, stdout=b"invalid"), 0),
+            (SimpleNamespace(returncode=0, stdout=b"2"), 2),
+        ]:
+            cuda_device_count.cache_clear()
+            with patch("core.utils.sys.platform", "win32"), \
+                    patch("core.utils._windows_gpu_count", return_value=None), \
+                    patch("core.utils.subprocess.run", side_effect=[outcome]) as run:
+                self.assertEqual(cuda_device_count(), expected)
+                self.assertEqual(cuda_device_count(), expected)
+                run.assert_called_once()
+                self.assertTrue(run.call_args.args[0][-1].endswith("cuda_probe.py"))
+                self.assertGreater(run.call_args.kwargs["timeout"], 0)
+
+    def test_driver_fault_preserves_gpu_menu_and_isolated_cpu_fallback(self):
+        from core.utils import cuda_device_count, load_faster_whisper_model
+        cuda_device_count.cache_clear()
+        self.addCleanup(cuda_device_count.cache_clear)
+        with patch("core.utils.sys.platform", "win32"), \
+                patch("core.utils._windows_gpu_count", return_value=1), \
+                patch("core.utils._probe_cuda_driver", return_value=None) as probe, \
+                patch("core.utils.ctranslate2_cuda_available") as native, \
+                patch("core.utils.import_faster_whisper") as backend:
+            self.assertEqual(cuda_device_count(), 1)
+            probe.assert_not_called()
+            warnings = []
+            for requested in ("cuda", "auto"):
+                _, device = load_faster_whisper_model("base", requested, report=warnings.append)
+                self.assertEqual(device, "cpu")
+                self.assertEqual(backend.return_value.WhisperModel.call_args.kwargs["device"], "cpu")
+            native.assert_not_called()
+            self.assertEqual(len(warnings), 2)
+            self.assertEqual(cuda_device_count(), 1)
+
+    def test_failed_windows_probe_prevents_direct_torch_cuda_initialization(self):
+        from core.utils import torch_cuda_available
+        torch = Mock()
+        with patch("core.utils.sys.platform", "win32"), patch("core.utils._probe_cuda_driver", return_value=None):
+            self.assertFalse(torch_cuda_available(torch))
+            torch.cuda.is_available.assert_not_called()
+
+    def test_failed_lazy_cuda_encode_is_never_retried(self):
+        from core.utils import load_faster_whisper_model
+        attempts = []
+        gpu = Mock()
+        cpu = Mock()
+
+        def fail_on_iteration():
+            attempts.append("first encode")
+            raise RuntimeError("missing CUDA library")
+            yield
+
+        gpu.transcribe.return_value = (fail_on_iteration(), None)
+        with patch("core.utils.import_faster_whisper") as backend, patch("core.utils._probe_cuda_driver", return_value=1):
+            factory = backend.return_value.WhisperModel
+            factory.side_effect = [gpu, cpu]
+            messages = []
+            model, device = load_faster_whisper_model("small", "cuda", report=messages.append)
+        self.assertIs(model, cpu)
+        self.assertEqual(device, "cpu")
+        self.assertEqual(attempts, ["first encode"])
+        self.assertEqual(gpu.transcribe.call_count, 1)
+        self.assertEqual(factory.call_args.kwargs, {"device": "cpu", "compute_type": "int8"})
+        self.assertIn("CPU", messages[0])
 
     def test_mps_load_failure_uses_cpu_and_retains_fallback(self):
         worker = AudioWorker(dict(url="twitch.tv/sample", use_vad=False, device="mps"))
         worker.open_stream_with_proxy = Mock(return_value=(object(), None))
         cpu = object()
         whisper = SimpleNamespace(load_model=Mock(side_effect=[RuntimeError("SparseMPS"), cpu]))
-        with patch.dict(sys.modules, {"whisper": whisper, "whispercpp": None, "torch": Mock()}), \
+        with patch.dict(sys.modules, {"whisper": whisper, "whispercpp": None, "pywhispercpp.model": None, "torch": Mock()}), \
                 patch("gui.audio_worker.sys.platform", "darwin"):
             self.assertTrue(worker._establish_connection())
             self.assertTrue(worker._establish_connection())
         self.assertIs(worker.model, cpu)
         self.assertEqual(worker.current_device, "cpu")
         self.assertEqual(whisper.load_model.call_count, 2)
+
+    def test_pywhispercpp_uses_source_language_and_resets_translate_between_passes(self):
+        for language in (None, "es"):
+            with self.subTest(language=language):
+                worker = worker_for(bytes(2 * SAMPLE_RATE), language=language, task="translate",
+                                    faster_whisper_args=None, whisper_cpp_args={"model_name": "tiny"})
+                worker.model.auto_detect_language.return_value = (("es", 0.96), {})
+                worker.model.transcribe.side_effect = [[SimpleNamespace(text="Hello")], [SimpleNamespace(text="Hola")]]
+                entries = []
+                worker.transcript_ready.connect(lambda *args: entries.append(args))
+                worker._process_audio_stream()
+                self.assertEqual(entries[0][2:5], ("es", "Hola", "Hello"))
+                self.assertEqual([c.kwargs for c in worker.model.transcribe.call_args_list],
+                                 [{"language": "es", "translate": True}, {"language": "es", "translate": False}])
+                self.assertEqual(worker.model.auto_detect_language.call_count, 0 if language else 1)
+
+    def test_whispercpp_params_and_string_output(self):
+        params = Mock()
+        params.with_language.return_value = params
+        params.with_translate.return_value = params
+        params.build.return_value = params
+        context = SimpleNamespace(full_lang_id=Mock(return_value=3), lang_id_to_str=Mock(return_value="es"))
+        model = SimpleNamespace(params=params, context=context, transcribe=Mock(return_value=" Hello "))
+        self.assertEqual(transcribe_whisper_cpp(model, b"", None, True), {"text": "Hello", "language": "es"})
+        params.with_language.assert_called_once_with("auto")
+        params.with_translate.assert_called_once_with(True)
+        model.transcribe.assert_called_once_with(b"")
+
+    def test_mps_runtime_fallback_persists_through_reconnect(self):
+        worker = worker_for(bytes(4 * SAMPLE_RATE), task="translate", language="es",
+                            faster_whisper_args=None, enable_dual_processing=False)
+        worker.current_device = "mps"
+        worker.model.transcribe.side_effect = NotImplementedError("unsupported MPS operator")
+        cpp = Mock()
+        cpp.transcribe.return_value = [SimpleNamespace(text="Hello")]
+        with patch("gui.audio_worker.sys.platform", "darwin"), \
+                patch("gui.audio_worker.load_whisper_cpp", return_value=cpp) as load:
+            worker._process_audio_stream()
+            worker._establish_connection()
+            self.assertIs(worker.model, cpp)
+            self.assertTrue(worker.processing_config["whisper_cpp_args"])
+            self.assertEqual(cpp.transcribe.call_count, 2)
+            self.assertEqual(cpp.transcribe.call_args.kwargs, {"language": "es", "translate": True})
+            load.assert_called_once()
+
+    def test_streaming_history_keeps_prompt_and_overlap_bounded(self):
+        streamer = StreamingTranscriber(None, prompt_chars=30)
+        words = [Word(i, i + 1, f" word-{i}") for i in range(10000)]
+        streamer.committed = words.copy()
+        streamer.offset = 9990
+        prompt = streamer._prompt()
+        streamer._prune_history()
+        self.assertEqual(prompt, streamer._prompt())
+        self.assertEqual(streamer.committed[-10:], words[-10:])
+        self.assertLess(len(streamer.committed), 16)
+        streamer.offset = 10000
+        streamer._prune_history()
+        self.assertEqual(streamer.committed, words[-5:])
 
     def test_streaming_keeps_separate_repetitions(self):
         streamer = StreamingTranscriber(None)

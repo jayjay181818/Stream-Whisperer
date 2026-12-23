@@ -10,11 +10,12 @@ import logging
 import re
 import subprocess
 import threading
-from urllib.parse import quote, urlsplit
+import time
+from urllib.parse import parse_qs, quote, urlsplit
 
 import ffmpeg
 
-from core.retry_policy import StreamUnavailableError
+from core.retry_policy import PermanentStreamError, StreamUnavailableError
 
 SAMPLE_RATE = 16000
 QUALITY_FALLBACKS = ('audio_only', 'audio_mp4a', 'audio_opus', 'best')
@@ -46,6 +47,25 @@ def streamlink_url(url):
     return url
 
 
+def is_recording(url, direct_url=False):
+    """Identify finite inputs. An unknown network stream keeps the live policy."""
+    if direct_url:
+        if "://" not in url:
+            return url != "-" and not url.startswith("pipe:")
+        parsed = urlsplit(url)
+        if parsed.scheme == "file":
+            return True
+        return parsed.scheme in ("http", "https") and parsed.path.lower().endswith(
+            (".mp4", ".m4v", ".mkv", ".webm", ".mov", ".wav", ".m4a", ".flac", ".mp3")
+        )
+    if not is_twitch_url(url):
+        return False
+    parsed = urlsplit(url if "://" in url else "https://" + url)
+    return (parsed.hostname == "clips.twitch.tv"
+            or bool(re.match(r"^/(?:[\w-]+/)?(?:v(?:ideos?)?/\d+|clip/[^/]+)", parsed.path))
+            or (parsed.hostname == "player.twitch.tv" and "video" in parse_qs(parsed.query)))
+
+
 def build_proxy_url(scheme, host, port, username=None, password=None):
     """Build a proxy URL for the HTTP client only. Never display this value."""
     scheme = scheme.lower()
@@ -75,6 +95,13 @@ def _streamlink_session(proxy_url):
     return session
 
 
+def _close_session(session):
+    try:
+        session.http.close()
+    except Exception:
+        logging.getLogger(__name__).debug("Could not close Streamlink HTTP session")
+
+
 def check_proxy_connection(proxy_url):
     """Use playback's HTTP transport, including its SOCKS support."""
     session = _streamlink_session(proxy_url)
@@ -87,7 +114,7 @@ def _pcm_output(stream_spec):
     return stream_spec.output("pipe:", format="s16le", acodec="pcm_s16le", ac=1, ar=SAMPLE_RATE)
 
 
-def _pump(stream_fd, ffmpeg_process):
+def _pump(stream_fd, ffmpeg_process, read_error):
     """Copy the Streamlink stream into ffmpeg's stdin until either side ends."""
     try:
         while ffmpeg_process.poll() is None:
@@ -96,14 +123,14 @@ def _pump(stream_fd, ffmpeg_process):
                 break
             ffmpeg_process.stdin.write(chunk)
             ffmpeg_process.stdin.flush()
-    except (BrokenPipeError, OSError, ValueError):
-        pass
+    except Exception:
+        # A plugin can include a signed URL in its exception. Report only the outcome.
+        read_error.set()
     finally:
-        for close in (ffmpeg_process.stdin.close, stream_fd.close):
-            try:
-                close()
-            except Exception:
-                pass
+        try:
+            ffmpeg_process.stdin.close()
+        except (OSError, ValueError):
+            pass
 
 
 class StreamAudio:
@@ -112,21 +139,52 @@ class StreamAudio:
     `quality` is the Streamlink quality that was opened (None for direct URLs).
     """
 
-    def __init__(self, process, stream_fd=None, pump_thread=None, quality=None):
+    def __init__(self, process, stream_fd=None, pump_thread=None, quality=None, session=None):
         self.process = process
         self.quality = quality
         self._stream_fd = stream_fd
         self._pump_thread = pump_thread
+        self._session = session
+        self._read_error = threading.Event()
+
+    def start_pump(self):
+        self._pump_thread = threading.Thread(
+            target=_pump, args=(self._stream_fd, self.process, self._read_error),
+            daemon=True, name="stream-audio-pump",
+        )
+        self._pump_thread.start()
+
+    def check_recording(self):
+        """Distinguish a clean EOF from a failed decode after partial output."""
+        try:
+            exit_code = self.process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            raise PermanentStreamError("FFmpeg did not finish decoding the recording.") from None
+        if exit_code or self._read_error.is_set():
+            raise PermanentStreamError("Recording interrupted. The transcript may be incomplete.")
 
     def close(self, timeout=1.0):
-        """Stop reading from Streamlink; the caller still owns terminating `process`."""
-        if self._stream_fd is not None:
+        """Cancel network reads without waiting indefinitely on a Streamlink plugin."""
+        if self._stream_fd is None:
+            return
+        stream, self._stream_fd = self._stream_fd, None
+        session, self._session = self._session, None
+        deadline = time.monotonic() + timeout
+
+        def close_reader():
             try:
-                self._stream_fd.close()
+                stream.close()
             except Exception:
-                pass
-        if self._pump_thread is not None and self._pump_thread.is_alive():
-            self._pump_thread.join(timeout)
+                logging.getLogger(__name__).warning("Could not close Streamlink reader")
+            finally:
+                if session is not None:
+                    _close_session(session)
+
+        closer = threading.Thread(target=close_reader, daemon=True, name="stream-audio-close")
+        closer.start()
+        for thread in (closer, self._pump_thread):
+            if thread is not None and thread.is_alive():
+                thread.join(max(0, deadline - time.monotonic()))
 
 
 def open_stream_audio(url, preferred_quality='audio_only', *, direct_url=False,
@@ -152,21 +210,31 @@ def open_stream_audio(url, preferred_quality='audio_only', *, direct_url=False,
         args = ffmpeg.compile(_pcm_output(ffmpeg.input(url, loglevel="panic")))
         return StreamAudio(popen(args, stdout=subprocess.PIPE))
 
+    from streamlink.exceptions import NoPluginError, StreamlinkError
     from streamlink.options import Options
 
     session = _streamlink_session(proxy_url)
     plugin_options = {'low-latency': bool(low_latency)}
     if twitch_token:
         plugin_options['api-header'] = [('Authorization', f'OAuth {twitch_token}')]
-    streams = session.streams(streamlink_url(url), options=Options(plugin_options))
-    if not streams:
-        raise StreamUnavailableError("No playable streams found on this URL")
-
-    quality = next(
-        (q for q in (preferred_quality, *QUALITY_FALLBACKS) if q in streams),
-        next(iter(streams)),
-    )
-    stream_fd = streams[quality].open()
+    stream_fd = None
+    try:
+        streams = session.streams(streamlink_url(url), options=Options(plugin_options))
+        if not streams:
+            raise StreamUnavailableError("No playable streams found on this URL")
+        quality = next(
+            (q for q in (preferred_quality, *QUALITY_FALLBACKS) if q in streams),
+            next(iter(streams)),
+        )
+        stream_fd = streams[quality].open()
+    except NoPluginError:
+        raise PermanentStreamError("Unsupported stream URL. Check the address or use Direct URL for media.") from None
+    except (StreamlinkError, ConnectionError, TimeoutError):
+        # Do not include signed URLs, proxy credentials or auth headers in diagnostics.
+        raise StreamUnavailableError("Streamlink could not reach or open the stream.") from None
+    finally:
+        if stream_fd is None:
+            _close_session(session)
 
     try:
         # ffmpeg's default 5 s stream analysis waits on Twitch's mostly-empty timed_id3
@@ -175,11 +243,10 @@ def open_stream_audio(url, preferred_quality='audio_only', *, direct_url=False,
         source = ffmpeg.input("pipe:", loglevel="panic", analyzeduration=1_000_000)
         args = ffmpeg.compile(_pcm_output(source))
         process = popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    except Exception:
-        stream_fd.close()
+    except BaseException:
+        StreamAudio(None, stream_fd, session=session).close()
         raise
 
-    pump = threading.Thread(target=_pump, args=(stream_fd, process), daemon=True,
-                            name="stream-audio-pump")
-    pump.start()
-    return StreamAudio(process, stream_fd, pump, quality)
+    audio = StreamAudio(process, stream_fd, quality=quality, session=session)
+    audio.start_pump()
+    return audio

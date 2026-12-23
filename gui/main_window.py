@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QSplitter, QMessageBox, QSlider
 )
-from PySide6.QtCore import Qt, QSettings, QPropertyAnimation, QEasingCurve, Signal, QObject, QThreadPool
+from PySide6.QtCore import Qt, QSettings, QPropertyAnimation, QEasingCurve, Signal, QObject, QThreadPool, QTimer, Slot
 from PySide6.QtGui import QShortcut, QKeySequence, QColor, QTextCharFormat, QTextCursor
 import datetime
 
@@ -364,6 +364,13 @@ class MainWindow(QMainWindow):
     def __init__(self, *, settings=None):
         super().__init__()
         self.audio_worker = None
+        self._stopping = False
+        self._close_when_finished = False
+        self._session_task = None
+        self._export_offset = 0.0
+        self._session_error = None
+        self._save_warning = ""
+        self._prior_save_warning = ""
         self._loading_settings = False
         self._proxy_check = None
         # Align with application identifiers set in gui_translator.py
@@ -530,6 +537,8 @@ class MainWindow(QMainWindow):
         self.transcript_folder_btn = sp.transcript_folder_btn
         self.transcript_format_combo = sp.transcript_format_combo
         self.save_logs_check = sp.save_logs_check
+        self._save_logs_caption = self.save_logs_check.text()
+        self._save_logs_tip = self.save_logs_check.toolTip()
         self.log_folder_input = sp.log_folder_input
         self.log_folder_btn = sp.log_folder_btn
         self.log_level_combo = sp.log_level_combo
@@ -609,6 +618,21 @@ class MainWindow(QMainWindow):
         self.proxy_test_btn.clicked.connect(self.test_proxy_connection)
         self.direct_url_check.toggled.connect(self.update_proxy_status)
 
+        for control in (self.model_combo, self.task_combo, self.language_combo, self.quality_combo,
+                        self.device_combo, self.proxy_type_combo):
+            control.currentTextChanged.connect(self._next_session_hint)
+        for control in (self.interval_spin, self.beam_spin, self.best_spin, self.proxy_port_spin):
+            control.valueChanged.connect(self._next_session_hint)
+        for control in (self.vad_check, self.direct_url_check, self.lock_language_check, self.low_latency_check,
+                        self.streaming_mode_check, self.proxy_enabled_check):
+            control.toggled.connect(self._next_session_hint)
+        for control in (self.url_input, self.proxy_host_input, self.proxy_username_input, self.proxy_password_input):
+            control.textEdited.connect(self._next_session_hint)
+
+    def _next_session_hint(self, *_):
+        if self.audio_worker is not None and not self._stopping:
+            self.status_bar.showMessage("This change takes effect the next time you start a session.", 6000)
+
     def toggle_display_options(self):
         """Toggle the display-options row (colors, display mode, hide English)."""
         self.display_options_widget.setVisible(self.show_display_btn.isChecked())
@@ -655,6 +679,10 @@ class MainWindow(QMainWindow):
         self.status_bar.addPermanentWidget(QLabel("Performance:"))
         self.status_bar.addPermanentWidget(self.performance_bar)
         
+        self.save_warning_label = QLabel("Auto-save failed — export to keep captions")
+        self.save_warning_label.setStyleSheet(scroll_indicator_style())
+        self.save_warning_label.hide()
+        self.transcript_panel.layout().insertWidget(0, self.save_warning_label)
         self.status_bar.showMessage("Ready")
 
     def setup_model_manager(self):
@@ -740,17 +768,12 @@ class MainWindow(QMainWindow):
         format_selection = self.format_combo.currentText()
         format_type = self.export_manager.parse_format_selection(format_selection)
 
-        # Start export
-        success = self.export_manager.export_transcript(
-            self.transcript_data,
-            format_type
-        )
-
-        if success:
-            self.status_bar.showMessage("Exporting...")
+        return self.export_manager.export_transcript(self.transcript_data, format_type)
 
     def on_export_completed(self, file_path):
         """Handle successful export"""
+        if self.audio_worker is None:
+            self.on_save_warning("")
         self.status_bar.showMessage(f"Export completed: {file_path}")
         QMessageBox.information(self, "Export Complete", f"Transcript exported to:\n{file_path}")
 
@@ -871,79 +894,134 @@ class MainWindow(QMainWindow):
             self.audio_worker.enable_dual_processing = self._dual_processing_needed()
 
     def start_transcription(self):
-        """Start transcription process"""
+        """Only the finished handler can release an active session."""
+        if self.audio_worker is not None or self._close_when_finished:
+            return
         try:
             config = self.get_config()
-
-            if not config['url']:
+            if not config["url"]:
                 QMessageBox.warning(self, "Error", "Please enter a stream URL")
                 return
-
-            # Disable controls
+            self._prior_save_warning = self._save_warning
+            self.save_logs_check.setText(self._save_logs_caption)
+            self.save_logs_check.setToolTip(self._save_logs_tip)
+            self._session_task = config["task"]
+            # Manual exports include all sessions since Clear. Keep their timelines sequential.
+            self._export_offset = (self.transcript_data[-1].get("end_seconds") or 0.0) if self.transcript_data else 0.0
+            self._session_error = None
+            self._stopping = False
             self.connect_btn.setEnabled(False)
             self.stop_btn.setEnabled(True)
+            self.force_reconnect_btn.setEnabled(True)
             self.progress_bar.setVisible(True)
             self.progress_bar.setValue(0)
-
-            # Create and start worker
             self.audio_worker = AudioWorker(config)
             self.connect_worker_signals()
             self.audio_worker.start()
-
-        except Exception as e:
-            self.on_error(f"Failed to start transcription: {str(e)}")
-            self.stop_transcription()
+        except Exception as exc:
+            self.on_error(f"Failed to start transcription: {exc}")
+            if self.audio_worker is None or not self.audio_worker.isRunning():
+                self._release_worker()
+            else:
+                self.stop_transcription()
 
     def stop_transcription(self):
-        """Stop transcription process"""
-        if self.audio_worker:
-            worker = self.audio_worker
-            worker.stop_processing()
-            if not worker.wait(5000):
-                self.status_bar.showMessage("Stopping transcription is still in progress...")
-                worker.requestInterruption()
-                if not worker.wait(2000):
-                    print("Warning: Audio worker did not stop within timeout")
+        """Request cancellation without waiting on the GUI thread."""
+        if self.audio_worker is None or self._stopping:
+            return
+        self._stopping = True
+        self.stop_btn.setEnabled(False)
+        self.force_reconnect_btn.setEnabled(False)
+        self.on_status_changed("Stopping after the current operation…")
+        self.audio_worker.stop_processing()
 
-        # Reset UI
+    @Slot()
+    def _worker_finished(self):
+        if self.audio_worker is not None and self.sender() is self.audio_worker:
+            self._release_worker()
+
+    def _release_worker(self):
+        worker = self.audio_worker
+        # Qt can emit finished before thread-local destructors have returned.
+        if worker is not None and not worker.wait(0):
+            QTimer.singleShot(20, self._release_worker)
+            return
+        self.audio_worker = None
+        self._session_task = None
         self.connect_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        self.progress_bar.setVisible(False)
-        self.status_label.setText("Stopped")
-        self.status_bar.showMessage("Stopped")
-        
-        # Disable force reconnect button
-        if hasattr(self, 'force_reconnect_btn'):
-            self.force_reconnect_btn.setEnabled(False)
+        self.progress_bar.hide()
+        self.force_reconnect_btn.setEnabled(bool(self._session_error))
+        if self._session_error:
+            self.on_status_changed(self._session_error)
+        elif self._stopping:
+            self.on_status_changed("Stopped")
+        elif self.status_label.text().startswith(("Connecting", "Connected", "Waiting", "Reconnecting")):
+            self.on_status_changed("Session ended")
+        self._stopping = False
+        if self._close_when_finished:
+            self._close_when_finished = False
+            if self._save_warning:
+                # Keep the unsaved captions available for a manual export.
+                if self.is_minimal_mode:
+                    self.exit_minimal_mode()
+                self.on_status_changed("Auto-save failed. Export the transcript before closing.")
+            else:
+                self.close()
+
+    @Slot(str)
+    def on_log_warning(self, message):
+        self.on_debug_log(message)
+        self.status_bar.showMessage(message)
+        self.save_logs_check.setToolTip(message)
+        self.save_logs_check.setText("Save logs (write failed)")
+
+    @Slot(str)
+    def on_save_warning(self, message):
+        if not message and self.audio_worker is not None:
+            message = self._prior_save_warning
+        self._save_warning = message
+        self.save_warning_label.setToolTip(message)
+        follow = _at_bottom(self.transcript_display)
+        self.save_warning_label.setVisible(bool(message))
+        if follow:
+            self.transcript_panel.layout().activate()
+            _scroll_to_bottom(self.transcript_display)
+        if message:
+            self.status_bar.showMessage(message)
 
     def connect_worker_signals(self):
-        """Connect audio worker signals to UI slots"""
+        """Deliver all session events on the GUI thread, in emission order."""
         if self.audio_worker:
-            self.audio_worker.transcript_ready.connect(self.on_transcript_ready)
-            self.audio_worker.stream_status_changed.connect(self.on_status_changed)
-            self.audio_worker.error_occurred.connect(self.on_error)
-            self.audio_worker.model_loading_progress.connect(self.on_progress)
-            self.audio_worker.performance_metrics.connect(self.on_performance_metrics)
-            self.audio_worker.device_changed.connect(self.on_device_changed)
+            self.audio_worker.finished.connect(self._worker_finished, Qt.ConnectionType.QueuedConnection)
+            self.audio_worker.save_warning.connect(self.on_save_warning, Qt.ConnectionType.QueuedConnection)
+            self.audio_worker.log_warning.connect(self.on_log_warning, Qt.ConnectionType.QueuedConnection)
+            self.audio_worker.transcript_ready.connect(self.on_transcript_ready, Qt.ConnectionType.QueuedConnection)
+            self.audio_worker.stream_status_changed.connect(self.on_status_changed, Qt.ConnectionType.QueuedConnection)
+            self.audio_worker.error_occurred.connect(self.on_error, Qt.ConnectionType.QueuedConnection)
+            self.audio_worker.model_loading_progress.connect(self.on_progress, Qt.ConnectionType.QueuedConnection)
+            self.audio_worker.performance_metrics.connect(self.on_performance_metrics, Qt.ConnectionType.QueuedConnection)
+            self.audio_worker.device_changed.connect(self.on_device_changed, Qt.ConnectionType.QueuedConnection)
             
             # Connect auto-reconnection signals
-            self.audio_worker.connection_lost.connect(self.on_connection_lost)
-            self.audio_worker.reconnection_attempt.connect(self.on_reconnection_attempt)
-            self.audio_worker.reconnection_success.connect(self.on_reconnection_success)
-            self.audio_worker.reconnection_failed.connect(self.on_reconnection_failed)
+            self.audio_worker.connection_lost.connect(self.on_connection_lost, Qt.ConnectionType.QueuedConnection)
+            self.audio_worker.reconnection_attempt.connect(self.on_reconnection_attempt, Qt.ConnectionType.QueuedConnection)
+            self.audio_worker.reconnection_success.connect(self.on_reconnection_success, Qt.ConnectionType.QueuedConnection)
+            self.audio_worker.reconnection_failed.connect(self.on_reconnection_failed, Qt.ConnectionType.QueuedConnection)
             # Connect debug log if Advanced tab is present
             if hasattr(self, 'debug_log_view'):
-                self.audio_worker.debug_log.connect(self.on_debug_log)
+                self.audio_worker.debug_log.connect(self.on_debug_log, Qt.ConnectionType.QueuedConnection)
             # Twitch token status updates
             if hasattr(self, 'twitch_token_status'):
-                self.audio_worker.twitch_status_changed.connect(self.on_twitch_status_changed)
+                self.audio_worker.twitch_status_changed.connect(self.on_twitch_status_changed, Qt.ConnectionType.QueuedConnection)
 
+    @Slot(str, str, str, str, str, float, float, float)
     def on_transcript_ready(self, text, timestamp, language, original_text="", translated_text="",
-                            confidence=-1.0):
+                            confidence=-1.0, start_seconds=None, end_seconds=None):
         """Handle new transcript text (confidence is 0-1, or -1 when the backend has none)"""
         if text.strip():  # Only add non-empty transcripts
             # Create transcript entry with current task mode
-            task_mode = self.task_combo.currentText()
+            task_mode = self._session_task or self.task_combo.currentText()
             entry = {
                 'timestamp': timestamp,
                 'language': language,
@@ -977,11 +1055,13 @@ class MainWindow(QMainWindow):
                     else:
                         _append_caption(self.transcript_display, colored_text)
 
-            # Store for export (always store, regardless of display filters)
+            source = original_text or (text if task_mode == "transcribe" or language == "en" else "")
             self.transcript_data.append({
-                'timestamp': timestamp,
-                'language': language,
-                'text': text
+                "timestamp": timestamp, "language": language, "text": text,
+                "original_text": source, "translated_text": entry.get("translated_text") or "",
+                "confidence": confidence,
+                "start_seconds": None if start_seconds is None else self._export_offset + start_seconds,
+                "end_seconds": None if end_seconds is None else self._export_offset + end_seconds,
             })
 
     def get_colored_text(self, text, language):
@@ -1108,65 +1188,48 @@ class MainWindow(QMainWindow):
         else:
             self.on_main_search_changed(self.main_search_input.text())
 
+    @Slot(str)
     def on_status_changed(self, status):
         """Handle status updates"""
+        if self._stopping and self.audio_worker is not None:
+            status = "Stopping after the current operation…"
         self.status_label.setText(status)
         self.status_bar.showMessage(status)
 
+    @Slot(str)
     def on_error(self, error_msg):
-        """Handle errors"""
-        self.status_label.setText(f"Error: {error_msg}")
-        self.status_bar.showMessage(f"Error: {error_msg}")
-        QMessageBox.critical(self, "Error", error_msg)
-        self.stop_transcription()
+        """Report terminal failures. The worker owns retries and resource cleanup."""
+        self._session_error = f"Error: {error_msg}"
+        self.on_status_changed(self._session_error)
+        self.on_debug_log(self._session_error)
 
+    @Slot(int)
     def on_progress(self, value):
-        """Handle progress updates"""
         self.progress_bar.setValue(value)
-    
+
+    @Slot()
     def on_connection_lost(self):
-        """Handle connection lost signal"""
-        self.status_label.setText("Connection lost")
-        self.status_bar.showMessage("Connection lost - attempting to reconnect...")
-        # Enable force reconnect button
-        if hasattr(self, 'force_reconnect_btn'):
-            self.force_reconnect_btn.setEnabled(True)
-    
+        if not self._stopping:
+            self.on_status_changed("Connection lost")
+
+    @Slot(int, int)
     def on_reconnection_attempt(self, attempt, max_attempts):
-        """Handle reconnection attempt signal"""
-        if max_attempts <= 0:
-            self.status_label.setText(f"Reconnecting... (attempt {attempt})")
-            self.status_bar.showMessage(f"Reconnection attempt {attempt} (unlimited)")
-        else:
-            self.status_label.setText(f"Reconnecting... ({attempt}/{max_attempts})")
-            self.status_bar.showMessage(f"Reconnection attempt {attempt} of {max_attempts}")
-        
-    def on_reconnection_success(self):
-        """Handle successful reconnection"""
-        self.status_label.setText("Reconnected successfully")
-        self.status_bar.showMessage("Successfully reconnected to stream")
-        # Disable force reconnect button
-        if hasattr(self, 'force_reconnect_btn'):
-            self.force_reconnect_btn.setEnabled(False)
-        
-        # Show notification if not in minimal mode
-        if not self.is_minimal_mode:
-            QMessageBox.information(self, "Reconnection Success", 
-                                  "Successfully reconnected to the stream!")
-    
-    def on_reconnection_failed(self, error_msg):
-        """Handle final reconnection failure"""
-        self.status_label.setText("Reconnection failed")
-        self.status_bar.showMessage(f"Reconnection failed: {error_msg}")
-        # Enable force reconnect button for manual retry
-        if hasattr(self, 'force_reconnect_btn'):
+        if not self._stopping:
             self.force_reconnect_btn.setEnabled(True)
-        
-        # Show error dialog
-        QMessageBox.critical(self, "Reconnection Failed", 
-                           f"{error_msg}\n\n"
-                           "You can try to reconnect manually using the 'Force Reconnect' button.")
-    
+            self.on_status_changed(f"Reconnecting (attempt {attempt})…")
+
+    @Slot()
+    def on_reconnection_success(self):
+        if not self._stopping:
+            self.force_reconnect_btn.setEnabled(True)
+            self.on_status_changed("Reconnected")
+
+    @Slot(str)
+    def on_reconnection_failed(self, error_msg):
+        self._session_error = error_msg
+        self.on_status_changed(error_msg)
+
+    @Slot(dict)
     def on_performance_metrics(self, metrics):
         """Handle performance metrics updates"""
         if hasattr(self, 'performance_bar'):
@@ -1252,6 +1315,7 @@ class MainWindow(QMainWindow):
             if hasattr(self, 'status_processing_rate_label'):
                 self.status_processing_rate_label.setText(f"Rate: {metrics.get('processing_rate', 0):.2f}/sec")
     
+    @Slot(str)
     def on_device_changed(self, device):
         """Handle device status updates from audio worker"""
         if hasattr(self, 'status_device_label'):
@@ -1396,14 +1460,13 @@ class MainWindow(QMainWindow):
             self.audio_worker.enable_auto_reconnect(self.auto_reconnect_check.isChecked())
     
     def force_reconnect(self):
-        """Reconnect now; if auto-reconnection already gave up, start a new session"""
-        self.force_reconnect_btn.setEnabled(False)
-        if self.audio_worker and self.audio_worker.isRunning():
-            self.status_bar.showMessage("Forcing reconnection...")
-            self.audio_worker.force_reconnect()  # handled on the worker thread
-        else:
-            self.status_bar.showMessage("Starting a new session...")
+        if self._stopping or self._close_when_finished:
+            return
+        if self.audio_worker is None:
             self.start_transcription()
+        elif self.audio_worker.isRunning():
+            self.status_bar.showMessage("Reconnecting now…")
+            self.audio_worker.force_reconnect()
 
     def browse_transcript_folder(self):
         """Browse for transcript save folder"""
@@ -1431,9 +1494,26 @@ class MainWindow(QMainWindow):
         # The save manager creates the selected directory when the session starts.
         # Merely restoring or editing a path must never create a directory.
         self.save_settings()
+        self._next_session_hint()
+
+    def _can_discard_transcript(self):
+        if not self._save_warning or not self.transcript_data:
+            return True
+        button = QMessageBox.StandardButton
+        choice = QMessageBox.warning(
+            self, "Unsaved captions",
+            "Auto-save failed. Save the current transcript before discarding it?",
+            button.Save | button.Discard | button.Cancel, button.Cancel,
+        )
+        if choice == button.Save:
+            count = len(self.transcript_data)
+            return self.export_transcript() and len(self.transcript_data) == count
+        return choice == button.Discard
 
     def clear_transcript(self):
         """Clear transcript display"""
+        if not self._can_discard_transcript():
+            return
         # Clear main transcript display
         self.transcript_display.clear()
         # Clear detached window if it exists
@@ -1441,6 +1521,10 @@ class MainWindow(QMainWindow):
             self._detached_window.clear_text()
         # Clear transcript data
         self.transcript_data.clear()
+        self._prior_save_warning = ""
+        if self.audio_worker is None:
+            self.on_save_warning("")
+        self._export_offset = 0.0
         # Clear all entries storage
         self.all_transcript_entries.clear()
         # Clear filtered entries
@@ -1650,39 +1734,20 @@ class MainWindow(QMainWindow):
             self.settings.setValue('streaming_mode', self.streaming_mode_check.isChecked())
 
     def closeEvent(self, event):
-        """Handle window close"""
-        try:
-            # Stop audio worker with timeout
-            if self.audio_worker and self.audio_worker.isRunning():
-                self.audio_worker.stop_processing()
-
-                # Wait with timeout to prevent hanging
-                if not self.audio_worker.wait(5000):
-                    print("Warning: Audio worker did not stop gracefully; requesting interruption...")
-                    self.audio_worker.requestInterruption()
-                    if not self.audio_worker.wait(2000):
-                        print("Warning: Audio worker still running; terminating as last-resort close fallback...")
-                        self.audio_worker.terminate()
-                        if not self.audio_worker.wait(1000):
-                            print("Warning: Audio worker did not terminate before close")
-
-            # Save settings
-            self.save_settings()
-
-            # Ensure we exit minimal mode cleanly
-            if self.is_minimal_mode:
-                self.is_minimal_mode = False
-
-            # Close detached window
-            if self._detached_window is not None:
-                self.is_transcript_detached = False
-                self._detached_window.close()
-
-        except Exception as e:
-            print(f"Error during close: {e}")
-        finally:
-            # Always accept the close event
-            event.accept()
+        """Keep this window and its worker alive until pending saves are complete."""
+        if self.audio_worker is not None:
+            event.ignore()
+            self._close_when_finished = True
+            self.stop_transcription()
+            return
+        if not self._can_discard_transcript():
+            event.ignore()
+            return
+        self.save_settings()
+        self.is_transcript_detached = False
+        if self._detached_window is not None:
+            self._detached_window.close()
+        super().closeEvent(event)
 
     def on_proxy_enabled_changed(self, enabled):
         """Handle proxy enabled state change"""
@@ -1733,6 +1798,7 @@ class MainWindow(QMainWindow):
                 return
             self.proxy_status_label.setText(f"Proxy: {proxy_type} - {host}:{port}")
 
+    @Slot(str)
     def on_debug_log(self, message: str):
         """Append debug message to the Advanced tab log window"""
         try:
@@ -1741,6 +1807,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    @Slot(str)
     def on_twitch_status_changed(self, message: str):
         """Update Twitch token inline status label"""
         try:

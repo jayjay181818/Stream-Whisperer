@@ -46,17 +46,14 @@ if errorlevel 1 (
     echo ✅ PySide6 found
 )
 
-REM Quick PyTorch check (advises to run installer if missing)
-python -c "import torch" >nul 2>&1
-if errorlevel 1 (
+REM Verify installation without loading PyTorch or initialising CUDA.
+python -c "from importlib.metadata import version; print('PyTorch', version('torch'))" 2>nul
+if not "%errorlevel%"=="0" (
     echo ❌ PyTorch not found in this environment.
     echo    Run: python install_gui.py
     echo    Then relaunch this script.
     pause
     exit /b 1
-) else (
-    for /f "usebackq tokens=*" %%i in (`python -c "import torch;print(f'✅ PyTorch {torch.__version__} | CUDA available: {torch.cuda.is_available()}')"`) do set TORCH_INFO=%%i
-    echo %TORCH_INFO%
 )
 
 echo 🖥️  Launching Stream Whisperer GUI...
@@ -78,8 +75,9 @@ echo Starting application...
 REM Launch the GUI application
 python gui_translator.py
 
-REM Check exit status
-if errorlevel 1 (
+REM Check exit status, including native exceptions with negative exit codes.
+set "SW_EXIT_CODE=%errorlevel%"
+if not "%SW_EXIT_CODE%"=="0" (
     echo.
     echo ❌ Application exited with error
     echo.
@@ -101,3 +99,4 @@ if errorlevel 1 (
 echo ==================================
 echo 🏁 Stream Whisperer GUI session ended
 pause
+exit /b %SW_EXIT_CODE%

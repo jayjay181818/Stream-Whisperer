@@ -28,9 +28,15 @@ class AudioChunk(NamedTuple):
 
 
 class PcmReader:
-    def __init__(self, pipe, sample_rate: int = SAMPLE_RATE, block_seconds: float = 0.1):
+    def __init__(self, pipe, sample_rate: int = SAMPLE_RATE, block_seconds: float = 0.1,
+                 *, recording: bool = False):
         self.sample_rate = sample_rate
         self._pipe = pipe
+        self.recording = recording
+        self._closed = False
+        # Recordings can decode hundreds of times faster than playback. Apply
+        # backpressure instead of discarding audio or buffering the entire file.
+        self._capacity = 30 * sample_rate * BYTES_PER_SAMPLE
         self._block_bytes = int(sample_rate * block_seconds) * BYTES_PER_SAMPLE
         self._cond = threading.Condition()
         self._buffer = bytearray()
@@ -44,6 +50,11 @@ class PcmReader:
     def _run(self):
         try:
             while True:
+                with self._cond:
+                    while self.recording and not self._closed and len(self._buffer) >= self._capacity:
+                        self._cond.wait()
+                    if self._closed:
+                        break
                 data = self._pipe.read(self._block_bytes)
                 if not data:
                     break
@@ -61,14 +72,20 @@ class PcmReader:
                 self._eof = True
                 self._cond.notify_all()
 
+    def close(self):
+        """Release a producer waiting for buffer space. The process owns the pipe."""
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
     def wait_for_audio(self, should_stop=None):
         """Wait for real PCM. Spawning ffmpeg alone is not a successful connection."""
         with self._cond:
             while len(self._buffer) < BYTES_PER_SAMPLE:
-                if self._eof or (should_stop and should_stop()):
+                if self._closed or self._eof or (should_stop and should_stop()):
                     return False
                 self._cond.wait(0.1)
-            return not (should_stop and should_stop())
+            return not self._closed and not (should_stop and should_stop())
 
     @property
     def buffered_seconds(self) -> float:
@@ -92,9 +109,15 @@ class PcmReader:
         partial chunk is returned if it has at least `min_tail_samples`.
         Returns None at end of stream or when `should_stop()` becomes true.
         """
+        if self.recording:
+            if min_samples * BYTES_PER_SAMPLE > self._capacity:
+                raise ValueError("Recording intervals must be at most 30 seconds")
+            max_samples = min_samples
+            max_backlog_samples = None
+            min_tail_samples = 1
         with self._cond:
             while True:
-                if should_stop and should_stop():
+                if self._closed or (should_stop and should_stop()):
                     return None
                 available = len(self._buffer) // BYTES_PER_SAMPLE
                 if available >= min_samples:
@@ -116,6 +139,7 @@ class PcmReader:
             raw = bytes(self._buffer[:take * BYTES_PER_SAMPLE])
             ready_time = self._arrival_time(start + take)
             self._consume(take)
+            self._cond.notify_all()
             backlog = available - take
 
         audio = np.frombuffer(raw, np.int16).astype(np.float32) / 32768.0

@@ -6,7 +6,7 @@ Provides type safety, validation, and documentation for all configuration option
 from dataclasses import dataclass, field
 from typing import Optional, Dict, Any
 from core.states import ReconnectionStrategy
-from core.utils import get_optimal_compute_type
+from core.utils import get_optimal_compute_type, torch_cuda_available
 
 
 @dataclass
@@ -45,7 +45,7 @@ class FasterWhisperConfig:
         if self.device == "auto":
             try:
                 import torch
-                self.device = "cuda" if torch.cuda.is_available() else "cpu"
+                self.device = "cuda" if torch_cuda_available(torch) else "cpu"
             except ImportError:
                 self.device = "cpu"
 

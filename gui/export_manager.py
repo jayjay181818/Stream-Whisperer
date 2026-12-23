@@ -10,6 +10,8 @@ from datetime import datetime
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QFileDialog
 
+from core.transcript_io import atomic_text, write_srt
+
 
 class ExportManager(QObject):
     """
@@ -128,15 +130,15 @@ class ExportManager(QObject):
             
             # Initialize file with headers if needed
             if format_type == 'csv':
-                with open(file_path, 'w', newline='', encoding='utf-8') as f:
+                with atomic_text(file_path) as f:
                     writer = csv.writer(f)
                     writer.writerow(['Timestamp', 'Language', 'Text'])
             elif format_type == 'json':
-                with open(file_path, 'w', encoding='utf-8') as f:
+                with atomic_text(file_path) as f:
                     json.dump([], f)  # Start with empty array
             elif format_type == 'jsonl':
                 # For JSONL, we just create an empty file - no initialization needed
-                with open(file_path, 'w', encoding='utf-8') as f:
+                with atomic_text(file_path) as f:
                     pass  # Empty file ready for appending
                     
             return True
@@ -194,7 +196,7 @@ class ExportManager(QObject):
     
     def _export_txt(self, transcript_data, file_path):
         """Export to plain text format"""
-        with open(file_path, 'w', encoding='utf-8') as f:
+        with atomic_text(file_path) as f:
             f.write(f"Transcript Export - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
             f.write("=" * 60 + "\n\n")
             
@@ -207,65 +209,10 @@ class ExportManager(QObject):
                     lang_tag = f" ({language})" if language else ""
                     f.write(f"[{timestamp}]{lang_tag} {text}\n")
     
-    @staticmethod
-    def _timestamp_to_seconds(timestamp):
-        """Parse HH:MM:SS or MM:SS timestamps to seconds."""
-        parts = [int(part) for part in str(timestamp).split(':')]
-        if len(parts) == 3:
-            hours, minutes, seconds = parts
-        elif len(parts) == 2:
-            hours = 0
-            minutes, seconds = parts
-        else:
-            raise ValueError(f"Invalid timestamp: {timestamp}")
-        return hours * 3600 + minutes * 60 + seconds
-
-    @staticmethod
-    def _format_srt_timestamp(total_seconds):
-        """Format seconds as a valid SubRip timestamp."""
-        total_seconds = max(0, int(total_seconds))
-        hours = total_seconds // 3600
-        minutes = (total_seconds % 3600) // 60
-        seconds = total_seconds % 60
-        return f"{hours:02d}:{minutes:02d}:{seconds:02d},000"
-
     def _export_srt(self, transcript_data, file_path):
-        """Export to SubRip subtitle format"""
-        with open(file_path, 'w', encoding='utf-8') as f:
-            subtitle_number = 1
-            
-            for i, entry in enumerate(transcript_data):
-                text = entry.get('text', '').strip()
-                if not text:
-                    continue
-                    
-                timestamp = entry.get('timestamp', '00:00:00')
-                
-                # Calculate start and end times (approximate)
-                try:
-                    start_seconds = self._timestamp_to_seconds(timestamp)
-                    
-                    # End time is start + 3 seconds or next entry timestamp
-                    if i + 1 < len(transcript_data):
-                        next_timestamp = transcript_data[i + 1].get('timestamp', timestamp)
-                        end_seconds = self._timestamp_to_seconds(next_timestamp)
-                        if end_seconds <= start_seconds:
-                            end_seconds = start_seconds + 3
-                    else:
-                        end_seconds = start_seconds + 3
-                    start_time = self._format_srt_timestamp(start_seconds)
-                    end_time = self._format_srt_timestamp(end_seconds)
-                        
-                except (TypeError, ValueError):
-                    start_time = "00:00:00,000"
-                    end_time = "00:00:03,000"
-                
-                f.write(f"{subtitle_number}\n")
-                f.write(f"{start_time} --> {end_time}\n")
-                f.write(f"{text}\n\n")
-                
-                subtitle_number += 1
-    
+        with atomic_text(file_path) as handle:
+            write_srt(handle, transcript_data)
+
     def _export_json(self, transcript_data, file_path):
         """Export to JSON format"""
         export_data = {
@@ -277,39 +224,27 @@ class ExportManager(QObject):
             'transcript': transcript_data
         }
         
-        with open(file_path, 'w', encoding='utf-8') as f:
+        with atomic_text(file_path) as f:
             json.dump(export_data, f, indent=2, ensure_ascii=False)
     
     def _export_jsonl(self, transcript_data, file_path):
         """Export to JSON Lines format - each line is a separate JSON object"""
-        with open(file_path, 'w', encoding='utf-8') as f:
+        with atomic_text(file_path) as f:
             for entry in transcript_data:
-                # Add metadata to each entry for JSONL format
-                jsonl_entry = {
-                    'timestamp': entry.get('timestamp', ''),
-                    'language': entry.get('language', ''),
-                    'text': entry.get('text', '').strip(),
-                    'export_time': datetime.now().isoformat()
-                }
-                # Write each entry as a single line JSON object
-                f.write(json.dumps(jsonl_entry, ensure_ascii=False) + '\n')
-    
+                row = dict(entry, export_time=datetime.now().isoformat())
+                f.write(json.dumps(row, ensure_ascii=False) + '\n')
+
     def _export_csv(self, transcript_data, file_path):
-        """Export to CSV format"""
-        with open(file_path, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            
-            # Write header
-            writer.writerow(['Timestamp', 'Language', 'Text'])
-            
-            # Write data
+        with atomic_text(file_path) as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["Timestamp", "Language", "Text", "Original", "Translation",
+                             "Confidence", "Start seconds", "End seconds"])
             for entry in transcript_data:
-                writer.writerow([
-                    entry.get('timestamp', ''),
-                    entry.get('language', ''),
-                    entry.get('text', '').strip()
-                ])
-    
+                writer.writerow([entry.get(key, "") for key in (
+                    "timestamp", "language", "text", "original_text", "translated_text",
+                    "confidence", "start_seconds", "end_seconds",
+                )])
+
     def _append_txt_entry(self, entry, file_path):
         """Append single entry to text file"""
         with open(file_path, 'a', encoding='utf-8') as f:
@@ -352,11 +287,9 @@ class ExportManager(QObject):
         else:
             raise ValueError(f"Unsupported JSON export structure in {file_path}")
 
-        temp_path = f"{file_path}.tmp"
-        with open(temp_path, 'w', encoding='utf-8') as f:
+        with atomic_text(file_path) as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
-        os.replace(temp_path, file_path)
-    
+
     def _append_jsonl_entry(self, entry, file_path):
         """Append single entry to JSON Lines file (efficient - just append one line)"""
         jsonl_entry = {

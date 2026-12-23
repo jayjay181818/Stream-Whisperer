@@ -38,13 +38,19 @@ Supports all platforms compatible with Streamlink, including:
 - Facebook Live
 - And [many more](https://streamlink.github.io/plugins.html)
 
-## What's new in v1.1.2
+## What's new in v1.1.3
+
+Stop and Close keep the window responsive while the current operation finishes. A brief outage
+no longer opens a dialog that cancels the retry. A failed save leaves the last complete transcript
+in place, and recordings run once through the end. [Read the v1.1.3 changelog](changelog/v1.1.3_CHANGELOG.MD).
+
+## Earlier releases
+
+### v1.1.2
 
 The app restores saved preferences without overwriting them. The detached overlay follows new
 captions, search preserves colours, and choosing a source language works with bilingual captions.
 The retry timer resets when audio arrives. [Read the v1.1.2 changelog](changelog/v1.1.2_CHANGELOG.MD).
-
-## Earlier releases
 
 ### v1.1.0
 
@@ -135,6 +141,26 @@ python translator.py twitch.tv/your_channel
 4. Click **Connect** to start streaming.
 5. Select a format below the transcript and click **Export**.
 
+### Recordings and saved captions
+
+- For a local media file, enter the path and enable **Direct URL**. Leave Direct URL off for a
+  Twitch video or clip page. Known recordings use the full audio and stop at the end.
+- Direct HTTP(S) paths ending in `.mp4`, `.m4v`, `.mkv`, `.webm`, `.mov`, `.wav`, `.m4a`, `.flac` or
+  `.mp3` also use recording mode. Other network inputs, including playlists, use the live policy.
+  Disable auto-reconnection for a one-off stream with an unrecognised address.
+- Choose **Auto-Save** before connecting to keep a transcript file per session. Each update replaces
+  the previous file only after a complete write. If a write fails, keep the app open for the retry
+  or use **Export** to save to a different location.
+- Manual exports include all captions since **Clear**, including filtered captions. JSON, JSONL
+  and CSV include source text, translation and confidence when available. To capture both languages
+  in translation mode, enable **Dual Processing** and select **Both Languages**. Experimental
+  streaming captions do a single pass.
+- SRT timings start at the beginning of decoded audio. In chunk mode each subtitle spans the
+  processing interval or the shorter final chunk. Streaming mode uses word timings. Silent audio
+  counts towards the timeline. Offline waiting and model loading do not.
+- Optional GUI logs contain session events. **DEBUG** adds caption timings. Log files are separate
+  from transcripts and start when you connect.
+
 ### Transparency Overlay
 
 Perfect for streamers who want to show transcripts on-screen:
@@ -155,6 +181,9 @@ python translator.py twitch.tv/forsen --model medium --language en --interval 3
 
 # Using faster-whisper for better performance
 python translator.py twitch.tv/forsen --use_faster_whisper --faster_whisper_device cuda
+
+# Write subtitles for a local recording
+python translator.py "recording.mp4" --direct_url --task transcribe --save_transcripts --transcript_format srt
 ```
 
 ## ⚙️ Configuration Options
@@ -185,7 +214,7 @@ python translator.py twitch.tv/forsen --use_faster_whisper --faster_whisper_devi
 | `--model` | `small` | Whisper model size (tiny, small, medium, large) |
 | `--task` | `translate` | transcribe (original language) or translate (to English) |
 | `--language` | `auto` | Source language (auto-detect or specific) |
-| `--interval` | `5` | Processing interval in seconds |
+| `--interval` | `5` | Processing interval in seconds, from 1 to 30 |
 | `--preferred_quality` | `audio_only` | Stream quality preference |
 | `--disable_low_latency` | `False` | Turn off Twitch low-latency streaming |
 | `--lock_language` | `False` | Stop auto-detecting once the language is stable |
@@ -194,13 +223,19 @@ python translator.py twitch.tv/forsen --use_faster_whisper --faster_whisper_devi
 
 ## 🔄 Auto-Reconnection
 
-Stream Whisperer includes robust automatic reconnection to handle network issues:
+The first decoded audio establishes a connection. The app retries an offline channel every
+10 seconds until audio arrives. After a live stream drops, it retries for up to 120 seconds.
+**Force Reconnect** skips the current wait. The model and transcript stay open across attempts.
 
-### Features
-- **Offline channels**: Retries every 10 seconds until the channel goes live
-- **Dropped streams**: Retries every 10 seconds and stops after 2 minutes without audio
-- **Manual Override**: Force Reconnect button reconnects immediately (or starts again after giving up)
-- **Resource Efficient**: Models stay loaded between reconnections
+Missing FFmpeg, unsupported addresses and failed model loads end the session with an error.
+Windows checks the CUDA driver in a separate process. A failed driver check or failed first
+faster-whisper CUDA decode switches the session to CPU. The status bar shows the active device.
+The next session checks again.
+
+**Stop** requests cancellation. **Connect** becomes available when the old worker has finished.
+Closing the window also waits for cleanup. An in-progress model load or network call can take time.
+Use **Ctrl+C** in the CLI to stop and finish pending saves. See the
+[reconnection guide](docs/features/AUTO_RECONNECTION.md).
 
 ### Configuration
 ```bash

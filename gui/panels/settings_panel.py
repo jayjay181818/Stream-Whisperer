@@ -182,8 +182,8 @@ class SettingsPanel(QWidget):
             import sys
             from core.utils import cuda_device_count
 
-            # Ask the NVIDIA driver directly; importing torch or CTranslate2 here would
-            # add ~1.5 s to startup. Only macOS needs torch, for MPS detection.
+            # Keep native CUDA initialisation out of Qt. The worker verifies
+            # driver health and model inference before using the GPU.
             cuda_available = cuda_device_count() > 0
             mps_available = False
             if sys.platform == 'darwin':
@@ -200,7 +200,7 @@ class SettingsPanel(QWidget):
                 try:
                     # Try pywhispercpp first (more reliable)
                     from pywhispercpp.model import Model
-                    whisper_cpp_available = True
+                    whisper_cpp_available = callable(Model)
                 except ImportError:
                     # Fallback to whispercpp
                     try:
@@ -215,7 +215,7 @@ class SettingsPanel(QWidget):
             if cuda_available:
                 self.device_combo.addItems(["auto", "cuda", "cpu"])
                 self.device_combo.setCurrentText("auto")
-                device_label.setToolTip("CUDA GPU detected - 'auto' will use GPU when available")
+                device_label.setToolTip("NVIDIA GPU detected. CUDA is checked each time you connect.")
             elif mps_available:
                 # Always show metal option on macOS, regardless of whisper.cpp availability
                 if sys.platform == 'darwin':
@@ -260,8 +260,8 @@ class SettingsPanel(QWidget):
         self.auto_reconnect_check = QCheckBox("Enable Auto-Reconnection")
         self.auto_reconnect_check.setChecked(True)
         self.auto_reconnect_check.setToolTip(
-            "Retry offline channels every 10 seconds until first connection; "
-            "after a connected stream goes offline, stop after 120 seconds."
+            "Retry offline channels every 10 seconds until audio arrives. "
+            "Stop after 120 seconds if a connected stream goes offline."
         )
         body.addWidget(self.auto_reconnect_check)
 
@@ -296,7 +296,7 @@ class SettingsPanel(QWidget):
         body.addLayout(_combo_row("Format:", self.transcript_format_combo))
 
         self.save_logs_check = QCheckBox("Enable automatic log file saving")
-        self.save_logs_check.setToolTip("Save application logs to files (new file created on each app launch)")
+        self.save_logs_check.setToolTip("Save a new event log per session. Debug includes caption timing without the text.")
         body.addWidget(self.save_logs_check)
 
         log_folder_row = QHBoxLayout()

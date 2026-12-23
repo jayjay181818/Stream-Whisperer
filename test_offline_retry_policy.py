@@ -114,10 +114,14 @@ def test_cli_open_stream_raises_for_offline_stream():
             return {}
 
     sentinel = object()
-    names = ("streamlink", "streamlink.options")
+    names = ("streamlink", "streamlink.options", "streamlink.exceptions")
     originals = {name: sys.modules.get(name, sentinel) for name in names}
     sys.modules["streamlink"] = types.SimpleNamespace(Streamlink=OfflineSession)
     sys.modules["streamlink.options"] = types.SimpleNamespace(Options=dict)
+    sys.modules["streamlink.exceptions"] = types.SimpleNamespace(
+        NoPluginError=type("NoPluginError", (Exception,), {}),
+        StreamlinkError=type("StreamlinkError", (Exception,), {}),
+    )
 
     try:
         import translator

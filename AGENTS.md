@@ -35,7 +35,9 @@ Stream Whisperer transcribes and translates livestream audio in real time. It ha
 - **core/audio_reader.py**: Background ffmpeg reader with catch-up when processing falls behind
 - **core/streaming.py**: Experimental streaming captions (GUI only)
 - **core/retry_policy.py**: Offline retry policy shared by the CLI and GUI stream loops
-- **core/auto_save.py**: Automatic transcript saving with crash recovery
+- **core/auto_save.py** keeps one transcript per run and retries unsaved entries.
+- **core/transcript_io.py** writes atomic UTF-8 snapshots and timed SRT files for both applications.
+- **core/whisper_cpp.py** adapts pywhispercpp and whispercpp language and translation options.
 - **core/states.py**: Application state management and reconnection strategies
 - **core/utils.py**: Utility functions for device detection and platform optimization
 
@@ -190,6 +192,10 @@ python test_runtime_smoke.py          # config, CLI backend args, HTML escaping,
 python test_gui_regressions.py        # temporary settings, overlays, filters, search, proxy checks
 python test_audio_regressions.py      # local PCM, backend fallbacks, language, streaming, proxy URLs
 python test_offline_retry_policy.py   # CLI/GUI offline retry behaviour
+python test_session_lifecycle.py      # Qt worker ownership, retries, child process cleanup
+python test_cli_sessions.py           # Ctrl+C, permanent failures, reconnect timing
+python test_recordings.py             # ten-minute synthetic recording through FFmpeg and both apps
+python test_transcript_safety.py      # interrupted writes, logs, metadata and subtitle timing
 python test_minimal_gui.py            # main window, stylesheet, panels, detachable window
 python test_search_filters.py         # transcript search and filters
 python test_whisper_cpp_integration.py  # whisper.cpp backend (Metal parts are skipped off macOS)
@@ -243,13 +249,14 @@ on CPU it is slower than chunk mode. Faster-Whisper only; Interval and Dual Proc
 
 `core/audio_reader.py` (`PcmReader`) drains ffmpeg on a background thread for both CLI and GUI. When the
 model falls behind it merges up to 3 intervals per call, and beyond 30 s of backlog it skips old audio to
-return to live.
+return to live. For known recordings, it holds back the producer at 30 seconds of buffered audio
+and returns every interval, including the short tail. `is_recording` in `core/stream_source.py`
+selects the policy. A recorded source ends after its first playback.
 
 ### Process Management
-The `ProcessManager` class in `core/process_manager.py` ensures robust cleanup:
-- **Shutdown**: `cleanup_all` closes each process's pipes and terminates it, kills any still running straight away, then waits up to the timeout for them to exit
-- **Pipe Management**: Proper closure of stdin/stdout/stderr pipes
-- **Cross-Platform**: Consistent behavior across Windows and Unix-like systems
+`ProcessManager.cleanup_all()` requests termination for registered children, waits for a grace
+period and kills survivors only when forced termination is enabled. All waits share a timeout.
+It closes pipes only after the process has exited. The Streamlink reader is closed separately.
 
 ### RingBuffer Implementation
 The `RingBuffer` class in `translator.py` holds recent audio chunks and text, and clearing it breaks repetition loops:
@@ -281,17 +288,24 @@ the GUI (`AudioWorker.open_stream_with_proxy()`, which adds proxy/token settings
 
 ## Signal Handling and Process Management
 
-ffmpeg is the only child process; Streamlink runs in-process.
-- **CLI**: `main()` in `translator.py` handles SIGINT (Ctrl+C) by exiting; its `finally` block stops ffmpeg through `ProcessManager`.
-- **GUI**: There is no signal handler. The window calls `AudioWorker.stop_processing()`, and the worker's `cleanup()` stops ffmpeg through `ProcessManager`.
+FFmpeg is the long-running audio child process. Streamlink runs in-process. Device discovery
+can also launch short-lived `nvidia-smi` or `core/cuda_probe.py` checks. The launchers read
+PyTorch package metadata without initialising CUDA.
+
+- The CLI restores the previous SIGINT handler when it exits. Each attempt cleans up the process
+  and stream reader. The session finalises pending transcript writes on all exit paths.
+- The GUI requests cancellation and holds the worker until `finished` and `wait(0)` confirm
+  completion. Do not block the GUI on a join or destroy a running QThread.
+- `load_faster_whisper_model` in `core/utils.py` probes a first CUDA decode and falls back
+  to a fresh CPU instance on failure. Never reuse a CUDA model whose first encode failed.
 
 ## Auto-Reconnection
 
-Both CLI and GUI use the fixed offline retry policy in `core/retry_policy.py`: retry every 10 s
-until the channel first goes live, then give up if a connected stream stays offline for 120 s.
-The GUI has an on/off checkbox and a **Force Reconnect** button (the button only sets a flag; the
-reconnect runs on the worker thread). CLI: `--disable_auto_reconnect`. The old attempt/delay/backoff
-options are ignored. See `docs/features/AUTO_RECONNECTION.md`.
+The CLI and GUI retry temporary failures every 10 seconds until the first PCM samples arrive.
+After that they stop if the stream stays offline for 120 seconds. Opening a player or spawning
+FFmpeg alone does not reset the timer. Setup errors end the session. The GUI offers **Force
+Reconnect** to skip a pending delay. The CLI accepts `--disable_auto_reconnect`. Legacy attempt,
+delay and backoff options are ignored. See `docs/features/AUTO_RECONNECTION.md`.
 
 ## Common Issues and Debugging
 

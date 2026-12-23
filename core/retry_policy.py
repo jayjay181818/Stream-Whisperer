@@ -11,6 +11,10 @@ POST_CONNECT_OFFLINE_TIMEOUT_SECONDS = 120
 RETRY_WAIT_POLL_SECONDS = 0.1
 
 
+class PermanentStreamError(RuntimeError):
+    """Local setup or an unsupported input requires the user to change something."""
+
+
 class StreamUnavailableError(RuntimeError):
     """Raised when Streamlink cannot find a playable stream."""
 

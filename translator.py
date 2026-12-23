@@ -6,13 +6,14 @@ Supports both OpenAI Whisper and faster-whisper implementations.
 
 import argparse
 import importlib.util
+import logging
 import sys
 import signal
 from datetime import datetime
-import subprocess
+import shutil
+import threading
 import time
 
-import ffmpeg
 import numpy as np
 
 # Avoid importing openai-whisper at module import time to prevent pulling numba on
@@ -23,13 +24,13 @@ SAMPLE_RATE = 16000
 from core.utils import (
     get_optimal_compute_type,
     add_torch_lib_to_dll_search_path,
-    get_faster_whisper_compute_type_for_device,
     add_windows_cuda_search_paths,
-    ctranslate2_cuda_available,
+    confidence_from_logprobs,
     faster_whisper_decode_options,
-    import_faster_whisper,
+    load_faster_whisper_model,
+    torch_cuda_available,
 )
-from core.logging_config import setup_logging, get_logger, TranscriptLogger
+from core.logging_config import close_session_logging, setup_logging, get_logger, TranscriptLogger
 from core.auto_save import create_auto_save_manager
 from core.config import AutoSaveConfig
 from core.performance_monitor import PerformanceMonitor
@@ -38,10 +39,11 @@ from core.retry_policy import (
     OFFLINE_RETRY_INTERVAL_SECONDS,
     POST_CONNECT_OFFLINE_TIMEOUT_SECONDS,
     OfflineRetryPolicy,
+    PermanentStreamError,
     StreamUnavailableError,
     wait_for_retry_delay,
 )
-from core.stream_source import open_stream_audio
+from core.stream_source import is_recording, open_stream_audio
 from core.audio_reader import PcmReader
 
 
@@ -111,10 +113,10 @@ def open_stream(stream, direct_url, preferred_quality, low_latency=True):
     """
     Start decoding the stream's audio to 16 kHz PCM.
 
-    Returns (ffmpeg_process, None); Streamlink runs in-process and stops when ffmpeg exits.
+    Returns (ffmpeg_process, stream_audio). The caller must close both after each attempt.
     """
     audio = open_stream_audio(stream, preferred_quality, direct_url=direct_url, low_latency=low_latency)
-    return audio.process, None
+    return audio.process, audio
 
 
 def setup_models(model_name, faster_whisper_args=None, use_vad=True):
@@ -138,50 +140,12 @@ def setup_models(model_name, faster_whisper_args=None, use_vad=True):
         pass
 
     if faster_whisper_args:
-        WhisperModel = import_faster_whisper().WhisperModel
-        # Resolve identifier: prefer explicit model_id, then local model_path, then selected model_name
-        model_identifier = (
-            faster_whisper_args.get("model_id")
-            or faster_whisper_args.get("model_path")
-            or model_name
+        identifier = faster_whisper_args.get("model_id") or faster_whisper_args.get("model_path") or model_name
+        model_obj, device = load_faster_whisper_model(
+            identifier, faster_whisper_args.get("device", "auto"), faster_whisper_args.get("compute_type"),
+            report=logger.warning,
         )
-        device = faster_whisper_args.get("device", "auto")
-        # Resolve 'auto' to a concrete device for compatibility decisions
-        if device == 'auto':
-            device_resolved = "cuda" if ctranslate2_cuda_available() else "cpu"
-        else:
-            device_resolved = device
-
-        # Avoid faster-whisper CUDA on Windows (missing DLLs / unsupported). Fallback to Whisper or CPU.
-        # On Windows, permit experimental CUDA by attempting to use local CUDA/cuDNN if present
-
-        compute_type = faster_whisper_args.get("compute_type")
-        if not compute_type:
-            compute_type = get_faster_whisper_compute_type_for_device(device_resolved)
-        if device_resolved == 'cpu' and compute_type == 'float16':
-            compute_type = get_faster_whisper_compute_type_for_device('cpu')
-
-        try:
-            model_obj = WhisperModel(model_identifier, device=device_resolved, compute_type=compute_type)
-            logger.info(f"Loaded faster-whisper model '{model_identifier}' on device: {device}")
-        except ImportError as e:
-            logger.error(f"Failed to import faster-whisper dependencies: {e}")
-            raise
-        except (FileNotFoundError, OSError) as e:
-            logger.error(f"Model file not found or inaccessible: {e}")
-            raise
-        except MemoryError as e:
-            logger.error(f"Insufficient memory to load model: {e}")
-            raise
-        except Exception as e:
-            if device_resolved == 'cuda':
-                cpu_compute = get_faster_whisper_compute_type_for_device('cpu')
-                logger.warning("CUDA init failed for faster-whisper; retrying on CPU…")
-                model_obj = WhisperModel(model_identifier, device='cpu', compute_type=cpu_compute)
-                logger.info(f"Loaded faster-whisper model '{model_identifier}' on device: cpu")
-            else:
-                logger.error(f"Unexpected error loading faster-whisper model: {e}")
-                raise
+        logger.info("Loaded faster-whisper model '%s' on device: %s", identifier, device)
     else:
         if not is_openai_whisper_available():
             if not is_faster_whisper_available():
@@ -201,7 +165,7 @@ def setup_models(model_name, faster_whisper_args=None, use_vad=True):
 
         import torch
         import whisper  # Import only when using the original Whisper path
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        device = "cuda" if torch_cuda_available(torch) else "cpu"
         try:
             model_obj = whisper.load_model(model_name, device=device)
             logger.info(f"Loaded Whisper model '{model_name}' on device: {device}")
@@ -244,8 +208,26 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
         processing_config: Dict with interval, history_buffer_size, language, decode_options
         faster_whisper_args: faster-whisper configuration (can be None)
     """
+    reader = PcmReader(ffmpeg_process.stdout, recording=processing_config.get("recording", False))
+    try:
+        if not reader.wait_for_audio(should_stop):
+            if reader.recording:
+                raise PermanentStreamError("No audio was decoded. Check the file, link and media format.")
+            return False
+        if on_audio:
+            on_audio()
+        _decode_audio(reader, model_obj, vad_obj, processing_config, faster_whisper_args,
+                      auto_save_manager, should_stop)
+        return True
+    finally:
+        reader.close()
+
+
+def _decode_audio(reader, model_obj, vad_obj, processing_config, faster_whisper_args,
+                  auto_save_manager, should_stop):
     logger = get_logger(__name__)
     transcript_logger = TranscriptLogger()
+    offset = processing_config.get("media_seconds", 0.0)
     
     interval = processing_config['interval']
     history_buffer_size = processing_config['history_buffer_size']
@@ -268,12 +250,6 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
 
     # Drain ffmpeg on a background thread; merge intervals when behind, skip to live
     # when hopelessly behind (same policy as the GUI worker)
-    reader = PcmReader(ffmpeg_process.stdout)
-    if not reader.wait_for_audio(should_stop):
-        logger.warning("No audio received")
-        return
-    if on_audio:
-        on_audio()
     interval_samples = interval * SAMPLE_RATE
     max_samples = int(max(interval, min(interval * 3, 30)) * SAMPLE_RATE)
     max_backlog_samples = 30 * SAMPLE_RATE
@@ -282,10 +258,15 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
     last_metrics_log = time.time()
     metrics_log_interval = 10.0  # Log metrics every 10 seconds
 
+    def record_chunk(chunk):
+        performance_monitor.end_processing(
+            len(chunk.audio) / SAMPLE_RATE, chunk.ready_time, chunk.backlog / SAMPLE_RATE, chunk.end / SAMPLE_RATE)
+
     while True:
         chunk = reader.read_chunk(interval_samples, max_samples, max_backlog_samples, should_stop=should_stop)
         if chunk is None:
             break  # Stream ended
+        processing_config["media_seconds"] = offset + chunk.end / SAMPLE_RATE
         if chunk.dropped:
             logger.warning(f"Falling behind: skipped {chunk.dropped / SAMPLE_RATE:.0f}s of audio to catch up to live")
 
@@ -318,18 +299,15 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
         # Mark start of processing for performance monitoring
         performance_monitor.start_processing()
 
-        def record_chunk():
-            performance_monitor.end_processing(
-                len(audio) / SAMPLE_RATE, chunk.ready_time, chunk.backlog / SAMPLE_RATE, chunk.end / SAMPLE_RATE)
-
         if vad_obj and vad_obj.no_speech(audio):
             transcript_logger.log_transcript(datetime.now().strftime("%H:%M:%S"), "", "")
-            record_chunk()
+            record_chunk(chunk)
             continue
         audio_buffer.append(audio)
 
         # Decode the audio
         clear_buffers = False
+        scores = []
         if faster_whisper_args:
             segments, info = model_obj.transcribe(audio,
                                               language=language or locked_language,
@@ -339,6 +317,7 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
             decoded_text = ""
             previous_segment = ""
             for segment in segments:
+                scores.append((segment.end - segment.start, segment.avg_logprob))
                 if segment.text != previous_segment:
                     decoded_text += segment.text
                     previous_segment = segment.text
@@ -356,6 +335,8 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
             decoded_text = result.get("text")
             new_prefix = ""
             for segment in result["segments"]:
+                if "avg_logprob" in segment:
+                    scores.append((segment["end"] - segment["start"], segment["avg_logprob"]))
                 if segment["temperature"] < 0.5 and segment["no_speech_prob"] < 0.6:
                     new_prefix += segment["text"]
                 else:
@@ -379,20 +360,19 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
         transcript_logger.log_transcript(timestamp_str, decoded_language, decoded_text)
         
         # Record processing time for performance monitoring
-        record_chunk()
+        record_chunk(chunk)
         
-        # Auto-save transcript if enabled
         if auto_save_manager and decoded_text.strip():
+            translated = decode_options.get("task") == "translate"
             try:
                 auto_save_manager.add_transcript_entry(
-                    decoded_text, timestamp_str, decoded_language.strip("()")
+                    decoded_text, timestamp_str, decoded_language.strip("()"), confidence_from_logprobs(scores),
+                    original_text=decoded_text if not translated or decoded_language == "(en)" else "",
+                    translated_text=decoded_text if translated else "",
+                    start_seconds=offset + chunk.start / SAMPLE_RATE, end_seconds=offset + chunk.end / SAMPLE_RATE,
                 )
-            except (FileNotFoundError, PermissionError) as e:
-                logger.warning(f"Auto-save failed - file system error: {e}")
-            except OSError as e:
-                logger.warning(f"Auto-save failed - disk error: {e}")
-            except Exception as e:
-                logger.warning(f"Auto-save failed - unexpected error: {e}")
+            except Exception as exc:
+                logger.error("Auto-save failed, retaining pending captions for retry: %s", exc)
 
 
 def main(url, model="small", language=None, interval=5, history_buffer_size=0, preferred_quality="audio_only",
@@ -401,282 +381,131 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
          save_transcripts=False, transcript_folder="./transcripts", transcript_format="txt",
          save_logs=False, log_folder="./logs", log_level="INFO", **decode_options):
 
-    # Initialize auto-save configuration
-    auto_save_config = AutoSaveConfig(
-        save_transcripts=save_transcripts,
-        transcript_folder=transcript_folder,
-        transcript_format=transcript_format,
-        save_logs=save_logs,
-        log_folder=log_folder,
-        log_level=log_level
+    config = AutoSaveConfig(
+        save_transcripts=save_transcripts, transcript_folder=transcript_folder, transcript_format=transcript_format,
+        save_logs=save_logs, log_folder=log_folder, log_level=log_level,
     )
-    
-    # Initialize logging with auto-save support
-    setup_logging(auto_save_config=auto_save_config)
     logger = get_logger(__name__)
-    
-    # Initialize auto-save manager
-    auto_save_manager = None
-    if save_transcripts:
-        try:
-            auto_save_manager = create_auto_save_manager(auto_save_config)
-            auto_save_manager.start_new_session()
-            logger.info(f"Auto-save enabled: transcripts will be saved to {transcript_folder}")
-        except (FileNotFoundError, PermissionError) as e:
-            logger.warning(f"Could not initialize auto-save - file system error: {e}")
-        except ImportError as e:
-            logger.warning(f"Could not initialize auto-save - missing dependencies: {e}")
-        except Exception as e:
-            logger.warning(f"Could not initialize auto-save - unexpected error: {e}")
-    else:
-        logger.info("Auto-save disabled")
-    
-    # Auto-reconnection state
-    reconnect_attempts = 0
-    should_exit = False
-    retry_policy = OfflineRetryPolicy()
-    
-    def handler(signum, frame):
-        nonlocal should_exit
-        should_exit = True
-        logger.info("Received interrupt signal, shutting down...")
-        sys.exit(0)
-        
-    signal.signal(signal.SIGINT, handler)
-    
-    # Load model once (cached for reconnections)
-    model_obj, vad_obj = setup_models(model, faster_whisper_args, use_vad)
-    
-    # Prepare processing configuration
-    processing_config = {
-        'interval': interval,
-        'history_buffer_size': history_buffer_size,
-        'language': language,
-        'lock_language': lock_language,
-        'decode_options': decode_options
-    }
-    
-    # Main loop with auto-reconnection
-    process_manager = ProcessManager(timeout=5)  # 5 second timeout for cleanup
+    retry = OfflineRetryPolicy()
+    manager = ProcessManager(timeout=5)
+    saved = None
+    attempts = 0
+    interrupted = False
+    cleaning_up = False
+    failed = False
+    previous_log_level = logging.getLogger().level
 
-    def reconnect_stop_message():
-        return (
-            "Stream stayed offline/disconnected for "
-            f"{POST_CONNECT_OFFLINE_TIMEOUT_SECONDS} seconds after connecting. Stopping."
-        )
+    def interrupt(signum, frame):
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            if not cleaning_up:
+                raise KeyboardInterrupt
 
     def audio_received():
-        nonlocal reconnect_attempts
-        first = not retry_policy.has_connected
-        retry_policy.mark_connected()
-        if reconnect_attempts:
-            logger.info("%s after %s attempts", "Connected" if first else "Reconnected", reconnect_attempts)
-        reconnect_attempts = 0
+        nonlocal attempts
+        if attempts:
+            logger.info("%s after %s attempts", "Reconnected" if retry.has_connected else "Connected", attempts)
+        retry.mark_connected()
+        attempts = 0
 
-    def wait_before_reconnect(reason):
-        nonlocal should_exit
-        retry_policy.mark_offline()
-        if retry_policy.should_stop_after_timeout():
-            logger.warning(reconnect_stop_message())
-            return False
+    def should_stop():
+        return interrupted or retry.should_stop_after_timeout()
 
-        delay = OFFLINE_RETRY_INTERVAL_SECONDS
-        if retry_policy.has_connected:
-            elapsed = int(retry_policy.offline_elapsed())
-            remaining = int(retry_policy.offline_remaining())
-            logger.info(
-                "Stream offline/disconnected for %ss after %s. Retrying in %ss; "
-                "stopping in %ss if still offline. (attempt %s)",
-                elapsed,
-                reason,
-                delay,
-                remaining,
-                reconnect_attempts,
-            )
-        else:
-            logger.info(
-                "Channel appears offline/unavailable after %s. Retrying every %s seconds "
-                "until it goes online. (attempt %s)",
-                reason,
-                delay,
-                reconnect_attempts,
-            )
-
-        try:
-            waited = wait_for_retry_delay(
-                delay,
-                should_cancel=lambda: should_exit,
-                should_stop=retry_policy.should_stop_after_timeout,
-            )
-        except KeyboardInterrupt:
-            should_exit = True
-            return False
-        if retry_policy.should_stop_after_timeout():
-            logger.warning(reconnect_stop_message())
-            return False
-        return waited and not should_exit
-    
-    while not should_exit:
-        ffmpeg_process = None
-        streamlink_process = None
-        
-        try:
-            logger.info("Opening stream...")
-            ffmpeg_process, streamlink_process = open_stream(url, direct_url, preferred_quality, low_latency)
-            
-            # Register processes with process manager
-            if ffmpeg_process:
-                process_manager.register_process(ffmpeg_process)
-            if streamlink_process:
-                process_manager.register_process(streamlink_process)
-            
+    previous = None
+    if threading.current_thread() is threading.main_thread():
+        previous = signal.signal(signal.SIGINT, interrupt)
+    try:
+        setup_logging(level=log_level, auto_save_config=config)
+        if not url or not 1 <= interval <= 30 or history_buffer_size < 0:
+            raise ValueError("Check the URL, interval (1–30 seconds) and non-negative history size.")
+        if not shutil.which("ffmpeg"):
+            raise PermanentStreamError("FFmpeg was not found. Install it and add it to PATH.")
+        recording = is_recording(url, direct_url)
+        if save_transcripts:
+            saved = create_auto_save_manager(config)
+            saved.start_new_session()
+        if not faster_whisper_args and not is_openai_whisper_available() and is_faster_whisper_available():
+            faster_whisper_args = build_faster_whisper_args(model)
+        model_obj, vad_obj = setup_models(model, faster_whisper_args, use_vad)
+        if faster_whisper_args and language and language not in model_obj.supported_languages:
+            raise ValueError("This model does not support the selected language. Use a supported language code.")
+        processing_config = {
+            "interval": interval, "history_buffer_size": history_buffer_size, "language": language,
+            "lock_language": lock_language, "decode_options": decode_options, "recording": recording,
+        }
+        while not should_stop():
+            source = None
             try:
-                # Handle audio stream processing
-                handle_audio_stream(
-                    ffmpeg_process, model_obj, vad_obj, processing_config, faster_whisper_args,
-                    auto_save_manager, on_audio=audio_received,
-                    should_stop=lambda: should_exit or retry_policy.should_stop_after_timeout(),
+                logger.info("Opening stream...")
+                process, source = open_stream(url, direct_url, preferred_quality, low_latency)
+                manager.register_process(process)
+                received = handle_audio_stream(
+                    process, model_obj, vad_obj, processing_config, faster_whisper_args,
+                    saved, on_audio=audio_received, should_stop=should_stop,
                 )
-                logger.info("Stream ended")
-                
+                if received is False:
+                    raise StreamUnavailableError("No audio received")
+                if recording:
+                    source.check_recording()
+                logger.info("Recording finished" if recording else "Stream ended")
+            except (StreamUnavailableError, ConnectionError, TimeoutError) as exc:
+                if recording or not auto_reconnect:
+                    raise
+                logger.warning("Connection interrupted: %s", exc)
             finally:
-                # Cleanup current connection using process manager
-                process_manager.cleanup_all(force_termination=True)
+                cleaning_up = True
+                try:
+                    manager.cleanup_all()
+                finally:
+                    if source is not None:
+                        source.close()
+                cleaning_up = False
 
-            if not auto_reconnect or should_exit:
+            if recording or not auto_reconnect or interrupted:
                 break
-
-            reconnect_attempts += 1
-            if not wait_before_reconnect("stream ended"):
+            attempts += 1
+            retry.mark_offline()
+            if retry.has_connected:
+                logger.info("Offline. Retry in %ss, %ss left before stopping (attempt %s).",
+                            OFFLINE_RETRY_INTERVAL_SECONDS, int(retry.offline_remaining()), attempts)
+            else:
+                logger.info("Waiting for the channel. Retrying every %ss (attempt %s).",
+                            OFFLINE_RETRY_INTERVAL_SECONDS, attempts)
+            if not wait_for_retry_delay(OFFLINE_RETRY_INTERVAL_SECONDS, lambda: interrupted,
+                                        should_stop=retry.should_stop_after_timeout):
                 break
-                
-        except StreamUnavailableError as e:
-            logger.warning(str(e))
-            
-            # Register processes with process manager for cleanup
-            if ffmpeg_process:
-                process_manager.register_process(ffmpeg_process)
-            if streamlink_process:
-                process_manager.register_process(streamlink_process)
-                
-            # Cleanup processes
-            process_manager.cleanup_all(force_termination=True)
-            
-            if not auto_reconnect or should_exit:
-                break
-
-            reconnect_attempts += 1
-            if not wait_before_reconnect("no playable streams"):
-                break
-        except ffmpeg.Error as e:
-            logger.error(f"FFmpeg error: {e.stderr.decode() if e.stderr else str(e)}")
-
-            # Register processes with process manager for cleanup
-            if ffmpeg_process:
-                process_manager.register_process(ffmpeg_process)
-            if streamlink_process:
-                process_manager.register_process(streamlink_process)
-
-            # Cleanup processes
-            process_manager.cleanup_all(force_termination=True)
-
-            if not auto_reconnect or should_exit:
-                break
-
-            reconnect_attempts += 1
-            if not wait_before_reconnect("FFmpeg error"):
-                break
-        except (ConnectionError, TimeoutError) as e:
-            logger.error(f"Network connection error: {str(e)}")
-            
-            # Register processes with process manager for cleanup
-            if ffmpeg_process:
-                process_manager.register_process(ffmpeg_process)
-            if streamlink_process:
-                process_manager.register_process(streamlink_process)
-                
-            # Cleanup processes
-            process_manager.cleanup_all(force_termination=True)
-            
-            if not auto_reconnect or should_exit:
-                break
-                
-            reconnect_attempts += 1
-            if not wait_before_reconnect("network error"):
-                break
-        except subprocess.CalledProcessError as e:
-            logger.error(f"Subprocess error (exit code {e.returncode}): {str(e)}")
-            
-            # Register processes with process manager for cleanup
-            if ffmpeg_process:
-                process_manager.register_process(ffmpeg_process)
-            if streamlink_process:
-                process_manager.register_process(streamlink_process)
-                
-            # Cleanup processes
-            process_manager.cleanup_all(force_termination=True)
-            
-            if not auto_reconnect or should_exit:
-                break
-                
-            reconnect_attempts += 1
-            if not wait_before_reconnect("subprocess error"):
-                break
-        except (FileNotFoundError, PermissionError) as e:
-            logger.error(f"File system error: {str(e)}")
-            
-            # Register processes with process manager for cleanup
-            if ffmpeg_process:
-                process_manager.register_process(ffmpeg_process)
-            if streamlink_process:
-                process_manager.register_process(streamlink_process)
-                
-            # Cleanup processes
-            process_manager.cleanup_all(force_termination=True)
-            
-            if not auto_reconnect or should_exit:
-                break
-                
-            reconnect_attempts += 1
-            if not wait_before_reconnect("file system error"):
-                break
-        except Exception as e:
-            logger.error(f"Unexpected connection error: {str(e)}", exc_info=True)
-            
-            # Register processes with process manager for cleanup
-            if ffmpeg_process:
-                process_manager.register_process(ffmpeg_process)
-            if streamlink_process:
-                process_manager.register_process(streamlink_process)
-                
-            # Cleanup processes
-            process_manager.cleanup_all(force_termination=True)
-            
-            if not auto_reconnect or should_exit:
-                break
-                
-            reconnect_attempts += 1
-            if not wait_before_reconnect("unexpected error"):
-                break
-    
-    # Final cleanup
-    process_manager.cleanup_all(force_termination=True)
-    
-    # Finalize auto-save session
-    if auto_save_manager:
+        if retry.should_stop_after_timeout():
+            logger.warning("No audio for %s seconds after connecting. Stopping.", POST_CONNECT_OFFLINE_TIMEOUT_SECONDS)
+    except KeyboardInterrupt:
+        interrupted = True
+        logger.info("Interrupted. Closing the session.")
+    except Exception as exc:
+        logger.error("Session stopped: %s", exc)
+        failed = True
+    finally:
+        cleaning_up = True
         try:
-            saved_file = auto_save_manager.finalize_session()
-            if saved_file:
-                logger.info(f"Transcript saved to: {saved_file}")
-        except (FileNotFoundError, PermissionError) as e:
-            logger.warning(f"Could not finalize auto-save session - file system error: {e}")
-        except OSError as e:
-            logger.warning(f"Could not finalize auto-save session - disk error: {e}")
-        except Exception as e:
-            logger.warning(f"Could not finalize auto-save session - unexpected error: {e}")
+            if saved is not None:
+                try:
+                    saved_file = saved.finalize_session()
+                    if saved_file:
+                        logger.info("Transcript saved to: %s", saved_file)
+                except Exception as exc:
+                    logger.error("Could not finalize the transcript: %s", exc)
+                    failed = True
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGINT, previous)
+            close_session_logging()
+            logging.getLogger().setLevel(previous_log_level)
+    return 1 if failed else 0
 
 
 def cli():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Parameters for translator.py")
     parser.add_argument('URL', type=str, help='Stream website and channel name, e.g. twitch.tv/forsen')
     parser.add_argument('--model', type=str,
@@ -749,7 +578,17 @@ def cli():
                         help='Minimum log level to save (default: INFO).')
 
     args = parser.parse_args().__dict__
-    url = args.pop("URL")
+    url = args.pop("URL").strip()
+    if not url:
+        parser.error("Provide a stream URL or a direct media path.")
+    if not 1 <= args["interval"] <= 30:
+        parser.error("--interval must be between 1 and 30 seconds")
+    if args["history_buffer_size"] < 0 or args["beam_size"] < 0 or args["best_of"] < 1:
+        parser.error("History size and beam size must be non-negative. --best_of must be positive.")
+    language = args["language"].strip().lower()
+    aliases = {"english": "en", "japanese": "ja", "french": "fr", "spanish": "es", "german": "de",
+               "chinese": "zh", "italian": "it", "korean": "ko", "russian": "ru", "portuguese": "pt"}
+    args["language"] = aliases.get(language, language)
     args["use_vad"] = not args.pop("disable_vad")
     args["low_latency"] = not args.pop("disable_low_latency")
     use_faster_whisper = args.pop("use_faster_whisper")
@@ -776,26 +615,22 @@ def cli():
         if args.pop(legacy):
             print(f"--{legacy} is ignored: reconnection uses a fixed 10 s retry policy.")
 
-    if args['model'].endswith('.en'):
-        if args['model'] == 'large.en':
-            print("English model does not have large model, please choose from {tiny.en, small.en, medium.en}")
-            sys.exit(0)
-        if args['language'] != 'English' and args['language'] != 'en':
-            if args['language'] == 'auto':
-                print("Using .en model, setting language from auto to English")
-                args['language'] = 'en'
-            else:
-                print("English model cannot be used to detect non english language, please choose a non .en model")
-                sys.exit(0)
-
-    if args['language'] == 'auto':
-        args['language'] = None
+    if args["model"].endswith(".en"):
+        if args["language"] not in ("auto", "en"):
+            parser.error("English-only models require --language en or auto")
+        args["language"] = "en"
+    if args["language"] == "auto":
+        args["language"] = None
+    elif (use_faster_whisper or auto_faster_whisper) and not (
+        2 <= len(args["language"]) <= 3 and args["language"].isalpha()
+    ):
+        parser.error("Use an ISO language code such as en or ja, or --language auto.")
 
     if args['beam_size'] == 0:
         args['beam_size'] = None
 
-    main(url, faster_whisper_args=faster_whisper_args if (use_faster_whisper or auto_faster_whisper) else None, **args)
+    return main(url, faster_whisper_args=faster_whisper_args if (use_faster_whisper or auto_faster_whisper) else None, **args)
 
 
 if __name__ == '__main__':
-    cli()
+    sys.exit(cli())

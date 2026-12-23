@@ -4,6 +4,7 @@ Provides structured logging with appropriate levels and formatters.
 """
 
 import logging
+from datetime import datetime
 import sys
 from pathlib import Path
 
@@ -22,7 +23,7 @@ def setup_logging(level=logging.INFO, log_file=None, console_output=True, auto_s
         tuple: (logging.Logger, str or None) - Configured root logger and log file path
     """
     # Setup auto-save log file if configured
-    if auto_save_config is not None:
+    if auto_save_config is not None and auto_save_config.save_logs:
         try:
             from .auto_save import setup_session_logging
             auto_log_file = setup_session_logging(auto_save_config)
@@ -41,14 +42,15 @@ def setup_logging(level=logging.INFO, log_file=None, console_output=True, auto_s
     root_logger = logging.getLogger()
     root_logger.setLevel(level)
     
-    # Clear existing handlers to avoid duplicates
-    root_logger.handlers.clear()
+    # Only replace handlers owned by this app. Other handlers may belong to an embedding client.
+    close_session_logging()
     
     # Add console handler if requested
     if console_output:
         console_handler = logging.StreamHandler(sys.stdout)
         console_handler.setFormatter(formatter)
         console_handler.setLevel(level)
+        console_handler.stream_whisperer = True
         root_logger.addHandler(console_handler)
     
     # Add file handler if log_file specified
@@ -56,9 +58,10 @@ def setup_logging(level=logging.INFO, log_file=None, console_output=True, auto_s
         file_path = Path(log_file)
         file_path.parent.mkdir(parents=True, exist_ok=True)
         
-        file_handler = logging.FileHandler(file_path)
+        file_handler = logging.FileHandler(file_path, encoding='utf-8')
         file_handler.setFormatter(formatter)
         file_handler.setLevel(level)
+        file_handler.stream_whisperer = True
         root_logger.addHandler(file_handler)
         
         # Log initialization message
@@ -66,6 +69,31 @@ def setup_logging(level=logging.INFO, log_file=None, console_output=True, auto_s
         logger.info(f"🗂️  Log file initialized: {log_file}")
     
     return root_logger, log_file
+
+
+def close_session_logging():
+    root = logging.getLogger()
+    for handler in root.handlers[:]:
+        if getattr(handler, "stream_whisperer", False):
+            root.removeHandler(handler)
+            handler.close()
+
+
+class SessionLog:
+    """Worker-local event log. Only pass known events, never captions, URLs or credentials."""
+
+    def __init__(self, config):
+        from .auto_save import setup_session_logging
+        self.level = logging.getLevelName(config.log_level)
+        self.handle = open(setup_session_logging(config), "x", encoding="utf-8")
+
+    def write(self, level, event):
+        if level >= self.level:
+            self.handle.write(f"{datetime.now():%H:%M:%S} - {logging.getLevelName(level)} - {event}\n")
+            self.handle.flush()
+
+    def close(self):
+        self.handle.close()
 
 
 def get_logger(name):

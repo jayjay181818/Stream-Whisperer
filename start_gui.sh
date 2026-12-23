@@ -48,16 +48,12 @@ else
     echo "✅ PySide6 found"
 fi
 
-# Quick PyTorch check
-python -c "import torch" 2>/dev/null
-if [ $? -ne 0 ]; then
+# Verify installation without loading PyTorch or initialising CUDA.
+if ! python -c "from importlib.metadata import version; print('PyTorch', version('torch'))" 2>/dev/null; then
     echo "❌ PyTorch not found in this environment."
     echo "   Run: python install_gui.py"
     echo "   Then re-run this launcher."
     exit 1
-else
-    PYTORCH_INFO=$(python -c "import torch; print(f'✅ PyTorch {torch.__version__} | CUDA available: {torch.cuda.is_available()}')")
-    echo "$PYTORCH_INFO"
 fi
 
 # Check if GUI script exists
@@ -109,3 +105,4 @@ fi
 
 echo "=================================="
 echo "🏁 Stream Whisperer GUI session ended"
+exit "$EXIT_CODE"

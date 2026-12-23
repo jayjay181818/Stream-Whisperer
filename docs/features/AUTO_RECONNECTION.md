@@ -10,9 +10,18 @@ between reconnections.
 |-----------|-----------|
 | Channel offline when you start | Retry every 10 seconds until it goes live (no limit) |
 | Stream drops after it was connected | Retry every 10 seconds; stop if it stays offline for 120 seconds |
-| Stream comes back | The 120-second timer resets |
+| Audio resumes | The 120-second timer resets when FFmpeg delivers decoded samples |
+| Missing FFmpeg, invalid settings, unsupported address or failed model load | End the session with an error |
+| Local file, recognised direct media URL, Twitch video or clip | Process once and stop at the end |
 
-Retries are cancelled promptly when you press Stop.
+Starting FFmpeg by itself never counts as a successful connection. A temporary connection failure
+is shown in the status area without a modal dialog. One transcript session and one model are
+kept across reconnects. Each attempt releases its own FFmpeg process and Streamlink reader.
+
+**Stop** cancels a retry delay promptly. If a library call is already running, the app waits for
+it to return before finalising the transcript. The window remains responsive. The offline
+deadline is checked between attempts and while waiting for the first audio of a retry.
+A blocking network request can take the elapsed time past the deadline.
 
 ## GUI
 
@@ -22,9 +31,14 @@ In **Settings → Auto-Reconnection**:
 - **Force Reconnect**: drop the current connection and reconnect immediately (skipping the
   10-second wait), or start a new session if auto-reconnection already gave up.
 
-Status messages show how long the stream has been offline and when the app will stop trying.
+Status messages show the retry count and time remaining. **Force Reconnect** skips a pending
+wait. **Connect** stays disabled until the worker finishes. If a final write fails during Close,
+the app keeps the captions available for manual export.
 
 ## CLI
+
+Ctrl+C interrupts playback or a retry and runs session cleanup. The CLI returns a non-zero
+exit status on invalid arguments, terminal setup errors or an unsuccessful final save.
 
 ```bash
 # Auto-reconnection is on by default

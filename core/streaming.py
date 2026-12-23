@@ -51,7 +51,7 @@ class StreamingTranscriber:
         self.audio = np.zeros(0, dtype=np.float32)
         self.offset = 0.0                   # stream time of self.audio[0]
         self.hypothesis: List[Word] = []    # latest pass, not yet confirmed
-        self.committed: List[Word] = []     # confirmed words, oldest first
+        self.committed: List[Word] = []     # recent captions needed for overlap and conditioning
         self.detected_language = ""
         self.last_confidence = -1.0
 
@@ -88,6 +88,7 @@ class StreamingTranscriber:
             # Passes keep disagreeing (e.g. music): commit what we have rather than grow forever
             return agreed + self.flush()
         self._trim()
+        self._prune_history()
         return agreed
 
     def flush(self, keep_seconds: float = 0.0) -> List[Word]:
@@ -104,16 +105,30 @@ class StreamingTranscriber:
         keep = min(len(self.audio), int(keep_seconds * SAMPLE_RATE))
         self.offset += (len(self.audio) - keep) / SAMPLE_RATE
         self.audio = self.audio[len(self.audio) - keep:] if keep else np.zeros(0, dtype=np.float32)
+        self._prune_history()
         return pending
 
     def tail(self, seconds: float) -> np.ndarray:
         """The most recent `seconds` of buffered audio."""
         return self.audio[-int(seconds * SAMPLE_RATE):]
 
+    def _prune_history(self):
+        """Retain buffered words, enough preceding text for the prompt and the overlap tail."""
+        if len(self.committed) <= 5:
+            return
+        chars = 0
+        for index in range(len(self.committed) - 1, -1, -1):
+            word = self.committed[index]
+            if word.end <= self.offset + 0.01:
+                chars += len(word.text)
+            if chars >= self.prompt_chars:
+                del self.committed[:min(index, len(self.committed) - 5)]
+                break
+
     def _prompt(self) -> Optional[str]:
         # Text already scrolled out of the buffer conditions the next pass
         text = "".join(w.text for w in self.committed if w.end <= self.offset + 0.01)
-        return text[-self.prompt_chars:].strip() or None
+        return (text[-self.prompt_chars:].strip() or None) if self.prompt_chars > 0 else None
 
     def _transcribe(self) -> List[Word]:
         segments, info = self.model.transcribe(

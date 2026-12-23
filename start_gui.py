@@ -85,21 +85,18 @@ def check_dependencies(python_exe):
         else:
             print("✅ PySide6 found")
         
-        # Quick PyTorch check
-        torch_check = subprocess.run([str(python_exe), "-c", "import torch"],
-                                     capture_output=True, text=True)
+        # Check metadata without loading PyTorch or initialising the GPU driver.
+        torch_check = subprocess.run(
+            [str(python_exe), "-c", "from importlib.metadata import version; print('PyTorch', version('torch'))"],
+            capture_output=True, text=True,
+        )
         if torch_check.returncode != 0:
             print("❌ PyTorch not found in this environment.")
             print("   Run: python install_gui.py")
             print("   Then re-run this launcher.")
             return False
-        else:
-            torch_info = subprocess.run(
-                [str(python_exe), "-c",
-                 "import torch; print(f'✅ PyTorch {torch.__version__} | CUDA available: {torch.cuda.is_available()}')"],
-                capture_output=True, text=True)
-            print(torch_info.stdout.strip())
-        
+        print(torch_check.stdout.strip())
+
         return True
         
     except Exception as e:
@@ -175,6 +172,8 @@ def launch_gui(python_exe):
 
 def main():
     """Main entry point"""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     print_header()
     
     try:

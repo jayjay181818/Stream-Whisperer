@@ -1,201 +1,95 @@
 #!/usr/bin/env python3
-"""
-Debug script to check device detection in GUI context
-"""
+"""Report the real GUI device list and test native accelerators outside Qt."""
 
+from pathlib import Path
+import subprocess
 import sys
-import os
 
-def check_cuda_in_gui_context():
-    """Check CUDA availability in the same context as the GUI"""
-    print("🔍 Debugging Device Detection in GUI Context")
-    print("=" * 50)
-    
-    print(f"Python executable: {sys.executable}")
-    print(f"Python version: {sys.version}")
-    print(f"Working directory: {os.getcwd()}")
-    print(f"Python path: {sys.path[:3]}...")  # First 3 entries
-    
-    print("\n📦 Import Testing:")
-    
-    # Test PyTorch import
+
+def test_torch(allow_cuda):
+    """Run only in the diagnostic child so a native failure stays isolated."""
+    import torch
+
+    print(f"PyTorch {torch.__version__}")
+    print(f"CPU tensor creation: {torch.ones(1).item() == 1}")
+    if allow_cuda:
+        available = torch.cuda.is_available()
+        print(f"PyTorch CUDA available: {available}")
+        if available:
+            print(f"CUDA {torch.version.cuda}, {torch.cuda.device_count()} device(s)")
+            print(f"Device: {torch.cuda.get_device_name(0)}")
+            print(f"CUDA tensor creation: {torch.ones(1, device='cuda').item() == 1}")
+    else:
+        print("Skipping CUDA tensor test because the driver check failed or found no device.")
+    mps = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+    print(f"Apple MPS available: {mps}")
+    if mps:
+        print(f"MPS tensor creation: {torch.ones(1, device='mps').item() == 1}")
+
+
+def check_accelerators():
+    from core.utils import _probe_cuda_driver
+
+    allow_cuda = True
+    if sys.platform == "win32":
+        count = _probe_cuda_driver()
+        print("Windows CUDA driver check failed. Sessions will use CPU while this persists."
+              if count is None else f"CUDA devices reported by the driver: {count}")
+        allow_cuda = bool(count)
     try:
-        import torch
-        print("✅ PyTorch import: SUCCESS")
-        print(f"   Version: {torch.__version__}")
-        print(f"   Location: {torch.__file__}")
-        
-        # Test CUDA
-        print("\n🔥 CUDA Testing:")
-        print(f"   CUDA available: {torch.cuda.is_available()}")
-        
-        if torch.cuda.is_available():
-            print(f"   CUDA version: {torch.version.cuda}")
-            print(f"   Device count: {torch.cuda.device_count()}")
-            print(f"   Device name: {torch.cuda.get_device_name(0)}")
-            print(f"   Current device: {torch.cuda.current_device()}")
-            
-            # Test device creation
-            try:
-                test_tensor = torch.tensor([1.0]).cuda()
-                print("✅ CUDA tensor creation: SUCCESS")
-            except Exception as e:
-                print(f"❌ CUDA tensor creation failed: {e}")
-        else:
-            print("❌ CUDA not available")
-            
-        # Test MPS on macOS
-        if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
-            print("\n🔥 MPS Testing:")
-            print("   MPS available: True")
-            print(f"   MPS built: {torch.backends.mps.is_built()}")
-            
-            try:
-                test_tensor = torch.tensor([1.0]).to('mps')
-                print("✅ MPS tensor creation: SUCCESS")
-            except Exception as e:
-                print(f"❌ MPS tensor creation failed: {e}")
-        else:
-            print("\n🔥 MPS Testing:")
-            print("   MPS available: False")
-            
-    except ImportError as e:
-        print(f"❌ PyTorch import failed: {e}")
+        result = subprocess.run(
+            [sys.executable, "-u", "-X", "utf8", str(Path(__file__).resolve()),
+             "--torch" if allow_cuda else "--torch-no-cuda"],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"PyTorch diagnostic could not finish: {exc}")
         return False
-    except Exception as e:
-        print(f"❌ PyTorch error: {e}")
+    print(result.stdout, end="")
+    if result.returncode:
+        print(f"PyTorch diagnostic process exited with status {result.returncode:#x}.")
+        if result.stderr.strip():
+            print(result.stderr.strip().splitlines()[-1])
         return False
-    
-    # Test PySide6 import
-    print("\n🖥️ GUI Framework Testing:")
-    try:
-        from PySide6.QtWidgets import QApplication
-        print("✅ PySide6 import: SUCCESS")
-    except ImportError as e:
-        print(f"❌ PySide6 import failed: {e}")
-    
     return True
 
-def simulate_gui_device_detection():
-    """Simulate the exact device detection logic from main_window.py"""
-    print("\n🎯 Simulating GUI Device Detection Logic:")
-    print("=" * 50)
-    
-    # This is the exact code from main_window.py lines 537-550
-    device_options = []
-    tooltip_message = ""
-    
-    try:
-        import torch
-        print("✅ Torch import successful in simulation")
-        
-        if torch.cuda.is_available():
-            device_options = ["auto", "cuda", "cpu"]
-            default_device = "auto"
-            tooltip_message = "CUDA GPU detected - 'auto' will use GPU when available"
-            print(f"✅ CUDA detected - options: {device_options}")
-            print(f"   Default: {default_device}")
-            print(f"   Tooltip: {tooltip_message}")
-        elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
-            device_options = ["auto", "mps", "cpu"]
-            default_device = "auto"
-            tooltip_message = "Apple Metal Performance Shaders (MPS) detected - 'auto' will use MPS when available"
-            print(f"✅ MPS detected - options: {device_options}")
-            print(f"   Default: {default_device}")
-            print(f"   Tooltip: {tooltip_message}")
-        else:
-            device_options = ["cpu"]
-            default_device = "cpu"
-            tooltip_message = "No GPU acceleration detected - using CPU only"
-            print(f"❌ No GPU detected - options: {device_options}")
-            print(f"   Default: {default_device}")
-            print(f"   Tooltip: {tooltip_message}")
-            
-    except ImportError:
-        device_options = ["cpu"]
-        default_device = "cpu"
-        tooltip_message = "PyTorch not detected - using CPU only"
-        print(f"❌ PyTorch import failed - options: {device_options}")
-        print(f"   Default: {default_device}")
-        print(f"   Tooltip: {tooltip_message}")
-    
-    return device_options, default_device, tooltip_message
 
 def test_gui_initialization():
-    """Test actual GUI initialization with device detection"""
-    print("\n🖥️ Testing GUI Initialization:")
-    print("=" * 50)
-    
+    """Use the actual panel with disposable settings, without starting the audio worker."""
     try:
-        # Minimal GUI test without full window
-        from PySide6.QtWidgets import QApplication, QComboBox
-        
-        # Create minimal app (don't show window)
-        app = QApplication.instance()
-        if app is None:
-            app = QApplication([])
-        
-        # Test device combo creation
-        device_combo = QComboBox()
-        
-        # Apply the same logic as main_window.py
+        from gui_test_support import temporary_settings
+        from PySide6.QtWidgets import QApplication
+        from gui.main_window import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        window = MainWindow(settings=temporary_settings())
         try:
-            import torch
-            if torch.cuda.is_available():
-                device_combo.addItems(["auto", "cuda", "cpu"])
-                device_combo.setCurrentText("auto")
-                print("✅ GUI device combo populated with CUDA options")
-                print(f"   Items: {[device_combo.itemText(i) for i in range(device_combo.count())]}")
-                print(f"   Current: {device_combo.currentText()}")
-            else:
-                device_combo.addItems(["cpu"])
-                device_combo.setCurrentText("cpu")
-                print("❌ GUI device combo populated with CPU only")
-                print(f"   Items: {[device_combo.itemText(i) for i in range(device_combo.count())]}")
-        except ImportError:
-            device_combo.addItems(["cpu"])
-            device_combo.setCurrentText("cpu")
-            print("❌ GUI device combo - PyTorch import failed")
-        
-        # Don't exec the app, just test creation
-        app.quit()
-        return True
-        
-    except Exception as e:
-        print(f"❌ GUI test failed: {e}")
+            combo = window.device_combo
+            options = [combo.itemText(i) for i in range(combo.count())]
+            print(f"GUI device options: {options}")
+            print(f"Default selection: {combo.currentText()}")
+            return "cpu" in options
+        finally:
+            window.close()
+            app.processEvents()
+    except Exception as exc:
+        print(f"GUI diagnostic failed: {exc}")
         return False
 
+
 def main():
-    """Run all diagnostic tests"""
-    print("🚀 Stream Whisperer - Device Detection Debug")
-    print("=" * 60)
-    
-    # Test 1: Basic CUDA detection
-    cuda_works = check_cuda_in_gui_context()
-    
-    # Test 2: Simulate GUI logic
-    device_options, default_device, tooltip = simulate_gui_device_detection()
-    
-    # Test 3: Test actual GUI
-    gui_works = test_gui_initialization()
-    
-    # Summary
-    print("\n📋 Debug Summary:")
-    print("=" * 50)
-    print(f"PyTorch + CUDA working: {'✅' if cuda_works else '❌'}")
-    print(f"Expected device options: {device_options}")
-    print(f"Expected default: {default_device}")
-    print(f"GUI test passed: {'✅' if gui_works else '❌'}")
-    
-    if cuda_works and device_options == ["cpu"]:
-        print("\n🔧 ISSUE IDENTIFIED:")
-        print("   PyTorch + CUDA work fine, but GUI logic isn't detecting them properly")
-        print("   This suggests an environment or import timing issue in the GUI")
-    elif cuda_works and "cuda" in device_options:
-        print("\n✅ DETECTION SHOULD WORK:")
-        print("   All components are working - the issue may be in GUI state or refresh")
-    
-    return 0
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if sys.argv[1:] in (["--torch"], ["--torch-no-cuda"]):
+        test_torch(sys.argv[1] == "--torch")
+        return 0
+    print(f"Stream Whisperer device checks on Python {sys.version.split()[0]}")
+    torch_ok = check_accelerators()
+    gui_ok = test_gui_initialization()
+    print("The GUI lists installed hardware. Each session checks whether it can use CUDA.")
+    return 0 if torch_ok and gui_ok else 1
+
 
 if __name__ == "__main__":
     sys.exit(main())
