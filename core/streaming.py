@@ -143,11 +143,14 @@ class StreamingTranscriber:
         committed_end = self.committed[-1].end if self.committed else -1.0
         # Word boundaries jitter between passes; judge by each word's midpoint
         words = [w for w in words if (w.start + w.end) / 2 > committed_end]
-        # Timestamps shift slightly between passes: drop a repeated committed tail (up to 5 words)
+        # A repeated phrase after a pause is new speech. Only deduplicate a
+        # matching committed tail whose timestamps overlap within normal jitter.
+        if not words or words[0].start >= committed_end:
+            return words
         tail = [_norm(w.text) for w in self.committed[-5:]]
         head = [_norm(w.text) for w in words[:5]]
         for n in range(min(len(tail), len(head)), 0, -1):
-            if tail[-n:] == head[:n]:
+            if tail[-n:] == head[:n] and words[n - 1].end <= committed_end + 0.25:
                 return words[n:]
         return words
 

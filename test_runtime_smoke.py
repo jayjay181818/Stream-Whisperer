@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 
+from gui_test_support import temporary_settings
 from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -28,7 +29,7 @@ def test_cli_faster_whisper_config():
 def test_html_escaping(app):
     from gui.main_window import MainWindow
 
-    window = MainWindow()
+    window = MainWindow(settings=temporary_settings())
     window.non_english_color_combo.setCurrentText("green")
     rendered = window.get_colored_text("<b>alert</b>", "es")
     window.close()
@@ -81,7 +82,7 @@ def test_dual_processing_follows_display_mode(app):
     from types import SimpleNamespace
     from gui.main_window import MainWindow
 
-    window = MainWindow()
+    window = MainWindow(settings=temporary_settings())
     try:
         window.dual_processing_check.setChecked(True)
         window.language_display_combo.setCurrentText("Translated Only")
@@ -105,7 +106,7 @@ def test_dual_processing_follows_display_mode(app):
 def test_transcript_filters(app):
     from gui.main_window import MainWindow
 
-    window = MainWindow()
+    window = MainWindow(settings=temporary_settings())
     try:
         # The overlay window is only built when first detached
         assert window._detached_window is None
@@ -237,7 +238,7 @@ def test_force_reconnect(app):
     assert worker._reconnect_requested and stopped
 
     # After auto-reconnection gave up (no running worker), the button starts a new session
-    window = MainWindow()
+    window = MainWindow(settings=temporary_settings())
     try:
         started = []
         window.start_transcription = lambda: started.append(True)

@@ -61,6 +61,15 @@ class PcmReader:
                 self._eof = True
                 self._cond.notify_all()
 
+    def wait_for_audio(self, should_stop=None):
+        """Wait for real PCM. Spawning ffmpeg alone is not a successful connection."""
+        with self._cond:
+            while len(self._buffer) < BYTES_PER_SAMPLE:
+                if self._eof or (should_stop and should_stop()):
+                    return False
+                self._cond.wait(0.1)
+            return not (should_stop and should_stop())
+
     @property
     def buffered_seconds(self) -> float:
         with self._cond:
@@ -85,14 +94,14 @@ class PcmReader:
         """
         with self._cond:
             while True:
+                if should_stop and should_stop():
+                    return None
                 available = len(self._buffer) // BYTES_PER_SAMPLE
                 if available >= min_samples:
                     break
                 if self._eof:
                     if available >= min_tail_samples:
                         break
-                    return None
-                if should_stop and should_stop():
                     return None
                 self._cond.wait(0.1)
 

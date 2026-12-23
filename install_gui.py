@@ -11,8 +11,8 @@ from typing import Optional
 
 def check_python_version():
     """Check if Python version is compatible"""
-    if sys.version_info < (3, 8):
-        print("❌ Python 3.8 or higher required")
+    if sys.version_info < (3, 10):
+        print("❌ Python 3.10 or higher required")
         print(f"Current version: {sys.version}")
         return False
     print(f"✓ Python {sys.version_info.major}.{sys.version_info.minor} is compatible")

@@ -7,8 +7,10 @@ resolving it through the Python API and then again by launching the streamlink C
 """
 
 import logging
+import re
 import subprocess
 import threading
+from urllib.parse import quote, urlsplit
 
 import ffmpeg
 
@@ -20,6 +22,65 @@ QUALITY_FALLBACKS = ('audio_only', 'audio_mp4a', 'audio_opus', 'best')
 # Streamlink logs ad skipping and playlist reloads at info/warning level; keep the
 # console as quiet as the CLI subprocess (whose stderr was discarded) used to be.
 logging.getLogger('streamlink').setLevel(logging.ERROR)
+
+
+def is_twitch_url(url):
+    """Match Twitch domains, including scheme-less channel and clip URLs."""
+    parsed = urlsplit(url if "://" in url else "https://" + url)
+    host = (parsed.hostname or "").rstrip(".")
+    return parsed.scheme in ("http", "https") and (host == "twitch.tv" or host.endswith(".twitch.tv"))
+
+
+def streamlink_url(url):
+    """Keep video IDs, clips, timestamps and embedded-player parameters intact."""
+    if not is_twitch_url(url):
+        return url
+    parsed = urlsplit(url if "://" in url else "https://" + url)
+    if parsed.hostname in ("twitch.tv", "www.twitch.tv", "m.twitch.tv"):
+        path = parsed.path.strip("/")
+        popout = re.fullmatch(r"popout/([\w-]+)/(?:chat|player)", path)
+        if popout:
+            return "twitch.tv/" + popout.group(1)
+        if re.fullmatch(r"[\w-]+", path):
+            return "twitch.tv/" + path
+    return url
+
+
+def build_proxy_url(scheme, host, port, username=None, password=None):
+    """Build a proxy URL for the HTTP client only. Never display this value."""
+    scheme = scheme.lower()
+    if scheme not in {"http", "https", "socks4", "socks5"}:
+        raise ValueError("Unsupported proxy type")
+    host = host.strip()
+    if not host or any(c in host for c in "/?#@\\") or any(c.isspace() for c in host):
+        raise ValueError("Enter a proxy host without a scheme, path or credentials")
+    if ":" in host:
+        from ipaddress import IPv6Address
+        try:
+            host = f"[{IPv6Address(host.strip('[]'))}]"
+        except ValueError:
+            raise ValueError("Enter the proxy port in the port field") from None
+    auth = ""
+    if username:
+        auth = f"{quote(username, safe='')}:{quote(password or '', safe='')}@"
+    return f"{scheme}://{auth}{host}:{port}"
+
+
+def _streamlink_session(proxy_url):
+    from streamlink import Streamlink
+
+    session = Streamlink()
+    if proxy_url:
+        session.set_option("http-proxy", proxy_url)
+    return session
+
+
+def check_proxy_connection(proxy_url):
+    """Use playback's HTTP transport, including its SOCKS support."""
+    session = _streamlink_session(proxy_url)
+    with session.http as http:
+        with http.get("https://httpbin.org/ip", timeout=10, stream=True, allow_redirects=False) as response:
+            return response.status_code == 200
 
 
 def _pcm_output(stream_spec):
@@ -34,6 +95,7 @@ def _pump(stream_fd, ffmpeg_process):
             if not chunk:
                 break
             ffmpeg_process.stdin.write(chunk)
+            ffmpeg_process.stdin.flush()
     except (BrokenPipeError, OSError, ValueError):
         pass
     finally:
@@ -90,19 +152,15 @@ def open_stream_audio(url, preferred_quality='audio_only', *, direct_url=False,
         args = ffmpeg.compile(_pcm_output(ffmpeg.input(url, loglevel="panic")))
         return StreamAudio(popen(args, stdout=subprocess.PIPE))
 
-    from streamlink import Streamlink
     from streamlink.options import Options
 
-    session = Streamlink()
-    if proxy_url:
-        session.set_option('http-proxy', proxy_url)
-
+    session = _streamlink_session(proxy_url)
     plugin_options = {'low-latency': bool(low_latency)}
     if twitch_token:
         plugin_options['api-header'] = [('Authorization', f'OAuth {twitch_token}')]
-    streams = session.streams(url, options=Options(plugin_options))
+    streams = session.streams(streamlink_url(url), options=Options(plugin_options))
     if not streams:
-        raise StreamUnavailableError(f"No playable streams found on this URL: {url}")
+        raise StreamUnavailableError("No playable streams found on this URL")
 
     quality = next(
         (q for q in (preferred_quality, *QUALITY_FALLBACKS) if q in streams),

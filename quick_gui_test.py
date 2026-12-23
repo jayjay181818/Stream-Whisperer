@@ -6,6 +6,8 @@ Quick GUI test to see device detection output
 import sys
 import os
 
+from gui_test_support import temporary_settings
+
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -27,7 +29,7 @@ def test_device_detection_in_gui():
         print("Creating MainWindow instance...")
         
         # This should trigger the device detection code with debug output
-        window = MainWindow()
+        window = MainWindow(settings=temporary_settings())
         
         # Check what devices are available in the combo
         if hasattr(window, 'device_combo'):

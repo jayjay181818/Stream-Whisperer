@@ -9,9 +9,8 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QSplitter, QMessageBox, QSlider
 )
-from PySide6.QtCore import Qt, QSettings, QPropertyAnimation, QEasingCurve
+from PySide6.QtCore import Qt, QSettings, QPropertyAnimation, QEasingCurve, Signal, QObject, QThreadPool
 from PySide6.QtGui import QShortcut, QKeySequence, QColor, QTextCharFormat, QTextCursor
-import re
 import datetime
 
 from gui.style import (
@@ -19,10 +18,89 @@ from gui.style import (
     colored_line, non_english_color, tokens
 )
 from gui.panels import ConnectionBar, TranscriptPanel, SettingsPanel
+from core.stream_source import build_proxy_url, check_proxy_connection
+
+
+class _ProxyCheck(QObject):
+    finished = Signal(bool)
+
+    def __init__(self, url):
+        super().__init__()
+        self.url = url
+
+    def run(self):
+        try:
+            ok = check_proxy_connection(self.url)
+        except Exception:
+            # Do not pass library exceptions containing credentials to the UI.
+            ok = False
+        finally:
+            self.url = None
+        self.finished.emit(ok)
+
+
+def _find_matches(display, text):
+    """Qt cursor positions count UTF-16 units, including emoji in earlier captions."""
+    matches = []
+    if text:
+        doc = display.document()
+        cursor = doc.find(text)
+        while not cursor.isNull():
+            matches.append((cursor.selectionStart(), cursor.selectionEnd()))
+            cursor = doc.find(text, cursor)
+    return matches
+
+
+def _show_matches(display, matches, current):
+    # An extra selection is paint only. Never rewrite the caption's rich text.
+    formats = []
+    for color in (QColor(255, 255, 0, 180), QColor(255, 165, 0, 200)):
+        fmt = QTextCharFormat()
+        fmt.setBackground(color)
+        fmt.setForeground(QColor("black"))
+        formats.append(fmt)
+    selections = []
+    cursor = QTextCursor(display.document())
+    for i, (start, end) in enumerate(matches):
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        selection = QTextEdit.ExtraSelection()
+        selection.cursor = cursor
+        selection.format = formats[int(i == current)]
+        selections.append(selection)
+    display.setExtraSelections(selections)
+    if 0 <= current < len(selections):
+        cursor = selections[current].cursor
+        cursor.clearSelection()
+        display.setTextCursor(cursor)
+        display.ensureCursorVisible()
+
+
+def _scroll_to_bottom(display):
+    bar = display.verticalScrollBar()
+    bar.setValue(bar.maximum())
+
+
+def _at_bottom(display):
+    bar = display.verticalScrollBar()
+    return bar.maximum() - bar.value() <= 50
+
+
+def _append_caption(display, html):
+    follow = _at_bottom(display)
+    display.append(html)
+    if follow:
+        _scroll_to_bottom(display)
 
 
 class DetachableTranscriptWindow(QMainWindow):
     """Detachable transcript window with transparency control"""
+
+    closed = Signal()
+
+    def closeEvent(self, event):
+        self.closed.emit()
+        super().closeEvent(event)
     
     def __init__(self, parent=None):
         super().__init__(None)  # No parent - completely independent window
@@ -99,6 +177,7 @@ class DetachableTranscriptWindow(QMainWindow):
         # Add search animation
         self.search_animation = QPropertyAnimation(self.search_widget, b"maximumHeight")
         self.search_animation.setDuration(200)
+        self.search_animation.finished.connect(self._search_animation_finished)
         self.search_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         
         # Search state
@@ -208,44 +287,11 @@ class DetachableTranscriptWindow(QMainWindow):
         self.on_transparency_changed(current_value)
         
     def append_text(self, text):
-        """Add text to transcript display"""
-        # Always append text on a new line (all text is HTML formatted now)
-        self.transcript_display.append(text)
-        
-        # Smart auto-scroll - only scroll if user is already at bottom
-        self._smart_auto_scroll()
-    
-    def _should_auto_scroll(self):
-        """
-        Check if we should auto-scroll to bottom based on current scroll position.
-        Only auto-scroll if user is already at or near the bottom.
-        """
-        scrollbar = self.transcript_display.verticalScrollBar()
-        # Check if we're within 50 pixels of the bottom (allows for some tolerance)
-        max_value = scrollbar.maximum()
-        current_value = scrollbar.value()
-        return max_value - current_value <= 50
-    
-    def _smart_auto_scroll(self):
-        """
-        Intelligently auto-scroll to bottom only if user is already at bottom.
-        This prevents disrupting the user when they're reading earlier messages.
-        """
-        if self._should_auto_scroll():
-            cursor = self.transcript_display.textCursor()
-            cursor.movePosition(cursor.MoveOperation.End)
-            self.transcript_display.setTextCursor(cursor)
-            # Hide scroll indicator when auto-scrolling
-            if hasattr(self, 'scroll_indicator'):
-                self.scroll_indicator.setVisible(False)
-    
+        _append_caption(self.transcript_display, text)
+
     def _on_scroll_changed(self):
-        """Handle scroll position changes to show/hide scroll indicator"""
-        if hasattr(self, 'scroll_indicator'):
-            # Show indicator when user is not at bottom (auto-scroll is paused)
-            at_bottom = self._should_auto_scroll()
-            self.scroll_indicator.setVisible(not at_bottom)
-        
+        self.scroll_indicator.setVisible(not _at_bottom(self.transcript_display))
+
     def clear_text(self):
         """Clear transcript display"""
         self.transcript_display.clear()
@@ -253,58 +299,32 @@ class DetachableTranscriptWindow(QMainWindow):
     def set_transcript_text(self, text):
         """Set the complete transcript text"""
         self.transcript_display.setHtml(text)
+        if self.is_search_visible:
+            self.on_search_changed(self.search_input.text())
     
     def toggle_search(self):
-        """Toggle search bar visibility with smooth animation"""
-        if self.is_search_visible:
-            # Hide search
-            self.search_animation.setStartValue(self.search_widget.maximumHeight())
-            self.search_animation.setEndValue(0)
-            self.search_animation.finished.connect(lambda: setattr(self.search_widget, 'maximumHeight', 0))
-            self.search_toggle_btn.setChecked(False)
-            self.is_search_visible = False
+        """Animate from the current height, including when reversing mid-animation."""
+        self.search_animation.stop()
+        self.is_search_visible = not self.is_search_visible
+        self.search_toggle_btn.setChecked(self.is_search_visible)
+        self.search_animation.setStartValue(self.search_widget.maximumHeight())
+        self.search_animation.setEndValue(35 if self.is_search_visible else 0)
+        if not self.is_search_visible:
             self.clear_search_highlighting()
-        else:
-            # Show search
-            self.search_animation.setStartValue(0)
-            self.search_animation.setEndValue(35)  # Height for search bar
-            self.search_widget.setMaximumHeight(16777215)  # Remove constraint temporarily
-            self.search_toggle_btn.setChecked(True)
-            self.is_search_visible = True
-            # Focus on search input after animation
-            self.search_animation.finished.connect(lambda: self.search_input.setFocus())
-            
         self.search_animation.start()
-    
+
+    def _search_animation_finished(self):
+        if self.is_search_visible:
+            self.search_input.setFocus()
+            self.on_search_changed(self.search_input.text())
+
     def on_search_changed(self, text):
-        """Handle search text changes"""
-        if not text:
-            self.clear_search_highlighting()
-            self.search_results_label.setText("0/0")
-            return
-            
-        self.search_matches = []
-        self.current_match_index = -1
-        
-        # Search in plain text to get accurate positions
-        plain_text = self.transcript_display.toPlainText()
-        pattern = re.escape(text)
-        
-        # Find all matches (case insensitive)
-        for match in re.finditer(pattern, plain_text, re.IGNORECASE):
-            self.search_matches.append((match.start(), match.end()))
-        
-        # Update UI
-        total_matches = len(self.search_matches)
-        if total_matches > 0:
-            self.current_match_index = 0
-            self.search_results_label.setText(f"1/{total_matches}")
-            self.highlight_search_matches(text)
-            self.scroll_to_current_match()
-        else:
-            self.search_results_label.setText("0/0")
-            self.clear_search_highlighting()
-    
+        self.search_matches = _find_matches(self.transcript_display, text)
+        total = len(self.search_matches)
+        self.current_match_index = 0 if total else -1
+        self.search_results_label.setText(f"1/{total}" if total else "0/0")
+        self.scroll_to_current_match()
+
     def search_next(self):
         """Navigate to next search match"""
         if not self.search_matches:
@@ -324,72 +344,14 @@ class DetachableTranscriptWindow(QMainWindow):
         self.scroll_to_current_match()
     
     def highlight_search_matches(self, search_text):
-        """Highlight all search matches in the transcript"""
-        if not search_text:
-            return
-            
-        cursor = self.transcript_display.textCursor()
-        cursor.setPosition(0)
-        
-        # Create highlight format
-        highlight_format = QTextCharFormat()
-        highlight_format.setBackground(QColor(255, 255, 0, 180))  # Yellow highlight
-        highlight_format.setForeground(QColor(0, 0, 0))  # Black text
-        
-        current_match_format = QTextCharFormat()
-        current_match_format.setBackground(QColor(255, 165, 0, 200))  # Orange for current
-        current_match_format.setForeground(QColor(0, 0, 0))
-        
-        # Clear previous highlighting
-        self.clear_search_highlighting()
-        
-        # Apply highlighting to all matches
-        for i, (start, end) in enumerate(self.search_matches):
-            cursor.setPosition(start)
-            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-            
-            # Use different color for current match
-            if i == self.current_match_index:
-                cursor.setCharFormat(current_match_format)
-            else:
-                cursor.setCharFormat(highlight_format)
-    
+        _show_matches(self.transcript_display, self.search_matches if search_text else [],
+                      self.current_match_index)
+
     def clear_search_highlighting(self):
-        """Clear all search highlighting"""
-        cursor = self.transcript_display.textCursor()
-        cursor.select(QTextCursor.SelectionType.Document)
+        self.transcript_display.setExtraSelections([])
 
-        # Reset format to default
-        default_format = QTextCharFormat()
-        default_format.setBackground(QColor(0, 0, 0, 0))  # Transparent
-        default_format.setForeground(QColor(tokens.TRANSCRIPT_TEXT))
-        cursor.setCharFormat(default_format)
-        
-        # Move cursor to beginning
-        cursor.setPosition(0)
-        self.transcript_display.setTextCursor(cursor)
-    
     def scroll_to_current_match(self):
-        """Scroll to the current search match with smooth animation"""
-        if self.current_match_index < 0 or not self.search_matches:
-            return
-            
-        start, end = self.search_matches[self.current_match_index]
-        
-        # Move cursor to match
-        cursor = self.transcript_display.textCursor()
-        cursor.setPosition(start)
-        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-        self.transcript_display.setTextCursor(cursor)
-        
-        # Ensure the match is visible
-        self.transcript_display.ensureCursorVisible()
-        
-        # Re-apply highlighting after cursor movement
-        search_text = self.search_input.text()
-        if search_text:
-            self.highlight_search_matches(search_text)
-
+        self.highlight_search_matches(self.search_input.text())
 
 from .audio_worker import AudioWorker
 from .model_manager import ModelManager
@@ -399,11 +361,13 @@ from .export_manager import ExportManager
 class MainWindow(QMainWindow):
     """Main application window with transcript display and controls"""
 
-    def __init__(self):
+    def __init__(self, *, settings=None):
         super().__init__()
         self.audio_worker = None
+        self._loading_settings = False
+        self._proxy_check = None
         # Align with application identifiers set in gui_translator.py
-        self.settings = QSettings('StreamWhisperer', 'Stream Whisperer')
+        self.settings = settings if settings is not None else QSettings('StreamWhisperer', 'Stream Whisperer')
         self.transcript_data = []  # Store for export
         self.all_transcript_entries = []  # Store all entries including hidden ones
         self.model_manager = ModelManager()
@@ -440,6 +404,7 @@ class MainWindow(QMainWindow):
         if self._detached_window is None:
             self._detached_window = DetachableTranscriptWindow()
             self._detached_window.attach_btn.clicked.connect(self.toggle_detach_transcript)
+            self._detached_window.closed.connect(self._on_overlay_closed)
             transparency = self.settings.value('transparency', 100, type=int)
             self._detached_window.transparency_slider.setValue(transparency)
             self._detached_window.on_transparency_changed(transparency)
@@ -614,6 +579,7 @@ class MainWindow(QMainWindow):
         self.always_on_top_btn.clicked.connect(self.toggle_always_on_top)
 
         # Display options
+        self.non_english_color_combo.currentTextChanged.connect(self.on_language_filter_changed)
         self.hide_english_check.toggled.connect(self.on_language_filter_changed)
         self.language_display_combo.currentTextChanged.connect(self.on_language_filter_changed)
         self.language_display_combo.currentTextChanged.connect(self._update_worker_dual_processing)
@@ -625,10 +591,10 @@ class MainWindow(QMainWindow):
 
         # Auto-save settings
         self.save_transcripts_check.toggled.connect(self.on_auto_save_settings_changed)
-        self.transcript_folder_input.textChanged.connect(self.on_auto_save_settings_changed)
+        self.transcript_folder_input.editingFinished.connect(self.on_auto_save_settings_changed)
         self.transcript_format_combo.currentTextChanged.connect(self.on_auto_save_settings_changed)
         self.save_logs_check.toggled.connect(self.on_auto_save_settings_changed)
-        self.log_folder_input.textChanged.connect(self.on_auto_save_settings_changed)
+        self.log_folder_input.editingFinished.connect(self.on_auto_save_settings_changed)
         self.log_level_combo.currentTextChanged.connect(self.on_auto_save_settings_changed)
         self.transcript_folder_btn.clicked.connect(self.browse_transcript_folder)
         self.log_folder_btn.clicked.connect(self.browse_log_folder)
@@ -637,44 +603,18 @@ class MainWindow(QMainWindow):
         self.proxy_enabled_check.toggled.connect(self.on_proxy_enabled_changed)
         self.proxy_type_combo.currentTextChanged.connect(self.on_proxy_type_changed)
         self.proxy_host_input.textChanged.connect(self.update_proxy_status)
+        self.proxy_username_input.textChanged.connect(self.update_proxy_status)
+        self.proxy_password_input.textChanged.connect(self.update_proxy_status)
         self.proxy_port_spin.valueChanged.connect(self.update_proxy_status)
         self.proxy_test_btn.clicked.connect(self.test_proxy_connection)
+        self.direct_url_check.toggled.connect(self.update_proxy_status)
 
     def toggle_display_options(self):
         """Toggle the display-options row (colors, display mode, hide English)."""
         self.display_options_widget.setVisible(self.show_display_btn.isChecked())
 
-    def _should_auto_scroll(self, text_edit):
-        """
-        Check if we should auto-scroll to bottom based on current scroll position.
-        Only auto-scroll if user is already at or near the bottom.
-        """
-        scrollbar = text_edit.verticalScrollBar()
-        # Check if we're within 50 pixels of the bottom (allows for some tolerance)
-        # This prevents auto-scroll when user has manually scrolled up to read earlier messages
-        max_value = scrollbar.maximum()
-        current_value = scrollbar.value()
-        return max_value - current_value <= 50
-    
-    def _smart_auto_scroll(self, text_edit):
-        """
-        Intelligently auto-scroll to bottom only if user is already at bottom.
-        This prevents disrupting the user when they're reading earlier messages.
-        """
-        if self._should_auto_scroll(text_edit):
-            cursor = text_edit.textCursor()
-            cursor.movePosition(cursor.MoveOperation.End)
-            text_edit.setTextCursor(cursor)
-            # Hide scroll indicator when auto-scrolling
-            if hasattr(self, 'scroll_indicator'):
-                self.scroll_indicator.setVisible(False)
-    
     def _on_scroll_changed(self):
-        """Handle scroll position changes to show/hide scroll indicator"""
-        if hasattr(self, 'scroll_indicator'):
-            # Show indicator when user is not at bottom (auto-scroll is paused)
-            at_bottom = self._should_auto_scroll(self.transcript_display)
-            self.scroll_indicator.setVisible(not at_bottom)
+        self.scroll_indicator.setVisible(not _at_bottom(self.transcript_display))
 
     def create_status_bar(self):
         """Create status bar"""
@@ -864,7 +804,7 @@ class MainWindow(QMainWindow):
                 'proxy_host': self.proxy_host_input.text().strip(),
                 'proxy_port': self.proxy_port_spin.value(),
                 'proxy_username': self.proxy_username_input.text().strip() or None,
-                'proxy_password': self.proxy_password_input.text().strip() or None,
+                'proxy_password': self.proxy_password_input.text() or None,
             }
             config.update(proxy_config)
         else:
@@ -1035,7 +975,7 @@ class MainWindow(QMainWindow):
                     if self.is_transcript_detached:
                         self.detached_window.append_text(colored_text)
                     else:
-                        self.transcript_display.append(colored_text)
+                        _append_caption(self.transcript_display, colored_text)
 
             # Store for export (always store, regardless of display filters)
             self.transcript_data.append({
@@ -1043,10 +983,6 @@ class MainWindow(QMainWindow):
                 'language': language,
                 'text': text
             })
-
-            # Smart auto-scroll to bottom (for main window when not detached)
-            if not self.is_transcript_detached:
-                self._smart_auto_scroll(self.transcript_display)
 
     def get_colored_text(self, text, language):
         """Apply color formatting to text based on language"""
@@ -1135,6 +1071,8 @@ class MainWindow(QMainWindow):
 
     def on_language_filter_changed(self):
         """Handle changes to language filter settings"""
+        if self._loading_settings:
+            return
         # Rebuild the entire transcript display based on current filters
         self._rebuild_transcript_display()
         
@@ -1162,11 +1100,13 @@ class MainWindow(QMainWindow):
                 if self.is_transcript_detached:
                     self.detached_window.append_text(colored_text)
                 else:
-                    self.transcript_display.append(colored_text)
+                    _append_caption(self.transcript_display, colored_text)
 
-        # Smart auto-scroll to bottom
-        if not self.is_transcript_detached:
-            self._smart_auto_scroll(self.transcript_display)
+        if self.is_transcript_detached:
+            overlay = self.detached_window
+            overlay.on_search_changed(overlay.search_input.text() if overlay.is_search_visible else "")
+        else:
+            self.on_main_search_changed(self.main_search_input.text())
 
     def on_status_changed(self, status):
         """Handle status updates"""
@@ -1328,34 +1268,12 @@ class MainWindow(QMainWindow):
     
     # Search and Filter Methods
     def on_main_search_changed(self, text):
-        """Handle search text changes for main transcript"""
-        if not text:
-            self.clear_main_search_highlighting()
-            self.main_search_results_label.setText("0/0")
-            return
-            
-        self.main_search_matches = []
-        self.main_current_match_index = -1
-        
-        # Search in plain text to get accurate positions
-        plain_text = self.transcript_display.toPlainText()
-        pattern = re.escape(text)
-        
-        # Find all matches (case insensitive)
-        for match in re.finditer(pattern, plain_text, re.IGNORECASE):
-            self.main_search_matches.append((match.start(), match.end()))
-        
-        # Update UI
-        total_matches = len(self.main_search_matches)
-        if total_matches > 0:
-            self.main_current_match_index = 0
-            self.main_search_results_label.setText(f"1/{total_matches}")
-            self.highlight_main_search_matches(text)
-            self.scroll_to_main_match()
-        else:
-            self.main_search_results_label.setText("0/0")
-            self.clear_main_search_highlighting()
-    
+        self.main_search_matches = _find_matches(self.transcript_display, text)
+        total = len(self.main_search_matches)
+        self.main_current_match_index = 0 if total else -1
+        self.main_search_results_label.setText(f"1/{total}" if total else "0/0")
+        self.scroll_to_main_match()
+
     def main_search_next(self):
         """Navigate to next search match in main transcript"""
         if not self.main_search_matches:
@@ -1375,97 +1293,32 @@ class MainWindow(QMainWindow):
         self.scroll_to_main_match()
     
     def highlight_main_search_matches(self, search_text):
-        """Highlight all search matches in the main transcript"""
-        if not search_text:
-            return
-            
-        cursor = self.transcript_display.textCursor()
-        cursor.setPosition(0)
-        
-        # Create highlight format
-        highlight_format = QTextCharFormat()
-        highlight_format.setBackground(QColor(255, 255, 0, 180))  # Yellow highlight
-        highlight_format.setForeground(QColor(0, 0, 0))  # Black text
-        
-        current_match_format = QTextCharFormat()
-        current_match_format.setBackground(QColor(255, 165, 0, 200))  # Orange for current
-        current_match_format.setForeground(QColor(0, 0, 0))
-        
-        # Clear previous highlighting
-        self.clear_main_search_highlighting()
-        
-        # Apply highlighting to all matches
-        for i, (start, end) in enumerate(self.main_search_matches):
-            cursor.setPosition(start)
-            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-            
-            # Use different color for current match
-            if i == self.main_current_match_index:
-                cursor.setCharFormat(current_match_format)
-            else:
-                cursor.setCharFormat(highlight_format)
-    
-    def clear_main_search_highlighting(self):
-        """Clear all search highlighting from main transcript"""
-        cursor = self.transcript_display.textCursor()
-        cursor.select(QTextCursor.SelectionType.Document)
+        _show_matches(self.transcript_display, self.main_search_matches if search_text else [],
+                      self.main_current_match_index)
 
-        # Reset format to default
-        default_format = QTextCharFormat()
-        default_format.setBackground(QColor(0, 0, 0, 0))  # Transparent
-        default_format.setForeground(QColor(tokens.TRANSCRIPT_TEXT))
-        cursor.setCharFormat(default_format)
-        
-        # Move cursor to beginning
-        cursor.setPosition(0)
-        self.transcript_display.setTextCursor(cursor)
-    
+    def clear_main_search_highlighting(self):
+        self.transcript_display.setExtraSelections([])
+
     def scroll_to_main_match(self):
-        """Scroll to the current search match in main transcript"""
-        if self.main_current_match_index < 0 or not self.main_search_matches:
-            return
-            
-        start, end = self.main_search_matches[self.main_current_match_index]
-        
-        # Move cursor to match
-        cursor = self.transcript_display.textCursor()
-        cursor.setPosition(start)
-        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-        self.transcript_display.setTextCursor(cursor)
-        
-        # Ensure the match is visible
-        self.transcript_display.ensureCursorVisible()
-        
-        # Re-apply highlighting after cursor movement
-        search_text = self.main_search_input.text()
-        if search_text:
-            self.highlight_main_search_matches(search_text)
-    
+        self.highlight_main_search_matches(self.main_search_input.text())
+
     def toggle_advanced_filters(self):
-        """Toggle advanced filters visibility with smooth animation"""
-        if self.show_filters_btn.isChecked():
-            # Show advanced filters
-            self.advanced_filters_widget.setVisible(True)
-            # Add slide down animation
-            if not hasattr(self, 'filter_animation'):
-                self.filter_animation = QPropertyAnimation(self.advanced_filters_widget, b"maximumHeight")
-                self.filter_animation.setDuration(250)
-                self.filter_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-            
-            self.filter_animation.setStartValue(0)
-            self.filter_animation.setEndValue(50)
-            self.advanced_filters_widget.setMaximumHeight(16777215)
-            self.filter_animation.start()
-        else:
-            # Hide advanced filters
-            if hasattr(self, 'filter_animation'):
-                self.filter_animation.setStartValue(self.advanced_filters_widget.height())
-                self.filter_animation.setEndValue(0)
-                self.filter_animation.finished.connect(
-                    lambda: self.advanced_filters_widget.setVisible(False)
-                )
-                self.filter_animation.start()
-    
+        panel = self.advanced_filters_widget
+        if not hasattr(self, "filter_animation"):
+            self.filter_animation = QPropertyAnimation(panel, b"maximumHeight", self)
+            self.filter_animation.setDuration(250)
+            self.filter_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self.filter_animation.finished.connect(self._filters_animation_finished)
+        self.filter_animation.stop()
+        self.filter_animation.setStartValue(0 if panel.isHidden() else panel.height())
+        self.filter_animation.setEndValue(panel.sizeHint().height() if self.show_filters_btn.isChecked() else 0)
+        panel.show()
+        self.filter_animation.start()
+
+    def _filters_animation_finished(self):
+        visible = self.show_filters_btn.isChecked() and not self.is_minimal_mode
+        self.advanced_filters_widget.setVisible(visible)
+
     def apply_filters(self):
         """Re-render the transcript after a filter-bar change"""
         self._rebuild_transcript_display()
@@ -1484,6 +1337,8 @@ class MainWindow(QMainWindow):
 
         language_filter = self.language_filter_combo.currentText()
         is_english = (entry.get('language') or 'en').startswith('en')
+        if language_filter == "Detected Language" and not entry.get("language"):
+            return False
         if language_filter == "English Only" and not is_english:
             return False
         if language_filter == "Non-English Only" and is_english:
@@ -1559,6 +1414,7 @@ class MainWindow(QMainWindow):
         )
         if folder:
             self.transcript_folder_input.setText(folder)
+            self.save_settings()
     
     def browse_log_folder(self):
         """Browse for log save folder"""
@@ -1569,43 +1425,11 @@ class MainWindow(QMainWindow):
         )
         if folder:
             self.log_folder_input.setText(folder)
+            self.save_settings()
     
     def on_auto_save_settings_changed(self):
-        """Handle changes to auto-save settings"""
-        # Validate folder paths if auto-save is enabled
-        if self.save_transcripts_check.isChecked():
-            folder = self.transcript_folder_input.text().strip()
-            if not folder:
-                self.transcript_folder_input.setText("./transcripts")
-            else:
-                # Test if the folder path is valid
-                try:
-                    from pathlib import Path
-                    test_path = Path(folder).resolve()
-                    # Try to create the directory to validate the path
-                    test_path.mkdir(parents=True, exist_ok=True)
-                except Exception as e:
-                    # Show warning but don't block the setting
-                    from PySide6.QtWidgets import QMessageBox
-                    QMessageBox.warning(self, "Auto-Save Path Warning", 
-                                      f"The transcript save path '{folder}' may not be valid:\n{str(e)}\n\nPlease check the path or use a different location.")
-        
-        if self.save_logs_check.isChecked():
-            folder = self.log_folder_input.text().strip()
-            if not folder:
-                self.log_folder_input.setText("./logs")
-            else:
-                # Test if the folder path is valid
-                try:
-                    from pathlib import Path
-                    test_path = Path(folder).resolve()
-                    test_path.mkdir(parents=True, exist_ok=True)
-                except Exception as e:
-                    from PySide6.QtWidgets import QMessageBox
-                    QMessageBox.warning(self, "Auto-Save Path Warning", 
-                                      f"The log save path '{folder}' may not be valid:\n{str(e)}\n\nPlease check the path or use a different location.")
-        
-        # Save settings
+        # The save manager creates the selected directory when the session starts.
+        # Merely restoring or editing a path must never create a directory.
         self.save_settings()
 
     def clear_transcript(self):
@@ -1621,14 +1445,15 @@ class MainWindow(QMainWindow):
         self.all_transcript_entries.clear()
         # Clear filtered entries
         self.filtered_transcript_entries.clear()
-        # Clear search state
-        if hasattr(self, 'main_search_matches'):
-            self.main_search_matches.clear()
-            self.main_current_match_index = -1
+        self.on_main_search_changed("")
+        if self._detached_window is not None:
+            self._detached_window.on_search_changed("")
         
-        # Emit debug message to confirm clear
-        print("🗑️ Transcript cleared - ready for fresh Metal language detection!")
         
+    def _on_overlay_closed(self):
+        if self.is_transcript_detached:
+            self.toggle_detach_transcript()
+
     def toggle_detach_transcript(self):
         """Toggle between attached and detached transcript window"""
         if self.is_transcript_detached:
@@ -1637,6 +1462,8 @@ class MainWindow(QMainWindow):
             self.transcript_display.setHtml(content)
             self.detached_window.hide()
             self.transcript_display.show()
+            self.on_main_search_changed(self.main_search_input.text())
+            _scroll_to_bottom(self.transcript_display)
             
             self.detach_btn.setText("Detach")
             self.detach_btn.setToolTip("Detach transcript to a separate transparent window")
@@ -1647,6 +1474,7 @@ class MainWindow(QMainWindow):
             self.detached_window.set_transcript_text(content)
             self.detached_window.show()
             self.detached_window.raise_()
+            _scroll_to_bottom(self.detached_window.transcript_display)
             self.transcript_display.hide()
             
             self.detach_btn.setText("Attach")
@@ -1654,10 +1482,25 @@ class MainWindow(QMainWindow):
             self.is_transcript_detached = True
 
     def load_settings(self):
-        """Load saved settings"""
+        """Restoring a widget can synchronously trigger a save of all the others."""
+        self._loading_settings = True
+        try:
+            self._restore_settings()
+        finally:
+            self._loading_settings = False
+
+    def _restore_settings(self):
         self.url_input.setText(self.settings.value('url', ''))
         self.model_combo.setCurrentText(self.settings.value('model', 'small'))
         self.language_combo.setCurrentText(self.settings.value('language', 'auto'))
+
+        self.task_combo.setCurrentText(self.settings.value("task", self.task_combo.currentText()))
+        self.interval_spin.setValue(self.settings.value("interval", self.interval_spin.value(), type=int))
+        self.quality_combo.setCurrentText(self.settings.value("preferred_quality", self.quality_combo.currentText()))
+        self.beam_spin.setValue(self.settings.value("beam_size", self.beam_spin.value(), type=int))
+        self.best_spin.setValue(self.settings.value("best_of", self.best_spin.value(), type=int))
+        self.vad_check.setChecked(self.settings.value("use_vad", True, type=bool))
+        self.direct_url_check.setChecked(self.settings.value("direct_url", False, type=bool))
 
         # Load proxy settings
         if hasattr(self, 'proxy_enabled_check'):
@@ -1736,9 +1579,19 @@ class MainWindow(QMainWindow):
 
     def save_settings(self):
         """Save current settings"""
+        if self._loading_settings:
+            return
         self.settings.setValue('url', self.url_input.text())
         self.settings.setValue('model', self.model_combo.currentText())
         self.settings.setValue('language', self.language_combo.currentText())
+
+        self.settings.setValue("task", self.task_combo.currentText())
+        self.settings.setValue("interval", self.interval_spin.value())
+        self.settings.setValue("preferred_quality", self.quality_combo.currentText())
+        self.settings.setValue("beam_size", self.beam_spin.value())
+        self.settings.setValue("best_of", self.best_spin.value())
+        self.settings.setValue("use_vad", self.vad_check.isChecked())
+        self.settings.setValue("direct_url", self.direct_url_check.isChecked())
 
         # Save proxy settings
         if hasattr(self, 'proxy_enabled_check'):
@@ -1822,6 +1675,7 @@ class MainWindow(QMainWindow):
 
             # Close detached window
             if self._detached_window is not None:
+                self.is_transcript_detached = False
                 self._detached_window.close()
 
         except Exception as e:
@@ -1858,16 +1712,25 @@ class MainWindow(QMainWindow):
         if not hasattr(self, 'proxy_enabled_check'):
             return
 
+        self._proxy_check = None  # Ignore results for a previous configuration.
         enabled = self.proxy_enabled_check.isChecked()
+        self.proxy_test_btn.setEnabled(enabled)
         proxy_type = self.proxy_type_combo.currentText() if hasattr(self, 'proxy_type_combo') else 'None'
 
         if not enabled or proxy_type == 'None':
             self.proxy_status_label.setText("Proxy: Disabled")
+        elif self.direct_url_check.isChecked():
+            self.proxy_status_label.setText("Proxy: Direct URL bypasses this proxy")
         elif not self.proxy_host_input.text().strip():
             self.proxy_status_label.setText("Proxy: Enabled - Enter host address")
         else:
             host = self.proxy_host_input.text().strip()
             port = self.proxy_port_spin.value()
+            try:
+                build_proxy_url(proxy_type, host, port)
+            except ValueError:
+                self.proxy_status_label.setText("Proxy: Check host and port")
+                return
             self.proxy_status_label.setText(f"Proxy: {proxy_type} - {host}:{port}")
 
     def on_debug_log(self, message: str):
@@ -1906,56 +1769,28 @@ class MainWindow(QMainWindow):
         proxy_type = self.proxy_type_combo.currentText().lower()
         proxy_port = self.proxy_port_spin.value()
         proxy_username = self.proxy_username_input.text().strip()
-        proxy_password = self.proxy_password_input.text().strip()
+        proxy_password = self.proxy_password_input.text()
 
-        # Create proxy URL
-        if proxy_username and proxy_password:
-            proxy_url = f"{proxy_type}://{proxy_username}:{proxy_password}@{proxy_host}:{proxy_port}"
-        else:
-            proxy_url = f"{proxy_type}://{proxy_host}:{proxy_port}"
+        try:
+            proxy_url = build_proxy_url(proxy_type, proxy_host, proxy_port, proxy_username, proxy_password)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Proxy Test", str(exc))
+            return
 
         self.proxy_status_label.setText("Proxy: Testing connection...")
         self.proxy_test_btn.setEnabled(False)
 
-        try:
-            # Test connection using a simple HTTP request
-            import urllib.request
-            import urllib.error
-            import socket
+        self._proxy_check = _ProxyCheck(proxy_url)
+        self._proxy_check.finished.connect(self._on_proxy_checked)
+        QThreadPool.globalInstance().start(self._proxy_check.run)
 
-            # Set a short timeout for testing
-            proxy_handler = urllib.request.ProxyHandler({
-                'http': proxy_url,
-                'https': proxy_url
-            })
-            opener = urllib.request.build_opener(proxy_handler)
-            opener.addheaders = [('User-Agent', 'StreamWhisperer-ProxyTest/1.0')]
-
-            # Test with a simple request
-            request = urllib.request.Request('http://httpbin.org/ip', headers={'User-Agent': 'StreamWhisperer-ProxyTest/1.0'})
-
-            with opener.open(request, timeout=10) as response:
-                data = response.read()
-                if response.status == 200:
-                    self.proxy_status_label.setText("Proxy: ✅ Connection successful")
-                    QMessageBox.information(self, "Proxy Test", "Proxy connection successful!")
-                else:
-                    self.proxy_status_label.setText(f"Proxy: ❌ HTTP {response.status}")
-                    QMessageBox.warning(self, "Proxy Test", f"Proxy returned HTTP {response.status}")
-
-        except urllib.error.URLError as e:
-            error_msg = str(e.reason) if hasattr(e, 'reason') else str(e)
-            self.proxy_status_label.setText("Proxy: ❌ Connection failed")
-            QMessageBox.critical(self, "Proxy Test", f"Connection failed: {error_msg}")
-        except socket.timeout:
-            self.proxy_status_label.setText("Proxy: ❌ Connection timeout")
-            QMessageBox.critical(self, "Proxy Test", "Connection timeout - check proxy settings")
-        except Exception as e:
-            self.proxy_status_label.setText("Proxy: ❌ Test failed")
-            QMessageBox.critical(self, "Proxy Test", f"Test failed: {str(e)}")
-        finally:
-            self.proxy_test_btn.setEnabled(True)
-
+    def _on_proxy_checked(self, ok):
+        if self._proxy_check is None or self.sender() is not self._proxy_check:
+            return
+        self._proxy_check = None
+        self.proxy_test_btn.setEnabled(True)
+        message = "Connection successful" if ok else "Connection failed. Check the address and credentials."
+        self.proxy_status_label.setText("Proxy: " + message)
 
     def toggle_always_on_top(self, checked=None):
         """Toggle always on top window flag"""
@@ -2003,9 +1838,10 @@ class MainWindow(QMainWindow):
             # Make window frameless for true overlay experience
             new_flags = (Qt.WindowType.FramelessWindowHint |
                         Qt.WindowType.WindowStaysOnTopHint |
-                        Qt.WindowType.Tool)
+                        Qt.WindowType.Window)
 
             self.setWindowFlags(new_flags)
+            self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, True)
 
             # Resize to a smaller overlay window and show
             self.resize(600, 400)
@@ -2031,6 +1867,7 @@ class MainWindow(QMainWindow):
                 new_flags |= Qt.WindowType.WindowStaysOnTopHint
 
             self.setWindowFlags(new_flags)
+            self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, True)
 
             # Show all UI elements
             self.hide_non_essential_ui(False)

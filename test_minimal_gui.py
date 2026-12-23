@@ -3,7 +3,11 @@
 Minimal GUI test to isolate crash cause
 """
 
+import os
 import sys
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
 from PySide6.QtWidgets import QApplication, QMainWindow, QWidget, QVBoxLayout
 
 if hasattr(sys.stdout, "reconfigure"):

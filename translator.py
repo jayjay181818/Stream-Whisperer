@@ -95,7 +95,7 @@ class RingBuffer:
 
     def has_repetition(self):
         prev = None
-        for elem in self.data:
+        for elem in self.get_all():
             if elem == prev:
                 return True
             prev = elem
@@ -232,7 +232,8 @@ def setup_models(model_name, faster_whisper_args=None, use_vad=True):
     return model_obj, vad_obj
 
 
-def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, faster_whisper_args, auto_save_manager=None):
+def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, faster_whisper_args,
+                        auto_save_manager=None, *, on_audio=None, should_stop=None):
     """
     Handle audio stream processing and transcription.
     
@@ -268,6 +269,11 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
     # Drain ffmpeg on a background thread; merge intervals when behind, skip to live
     # when hopelessly behind (same policy as the GUI worker)
     reader = PcmReader(ffmpeg_process.stdout)
+    if not reader.wait_for_audio(should_stop):
+        logger.warning("No audio received")
+        return
+    if on_audio:
+        on_audio()
     interval_samples = interval * SAMPLE_RATE
     max_samples = int(max(interval, min(interval * 3, 30)) * SAMPLE_RATE)
     max_backlog_samples = 30 * SAMPLE_RATE
@@ -277,7 +283,7 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
     metrics_log_interval = 10.0  # Log metrics every 10 seconds
 
     while True:
-        chunk = reader.read_chunk(interval_samples, max_samples, max_backlog_samples)
+        chunk = reader.read_chunk(interval_samples, max_samples, max_backlog_samples, should_stop=should_stop)
         if chunk is None:
             break  # Stream ended
         if chunk.dropped:
@@ -329,7 +335,7 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
                                               language=language or locked_language,
                                               **decode_options)
             
-            decoded_language = "" if language else "(" + info.language + ")"
+            decoded_language = f"({language or info.language})"
             decoded_text = ""
             previous_segment = ""
             for segment in segments:
@@ -346,7 +352,7 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
                                       without_timestamps=True,
                                       **decode_options)
             
-            decoded_language = "" if language else "(" + result.get("language") + ")"
+            decoded_language = f"({language or result.get('language') or ''})"
             decoded_text = result.get("text")
             new_prefix = ""
             for segment in result["segments"]:
@@ -459,6 +465,14 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
             f"{POST_CONNECT_OFFLINE_TIMEOUT_SECONDS} seconds after connecting. Stopping."
         )
 
+    def audio_received():
+        nonlocal reconnect_attempts
+        first = not retry_policy.has_connected
+        retry_policy.mark_connected()
+        if reconnect_attempts:
+            logger.info("%s after %s attempts", "Connected" if first else "Reconnected", reconnect_attempts)
+        reconnect_attempts = 0
+
     def wait_before_reconnect(reason):
         nonlocal should_exit
         retry_policy.mark_offline()
@@ -516,18 +530,13 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
             if streamlink_process:
                 process_manager.register_process(streamlink_process)
             
-            first_success = not retry_policy.has_connected
-            retry_policy.mark_connected()
-            if reconnect_attempts > 0:
-                if first_success:
-                    logger.info(f"Connected successfully after {reconnect_attempts} retry attempts")
-                else:
-                    logger.info(f"Reconnected successfully after {reconnect_attempts} attempts")
-                reconnect_attempts = 0  # Reset on successful connection
-            
             try:
                 # Handle audio stream processing
-                handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, faster_whisper_args, auto_save_manager)
+                handle_audio_stream(
+                    ffmpeg_process, model_obj, vad_obj, processing_config, faster_whisper_args,
+                    auto_save_manager, on_audio=audio_received,
+                    should_stop=lambda: should_exit or retry_policy.should_stop_after_timeout(),
+                )
                 logger.info("Stream ended")
                 
             finally:

@@ -6,6 +6,8 @@ Run this to verify the search and filter features work correctly.
 
 import sys
 import os
+
+from gui_test_support import temporary_settings
 from PySide6.QtWidgets import QApplication
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -22,7 +24,7 @@ try:
         app = QApplication.instance() or QApplication(sys.argv)
         
         # Create main window
-        window = MainWindow()
+        window = MainWindow(settings=temporary_settings())
         window.show()
         
         print("✅ Search and Filter Test")
@@ -144,6 +146,7 @@ try:
         
         # Clean up
         window.close()
+        app.processEvents()
         
         return True
 

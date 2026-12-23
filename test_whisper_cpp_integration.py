@@ -7,6 +7,8 @@ actual ModelManager/MainWindow APIs used by the GUI today.
 """
 
 import os
+
+from gui_test_support import temporary_settings
 import sys
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -48,10 +50,11 @@ def test_device_detection():
         from gui.model_manager import ModelManager
 
         app = QApplication.instance() or QApplication(sys.argv)
-        window = MainWindow()
+        window = MainWindow(settings=temporary_settings())
         assert hasattr(window, "device_combo"), "MainWindow.device_combo missing"
         assert window.device_combo.count() > 0, "Device combo has no entries"
         window.close()
+        app.processEvents()
 
         manager = ModelManager()
         available_models = manager.detect_available_models()

@@ -184,7 +184,11 @@ The GUI application includes comprehensive proxy support:
 ```bash
 # No pytest suite - each test_*.py is a standalone script that prints PASS/FAIL.
 # GUI tests run headless with QT_QPA_PLATFORM=offscreen.
+# Pass settings=temporary_settings() from gui_test_support to every test MainWindow.
+# A default MainWindow reads and writes the real user's preferences.
 python test_runtime_smoke.py          # config, CLI backend args, HTML escaping, SRT export
+python test_gui_regressions.py        # temporary settings, overlays, filters, search, proxy checks
+python test_audio_regressions.py      # local PCM, backend fallbacks, language, streaming, proxy URLs
 python test_offline_retry_policy.py   # CLI/GUI offline retry behaviour
 python test_minimal_gui.py            # main window, stylesheet, panels, detachable window
 python test_search_filters.py         # transcript search and filters

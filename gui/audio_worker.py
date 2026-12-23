@@ -44,7 +44,7 @@ from core.retry_policy import (
     StreamUnavailableError,
     wait_for_retry_delay,
 )
-from core.stream_source import open_stream_audio
+from core.stream_source import build_proxy_url, is_twitch_url, open_stream_audio, streamlink_url
 from core.audio_reader import PcmReader, SAMPLE_RATE
 from core.streaming import StreamingTranscriber, ends_sentence
 
@@ -128,6 +128,7 @@ class AudioWorker(QThread):
         self.ffmpeg_process = None
         self._stream_audio = None  # Streamlink reader feeding ffmpeg
         self._twitch_token_checked = False
+        self._active_backend = (config.get("faster_whisper_args"), config.get("whisper_cpp_args"))
         # Optional language lock: stop auto-detecting once one language is stable
         self._locked_language = None
         self._recent_languages = []
@@ -346,35 +347,18 @@ class AudioWorker(QThread):
             # include current interval + history seconds
             self._rolling_max_samples = int((interval + max(0, history_buffer_size)) * 16000)
             
-            # Clean URL for streamlink compatibility
-            original_url = url
-            if not direct_url and url.startswith('http'):
-                if 'twitch.tv/' in url:
-                    channel_part = url.split('twitch.tv/')[-1]
-                    channel_part = channel_part.split('/')[0].split('?')[0]
-                    if channel_part:
-                        url = f"twitch.tv/{channel_part}"
-                        if not self.is_reconnecting:
-                            self.stream_status_changed.emit(f"Cleaned URL: {original_url} -> {url}")
-                    else:
-                        raise ValueError(f"Invalid Twitch URL format: {original_url}")
-                elif 'youtube.com' in url or 'youtu.be' in url:
-                    if not self.is_reconnecting:
-                        self.stream_status_changed.emit(f"Using YouTube URL: {url}")
-                else:
-                    if not self.is_reconnecting:
-                        self.stream_status_changed.emit(f"Using full URL for other platform: {url}")
-            else:
-                if not self.is_reconnecting:
-                    self.stream_status_changed.emit(f"Using URL as-is: {url}")
-            
+            if not direct_url:
+                url = streamlink_url(url)
+
             # Preflight: validate the Twitch token once per session, not on every reconnect
             # (it is a blocking HTTP request with a 5 s timeout)
             try:
-                if 'twitch.tv/' in url and not direct_url and not self._twitch_token_checked:
+                if not direct_url and is_twitch_url(url) and not self._twitch_token_checked:
                     self._twitch_token_checked = True
                     token = self.config.get('twitch_auth_token')
-                    if token:
+                    if token and self.config.get("proxy_enabled"):
+                        self.twitch_status_changed.emit("Proxy enabled, skipping separate token check")
+                    elif token:
                         self._validate_twitch_token(token)
                     else:
                         self.twitch_status_changed.emit('No Twitch token set (optional)')
@@ -383,7 +367,7 @@ class AudioWorker(QThread):
                 pass
 
             # Load model (only on first connection or if not cached)
-            if not hasattr(self, 'model') or not hasattr(self, 'vad'):
+            if not hasattr(self, 'model'):
                 self.stream_status_changed.emit("Loading model...")
                 if not self.is_reconnecting:
                     self.model_loading_progress.emit(20)
@@ -463,7 +447,6 @@ class AudioWorker(QThread):
                                 faster_whisper_args = {}
                 elif whisper_cpp_args:
                     # whisper.cpp implementation with Metal acceleration (macOS only)
-                    import sys
                     whisper_cpp_success = False
                     
                     if sys.platform != 'darwin':
@@ -589,6 +572,7 @@ class AudioWorker(QThread):
                                     self.current_device = "metal"
                                     self.stream_status_changed.emit(f"Fallback successful: loaded whisper.cpp '{model_name}' with Metal acceleration")
                                     self.device_changed.emit("metal")
+                                    whisper_cpp_args = {'model_name': model_name, 'use_gpu': True}
                                     whisper_cpp_fallback_attempted = True
                                 except Exception as e2:
                                     self.stream_status_changed.emit(f"whisper.cpp Metal fallback failed ({e2}); falling back to CPU...")
@@ -612,8 +596,8 @@ class AudioWorker(QThread):
                         else:
                             raise
                 
-                self.processing_config['faster_whisper_args'] = faster_whisper_args if faster_whisper_args else None
-                self.processing_config['whisper_cpp_args'] = whisper_cpp_args if whisper_cpp_args else None
+                # Keep the actual backend across reconnects, including a fallback.
+                self._active_backend = (faster_whisper_args or None, whisper_cpp_args or None)
 
                 if not self.is_reconnecting:
                     self.model_loading_progress.emit(60)
@@ -625,6 +609,9 @@ class AudioWorker(QThread):
                 if not self.is_reconnecting:
                     self.model_loading_progress.emit(80)
             
+            if self.should_stop or self._reconnect_requested:
+                return False
+            self.processing_config['faster_whisper_args'], self.processing_config['whisper_cpp_args'] = self._active_backend
             # Open stream connection
             self.stream_status_changed.emit("Connecting to stream..." if not self.is_reconnecting else "Reestablishing stream connection...")
             proxy_config = None
@@ -644,30 +631,7 @@ class AudioWorker(QThread):
             if not self.is_reconnecting:
                 self.model_loading_progress.emit(100)
             
-            first_success = not self.initial_connection_successful
-            self.initial_connection_successful = True
-            self.retry_policy.mark_connected()
-
-            if self.is_reconnecting and not first_success:
-                self.reconnection_success.emit()
-                self.stream_status_changed.emit("Reconnected successfully - Processing audio...")
-                self.reconnect_attempts = 0  # Reset counter on successful reconnection
-                self.is_reconnecting = False
-            else:
-                self.stream_status_changed.emit("Connected - Processing audio...")
-                if self.is_reconnecting:
-                    self.reconnection_success.emit()
-                    self.reconnect_attempts = 0
-                    self.is_reconnecting = False
-
-            # Start a new auto-save session once the run first connects, even if
-            # it had to wait through offline retries first.
-            if first_success and self.auto_save_manager:
-                try:
-                    self.auto_save_manager.start_new_session()
-                except Exception as e:
-                    print(f"Warning: Could not start auto-save session: {e}")
-            
+            self.stream_status_changed.emit("Waiting for audio...")
             return True
             
         except (ConnectionError, TimeoutError) as e:
@@ -713,7 +677,25 @@ class AudioWorker(QThread):
                 self.error_occurred.emit(f"Connection failed - unexpected error: {str(e)}")
             return False
 
-    def _process_audio_streaming(self, language, use_vad, decode_options):
+    def _stop_reading(self):
+        return self.should_stop or self._reconnect_requested
+
+    def _connected(self):
+        first = not self.initial_connection_successful
+        self.initial_connection_successful = True
+        self.retry_policy.mark_connected()
+        if self.is_reconnecting:
+            self.reconnection_success.emit()
+        self.is_reconnecting = False
+        self.reconnect_attempts = 0
+        self.stream_status_changed.emit("Connected - Processing audio...")
+        if first and self.auto_save_manager:
+            try:
+                self.auto_save_manager.start_new_session()
+            except Exception as exc:
+                self.stream_status_changed.emit(f"Could not start auto-save session: {exc}")
+
+    def _process_audio_streaming(self, reader, language, use_vad, decode_options):
         """
         Experimental streaming captions (faster-whisper only): re-transcribe a growing
         buffer every STREAM_STEP_SECONDS and show words once two passes agree on them.
@@ -725,7 +707,6 @@ class AudioWorker(QThread):
             task=decode_options.get('task', 'transcribe'),
             beam_size=decode_options.get('beam_size') or 1,
         )
-        reader = PcmReader(self.ffmpeg_process.stdout)
         step_seconds = self.config.get('stream_step_seconds', STREAM_STEP_SECONDS)
         max_line_seconds = self.config.get('stream_max_line_seconds', STREAM_MAX_LINE_SECONDS)
         step_samples = int(step_seconds * SAMPLE_RATE)
@@ -738,25 +719,25 @@ class AudioWorker(QThread):
             line.clear()
             if not text:
                 return
-            detected = streamer.detected_language
+            detected = language or streamer.detected_language
             if self.config.get('lock_language') and not language and not self._locked_language:
                 self._update_language_lock(detected, text)
                 streamer.language = self._locked_language
             timestamp = datetime.now().strftime("%H:%M:%S")
-            self.transcript_ready.emit(text, timestamp, "" if language else detected, "", "",
+            self.transcript_ready.emit(text, timestamp, detected, "", "",
                                        streamer.last_confidence)
             if self.auto_save_manager:
                 try:
-                    self.auto_save_manager.add_transcript_entry(text, timestamp, "" if language else detected)
+                    self.auto_save_manager.add_transcript_entry(text, timestamp, detected)
                 except Exception as e:
                     self.debug_log.emit(f"Auto-save failed: {e}")
 
         consecutive_errors = 0
         speech_since_flush = False
-        while not self.should_stop:
+        while not self._stop_reading():
             try:
                 chunk = reader.read_chunk(step_samples, MAX_CHUNK_SECONDS * SAMPLE_RATE, max_backlog_samples,
-                                          should_stop=lambda: self.should_stop)
+                                          should_stop=self._stop_reading)
                 if chunk is None:
                     line.extend(streamer.flush())
                     emit_line()
@@ -764,7 +745,9 @@ class AudioWorker(QThread):
                         self.stream_status_changed.emit("Stream ended")
                     return
                 if chunk.dropped:
-                    streamer.flush()
+                    line.extend(streamer.flush())
+                    emit_line()
+                    speech_since_flush = False
                     streamer.skip_audio(chunk.dropped / SAMPLE_RATE)
                     self.stream_status_changed.emit(
                         f"Falling behind: skipped {chunk.dropped / SAMPLE_RATE:.0f}s of audio to catch up to live"
@@ -772,8 +755,9 @@ class AudioWorker(QThread):
 
                 self.performance_monitor.start_processing()
                 streamer.insert_audio(chunk.audio)
-                # Judge pauses on the last second of audio (steps can be shorter than a word)
-                if use_vad and hasattr(self, 'vad') and self.vad.no_speech(streamer.tail(STREAM_PAUSE_SECONDS)):
+                # A merged chunk can contain speech before a silent final second.
+                window = max(STREAM_PAUSE_SECONDS, len(chunk.audio) / SAMPLE_RATE)
+                if use_vad and hasattr(self, 'vad') and self.vad.no_speech(streamer.tail(window)):
                     # A pause ends the utterance: one last pass picks up the final words, then
                     # show everything pending. Pure silence is never transcribed.
                     if speech_since_flush:
@@ -797,6 +781,10 @@ class AudioWorker(QThread):
                     self.connection_lost.emit()
                     raise RuntimeError(f"Streaming transcription failed repeatedly: {e}")
                 self.stream_status_changed.emit(f"Streaming transcription error (attempt {consecutive_errors}/5): {e}")
+
+        # A stop or forced reconnect may arrive during inference, between reads.
+        line.extend(streamer.flush())
+        emit_line()
 
     def _update_language_lock(self, detected_language, text):
         """
@@ -851,9 +839,16 @@ class AudioWorker(QThread):
         if faster_whisper_args:
             decode_options = faster_whisper_decode_options(decode_options)
 
+        reader = PcmReader(self.ffmpeg_process.stdout)
+        if not reader.wait_for_audio(lambda: self._stop_reading() or self.retry_policy.should_stop_after_timeout()):
+            if not self._stop_reading():
+                self.stream_status_changed.emit("No audio received")
+            return
+        self._connected()
+
         if self.config.get('streaming_mode'):
             if faster_whisper_args:
-                return self._process_audio_streaming(language, use_vad, decode_options)
+                return self._process_audio_streaming(reader, language, use_vad, decode_options)
             self.stream_status_changed.emit(
                 "Streaming captions need a Faster-Whisper model; using chunk mode")
 
@@ -869,23 +864,24 @@ class AudioWorker(QThread):
         # Drain ffmpeg on a background thread so the stream keeps flowing while the model
         # runs. When behind, merge up to MAX_MERGED_INTERVALS intervals per model call;
         # beyond MAX_LAG_SECONDS of backlog, skip ahead to live.
-        reader = PcmReader(self.ffmpeg_process.stdout)
         interval_samples = interval * SAMPLE_RATE
         merged = self.config.get('max_merged_intervals', MAX_MERGED_INTERVALS)
         max_samples = int(max(interval, min(interval * merged, MAX_CHUNK_SECONDS)) * SAMPLE_RATE)
         max_backlog_samples = self.config.get('max_lag_seconds', MAX_LAG_SECONDS) * SAMPLE_RATE
 
         def record_chunk(chunk):
+            nonlocal consecutive_errors
             self.performance_monitor.end_processing(
                 len(chunk.audio) / SAMPLE_RATE, chunk.ready_time,
                 chunk.backlog / SAMPLE_RATE, chunk.end / SAMPLE_RATE)
             self.performance_metrics.emit(self.performance_monitor.get_metrics_summary())
+            consecutive_errors = 0
 
         # Main processing loop
-        while not self.should_stop:
+        while not self._stop_reading():
             try:
                 chunk = reader.read_chunk(interval_samples, max_samples, max_backlog_samples,
-                                          should_stop=lambda: self.should_stop)
+                                          should_stop=self._stop_reading)
                 if chunk is None:
                     if not self.should_stop and not self._reconnect_requested:
                         self.stream_status_changed.emit("Stream ended")
@@ -930,7 +926,7 @@ class AudioWorker(QThread):
                         input_audio, language=language or self._locked_language, **decode_options
                     )
                     
-                    decoded_language = "" if language else info.language
+                    decoded_language = language or info.language
                     decoded_text = ""
                     previous_segment = ""
                     segment_scores = []
@@ -1149,7 +1145,7 @@ class AudioWorker(QThread):
                         decoded_text = result.get("text", "")
                         new_prefix = decoded_text  # whisper.cpp doesn't support prefix conditioning
                     else:  # Standard Whisper result format
-                        decoded_language = "" if language else result.get("language", "")
+                        decoded_language = language or result.get("language", "")
                         decoded_text = result.get("text", "")
                         confidence = _confidence_from_logprobs([
                             (seg["end"] - seg["start"], seg["avg_logprob"])
@@ -1182,6 +1178,7 @@ class AudioWorker(QThread):
                 # Check if we need dual processing (translate mode + non-English detected + dual processing enabled)
                 current_task = decode_options.get('task', 'transcribe')
                 
+                decoded_language = language or decoded_language
                 # Ensure decoded_language is a string (handle tuple returns from some APIs)
                 if isinstance(decoded_language, (tuple, list)):
                     decoded_language = str(decoded_language[0]) if decoded_language and decoded_language[0] else ""
@@ -1368,7 +1365,10 @@ class AudioWorker(QThread):
     def open_stream_with_proxy(self, stream, direct_url, preferred_quality, proxy_config=None):
         """Open the stream's audio as PCM. Returns (ffmpeg_process, None)."""
         if direct_url:
-            self.twitch_status_changed.emit("Direct URL mode: Twitch token not used")
+            if proxy_config:
+                self.twitch_status_changed.emit("Direct URL bypasses the proxy and Twitch token")
+            else:
+                self.twitch_status_changed.emit("Direct URL mode: Twitch token not used")
             self._stream_audio = open_stream_audio(stream, direct_url=True, popen=_popen_hidden)
             return self._stream_audio.process, None
 
@@ -1377,16 +1377,13 @@ class AudioWorker(QThread):
             proxy_type = proxy_config.get('type', 'http').lower()
             proxy_host = proxy_config.get('host')
             proxy_port = proxy_config.get('port', 8080)
-            if proxy_config.get('username') and proxy_config.get('password'):
-                proxy_url = (f"{proxy_type}://{proxy_config['username']}:{proxy_config['password']}"
-                             f"@{proxy_host}:{proxy_port}")
-            else:
-                proxy_url = f"{proxy_type}://{proxy_host}:{proxy_port}"
+            proxy_url = build_proxy_url(proxy_type, proxy_host, proxy_port,
+                                        proxy_config.get('username'), proxy_config.get('password'))
             self.stream_status_changed.emit(f"Using proxy: {proxy_type}://{proxy_host}:{proxy_port}")
 
-        is_twitch_url = 'twitch.tv/' in stream.lower()
-        twitch_token = self.config.get('twitch_auth_token') if is_twitch_url else None
-        if not is_twitch_url:
+        twitch = is_twitch_url(stream)
+        twitch_token = self.config.get('twitch_auth_token') if twitch else None
+        if not twitch:
             self.twitch_status_changed.emit('Not a Twitch URL: token not used')
         elif twitch_token:
             self.twitch_status_changed.emit('Twitch token applied to Streamlink request')
@@ -1403,15 +1400,20 @@ class AudioWorker(QThread):
                 popen=_popen_hidden,
             )
         except StreamUnavailableError:
+            raise StreamUnavailableError("No playable streams found on this URL") from None
+        except (FileNotFoundError, PermissionError) as exc:
+            if proxy_url or twitch_token:
+                raise type(exc)("Cannot start the stream. Check FFmpeg and file permissions.") from None
             raise
-        except (ConnectionError, TimeoutError) as e:
-            raise RuntimeError(f"Failed to get stream info - network error: {str(e)}") from e
-        except Exception as e:
-            raise RuntimeError(f"Failed to open stream: {str(e)}") from e
+        except Exception:
+            # A library exception may include the full proxy URL or authorization header.
+            if proxy_url or twitch_token:
+                raise ConnectionError("Could not open the stream. Check the connection and credentials.") from None
+            raise
 
         self.debug_log.emit(
             f"Opened '{self._stream_audio.quality}' via Streamlink"
-            f"{' (Twitch low latency)' if is_twitch_url and low_latency else ''}"
+            f"{' (Twitch low latency)' if twitch and low_latency else ''}"
         )
         return self._stream_audio.process, None
 

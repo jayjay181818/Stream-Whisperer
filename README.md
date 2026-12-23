@@ -38,7 +38,15 @@ Supports all platforms compatible with Streamlink, including:
 - Facebook Live
 - And [many more](https://streamlink.github.io/plugins.html)
 
-## 🆕 What's New in v1.1.0
+## What's new in v1.1.2
+
+The app restores saved preferences without overwriting them. The detached overlay follows new
+captions, search preserves colours, and choosing a source language works with bilingual captions.
+The retry timer resets when audio arrives. [Read the v1.1.2 changelog](changelog/v1.1.2_CHANGELOG.MD).
+
+## Earlier releases
+
+### v1.1.0
 
 - **Faster captions**: Twitch low-latency mode (on by default) delivers audio ~4.5 s closer to live,
   and connecting takes ~2 s instead of ~10 s
@@ -56,7 +64,7 @@ unchanged. See [changelog/v1.1.1_CHANGELOG.MD](changelog/v1.1.1_CHANGELOG.MD).
 ## 🔧 System Requirements
 
 ### Prerequisites
-1. **Python 3.8+** (3.9+ recommended)
+1. **Python 3.10 or later** (tested with Python 3.12 on Windows)
 2. **FFmpeg** - [Download and add to PATH](https://ffmpeg.org/download.html)
 3. **Hardware Acceleration** (optional):
    - **CUDA 12.1+** for NVIDIA GPU acceleration
@@ -74,8 +82,8 @@ unchanged. See [changelog/v1.1.1_CHANGELOG.MD](changelog/v1.1.1_CHANGELOG.MD).
 
 ### 1. Clone and Setup
 ```bash
-git clone https://github.com/CHANGEME/stream-whisperer.git
-cd stream-whisperer
+git clone --branch testing https://github.com/jayjay181818/Stream-Whisperer.git
+cd Stream-Whisperer
 
 # Create virtual environment
 python -m venv .venv
@@ -120,19 +128,18 @@ python translator.py twitch.tv/your_channel
 1. **Launch the GUI**: Run `python gui_translator.py`
 2. **Enter Stream URL**: Paste your stream URL (e.g., `twitch.tv/channel`)
 3. **Configure Settings**:
-   - **Engine Selection**: Choose OpenAI Whisper or faster-whisper from dropdown
-   - **Model Selection**: Pick from automatically detected models (tiny to large)
+   - Choose a model and its backend from the **Model** menu. Windows uses faster-whisper.
    - **Mode**: Select transcription or translation mode
    - **Language**: Set language (auto-detect or specific)
    - **Performance**: Configure quality and intervals
-4. **Start Streaming**: Click "Start Stream" and watch real-time transcripts appear
-5. **Export Results**: Use the export tab to save transcripts in your preferred format
+4. Click **Connect** to start streaming.
+5. Select a format below the transcript and click **Export**.
 
 ### Transparency Overlay
 
 Perfect for streamers who want to show transcripts on-screen:
 
-1. Click **"Detach Window"** in the GUI
+1. Click **Detach** below the transcript
 2. Adjust transparency with the slider
 3. Position the overlay anywhere on screen
 4. The overlay stays on top and shows live transcripts
@@ -144,7 +151,7 @@ Perfect for streamers who want to show transcripts on-screen:
 python translator.py twitch.tv/forsen
 
 # With custom settings
-python translator.py twitch.tv/forsen --model medium --language english --interval 3
+python translator.py twitch.tv/forsen --model medium --language en --interval 3
 
 # Using faster-whisper for better performance
 python translator.py twitch.tv/forsen --use_faster_whisper --faster_whisper_device cuda
@@ -191,7 +198,7 @@ Stream Whisperer includes robust automatic reconnection to handle network issues
 
 ### Features
 - **Offline channels**: Retries every 10 seconds until the channel goes live
-- **Dropped streams**: Retries every 10 seconds; stops if the stream stays offline for 2 minutes
+- **Dropped streams**: Retries every 10 seconds and stops after 2 minutes without audio
 - **Manual Override**: Force Reconnect button reconnects immediately (or starts again after giving up)
 - **Resource Efficient**: Models stay loaded between reconnections
 
@@ -231,9 +238,7 @@ python translator.py twitch.tv/channel --disable_auto_reconnect
 **How to Enable:**
 
 1. **GUI Mode**: 
-   - Open "Advanced Settings" tab
-   - Select "faster-whisper" from the Engine dropdown
-   - Choose your model - the GUI automatically detects available faster-whisper models
+   - Choose an entry labelled **Faster-Whisper** in the **Model** menu.
    
 2. **Command Line**: 
    ```bash
@@ -274,6 +279,7 @@ The GUI supports multiple export formats:
 - **TXT**: Plain text with timestamps
 - **SRT**: Standard subtitle format for video editing
 - **JSON**: Structured data with metadata
+- **JSONL**: One JSON object per line
 - **CSV**: Spreadsheet-compatible format
 
 ## 🛠️ Development & Advanced Usage
@@ -294,14 +300,11 @@ Stream Whisperer/
 
 ### Custom Models
 
-You can use custom Whisper models:
+For a local CTranslate2 model, point faster-whisper at the model directory.
+The CLI accepts a model name such as `small` for `--model`.
 
 ```bash
-# With faster-whisper
 python translator.py URL --use_faster_whisper --faster_whisper_model_path /path/to/model
-
-# With custom OpenAI Whisper checkpoint
-python translator.py URL --model /path/to/checkpoint.pt
 ```
 
 ## 🐛 Troubleshooting
@@ -332,13 +335,13 @@ python translator.py URL --model /path/to/checkpoint.pt
 
 **GUI won't start**
 - Ensure PySide6 is installed: `pip install PySide6`
-- Check Python version is 3.8+
+- Check that Python is version 3.10 or later
 - Run `python install_gui.py` for full setup
 
 ### Getting Help
 
-1. Check the built-in troubleshooting in the GUI
-2. Review logs in the status panel
+1. Check the connection status in the GUI
+2. Review the Debug Log section in the settings panel
 3. Run `python debug_device_detection.py` for system diagnostics
 
 ## 📝 License
