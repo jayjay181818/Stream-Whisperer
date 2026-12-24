@@ -45,15 +45,16 @@ class RecordingTests(unittest.TestCase):
                     fixture.writeframesraw(np.full(SAMPLE_RATE, second + 1, dtype="<i2").tobytes())
                 fixture.writeframes(np.full(1234, 601, dtype="<i2").tobytes())
             for app in ("cli", "gui"):
-                with self.subTest(app=app):
-                    self.check_session(path, app)
+                for cut_at_pauses in (True, False):
+                    with self.subTest(app=app, cut_at_pauses=cut_at_pauses):
+                        self.check_session(path, app, cut_at_pauses)
 
-    def check_session(self, path, app):
-        folder = path.parent / app
+    def check_session(self, path, app, cut_at_pauses):
+        folder = path.parent / f"{app}-{cut_at_pauses}"
         model = SampleCounter()
         config = dict(url=str(path), direct_url=True, task="transcribe", interval=5, use_vad=False,
                       faster_whisper_args={"model_id": "tiny"}, save_transcripts=True,
-                      transcript_folder=str(folder), transcript_format="json")
+                      transcript_folder=str(folder), transcript_format="json", cut_at_pauses=cut_at_pauses)
         if app == "cli":
             with patch("translator.setup_models", return_value=(model, None)), \
                     patch("translator.TranscriptLogger"), patch("translator.setup_logging"), \
@@ -74,7 +75,8 @@ class RecordingTests(unittest.TestCase):
         files = list(folder.glob("*.json"))
         self.assertEqual(len(files), 1)
         entries = json.loads(files[0].read_text("utf-8"))["entries"]
-        self.assertEqual([e["start_seconds"] for e in entries], list(range(0, 601, 5)))
+        # Pause cutting keeps the 77 ms tail with the last chunk instead of captioning it alone
+        self.assertEqual([e["start_seconds"] for e in entries], list(range(0, 600 if cut_at_pauses else 601, 5)))
         self.assertEqual(entries[-1]["end_seconds"], 600 + 1234 / SAMPLE_RATE)
 
 

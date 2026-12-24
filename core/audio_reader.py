@@ -100,13 +100,15 @@ class PcmReader:
 
     def read_chunk(self, min_samples: int, max_samples: int, max_backlog_samples: Optional[int] = None,
                    should_stop: Optional[Callable[[], bool]] = None,
-                   min_tail_samples: int = SAMPLE_RATE) -> Optional[AudioChunk]:
+                   min_tail_samples: int = SAMPLE_RATE, segmenter=None) -> Optional[AudioChunk]:
         """
         Wait for at least `min_samples` and return up to `max_samples` of the oldest audio.
 
         When more than `max_backlog_samples` are waiting, everything except the newest
         `min_samples` is skipped so processing resumes at live. At end of stream a final
         partial chunk is returned if it has at least `min_tail_samples`.
+        With a `core.segmenter.PauseSegmenter`, chunks end in a pause near `min_samples`
+        instead of at exactly that length; the merge, skip and tail rules stay the same.
         Returns None at end of stream or when `should_stop()` becomes true.
         """
         if self.recording:
@@ -120,10 +122,16 @@ class PcmReader:
                 if self._closed or (should_stop and should_stop()):
                     return None
                 available = len(self._buffer) // BYTES_PER_SAMPLE
-                if available >= min_samples:
-                    break
+                if segmenter is None:
+                    if available >= min_samples:
+                        break
+                else:
+                    take = self._pause_cut(segmenter, available, max_samples, max_backlog_samples)
+                    if take:
+                        break
                 if self._eof:
                     if available >= min_tail_samples:
+                        take = available
                         break
                     return None
                 self._cond.wait(0.1)
@@ -134,7 +142,10 @@ class PcmReader:
                 self._consume(dropped)
                 available -= dropped
 
-            take = min(available, max_samples)
+            if segmenter is None or dropped:
+                take = min(available, max_samples)
+            if segmenter is not None:
+                segmenter.reset()
             start = self._buffer_start
             raw = bytes(self._buffer[:take * BYTES_PER_SAMPLE])
             ready_time = self._arrival_time(start + take)
@@ -144,6 +155,21 @@ class PcmReader:
 
         audio = np.frombuffer(raw, np.int16).astype(np.float32) / 32768.0
         return AudioChunk(audio, start, start + take, ready_time, backlog, dropped)
+
+    def _pause_cut(self, segmenter, available, max_samples, max_backlog_samples):
+        """Samples to take so the chunk ends in a pause, or None to wait for more audio."""
+        if max_backlog_samples is not None and available > max_backlog_samples:
+            return available    # read_chunk skips to the newest interval
+        longest = segmenter.max_samples
+        if available <= longest and self._eof:
+            return None         # the rest is the final chunk
+        if self.recording and available < longest:
+            return None         # nobody is waiting, so see whether the recording ends first
+        merge = available > longest and max_samples > longest
+        size = min(available, max_samples if merge else longest)
+        # Copy: a view would lock the bytearray against the resize in _consume()
+        audio = np.frombuffer(bytes(self._buffer[:size * BYTES_PER_SAMPLE]), np.int16)
+        return segmenter.merged_cut(audio) if merge else segmenter.next_cut(audio)
 
     def _consume(self, samples: int):
         del self._buffer[:samples * BYTES_PER_SAMPLE]

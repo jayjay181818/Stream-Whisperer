@@ -45,6 +45,7 @@ from core.retry_policy import (
 )
 from core.stream_source import is_recording, open_stream_audio
 from core.audio_reader import PcmReader
+from core.segmenter import PauseSegmenter
 
 
 def is_openai_whisper_available():
@@ -253,6 +254,7 @@ def _decode_audio(reader, model_obj, vad_obj, processing_config, faster_whisper_
     interval_samples = interval * SAMPLE_RATE
     max_samples = int(max(interval, min(interval * 3, 30)) * SAMPLE_RATE)
     max_backlog_samples = 30 * SAMPLE_RATE
+    segmenter = PauseSegmenter(interval) if processing_config.get("cut_at_pauses", True) else None
 
     # Performance metrics update timer
     last_metrics_log = time.time()
@@ -263,7 +265,8 @@ def _decode_audio(reader, model_obj, vad_obj, processing_config, faster_whisper_
             len(chunk.audio) / SAMPLE_RATE, chunk.ready_time, chunk.backlog / SAMPLE_RATE, chunk.end / SAMPLE_RATE)
 
     while True:
-        chunk = reader.read_chunk(interval_samples, max_samples, max_backlog_samples, should_stop=should_stop)
+        chunk = reader.read_chunk(interval_samples, max_samples, max_backlog_samples, should_stop=should_stop,
+                                  segmenter=segmenter)
         if chunk is None:
             break  # Stream ended
         processing_config["media_seconds"] = offset + chunk.end / SAMPLE_RATE
@@ -376,7 +379,7 @@ def _decode_audio(reader, model_obj, vad_obj, processing_config, faster_whisper_
 
 
 def main(url, model="small", language=None, interval=5, history_buffer_size=0, preferred_quality="audio_only",
-         use_vad=True, direct_url=False, low_latency=True, lock_language=False,
+         use_vad=True, direct_url=False, low_latency=True, lock_language=False, cut_at_pauses=True,
          faster_whisper_args=None, auto_reconnect=True, 
          save_transcripts=False, transcript_folder="./transcripts", transcript_format="txt",
          save_logs=False, log_folder="./logs", log_level="INFO", **decode_options):
@@ -433,6 +436,7 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
         processing_config = {
             "interval": interval, "history_buffer_size": history_buffer_size, "language": language,
             "lock_language": lock_language, "decode_options": decode_options, "recording": recording,
+            "cut_at_pauses": cut_at_pauses,
         }
         while not should_stop():
             source = None
@@ -538,6 +542,9 @@ def cli():
     parser.add_argument('--lock_language', action='store_true',
                         help='With --language auto, stop auto-detecting once the same language is detected on '
                              '3 chunks in a row (roughly halves CPU time per chunk).')
+    parser.add_argument('--disable_pause_cutting', action='store_true',
+                        help='Cut the audio exactly every --interval seconds. By default each cut moves to a '
+                             'natural pause between 0.6 and 1.4 times the interval, so words are not split.')
     parser.add_argument('--disable_vad', action='store_true',
                         help='Set this flag to disable additional voice activity detection by Silero VAD.')
     parser.add_argument('--direct_url', action='store_true',
@@ -591,6 +598,7 @@ def cli():
     args["language"] = aliases.get(language, language)
     args["use_vad"] = not args.pop("disable_vad")
     args["low_latency"] = not args.pop("disable_low_latency")
+    args["cut_at_pauses"] = not args.pop("disable_pause_cutting")
     use_faster_whisper = args.pop("use_faster_whisper")
     faster_whisper_model_path = args.pop("faster_whisper_model_path")
     faster_whisper_device = args.pop("faster_whisper_device")
