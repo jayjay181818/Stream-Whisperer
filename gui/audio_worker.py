@@ -44,7 +44,7 @@ from core.retry_policy import (
     StreamUnavailableError,
     wait_for_retry_delay,
 )
-from core.stream_source import build_proxy_url, is_recording, is_twitch_url, open_stream_audio, streamlink_url
+from core.stream_source import build_proxy_url, is_recording, is_twitch_url, open_stream_audio, resolve_recording, streamlink_url
 from core.audio_reader import PcmReader, SAMPLE_RATE
 from core.streaming import StreamingTranscriber, ends_sentence
 from core.whisper_cpp import load_whisper_cpp, transcribe_whisper_cpp
@@ -744,7 +744,11 @@ class AudioWorker(QThread):
         if faster_whisper_args:
             decode_options = faster_whisper_decode_options(decode_options)
 
-        reader = self._reader = PcmReader(self.ffmpeg_process.stdout, recording=self._recording)
+        self._recording = resolve_recording(
+            self._stream_audio, self._recording, self.retry_policy.has_connected,
+            lambda: self._stop_reading() or self.retry_policy.should_stop_after_timeout())
+        reader = self._reader = PcmReader(self.ffmpeg_process.stdout, recording=self._recording,
+                                          stall_seconds=getattr(self._stream_audio, "stall_seconds", None))
         if not reader.wait_for_audio(lambda: self._stop_reading() or self.retry_policy.should_stop_after_timeout()):
             if not self._stop_reading():
                 if self._recording:

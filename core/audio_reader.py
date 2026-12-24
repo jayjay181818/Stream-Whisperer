@@ -29,11 +29,15 @@ class AudioChunk(NamedTuple):
 
 class PcmReader:
     def __init__(self, pipe, sample_rate: int = SAMPLE_RATE, block_seconds: float = 0.1,
-                 *, recording: bool = False):
+                 *, recording: bool = False, stall_seconds: Optional[float] = None):
         self.sample_rate = sample_rate
         self._pipe = pipe
         self.recording = recording
         self._closed = False
+        # A live input that delivers nothing for this long is treated as ended, so the
+        # caller reconnects. Recordings may be slow or held back, so they never time out.
+        self._stall_seconds = None if recording else stall_seconds
+        self._last_data = time.monotonic()
         # Recordings can decode hundreds of times faster than playback. Apply
         # backpressure instead of discarding audio or buffering the entire file.
         self._capacity = 30 * sample_rate * BYTES_PER_SAMPLE
@@ -62,6 +66,7 @@ class PcmReader:
                 with self._cond:
                     if self.start_time is None:
                         self.start_time = now
+                    self._last_data = now
                     self._buffer.extend(data)
                     self._arrivals.append((self._buffer_start + len(self._buffer) // BYTES_PER_SAMPLE, now))
                     self._cond.notify_all()
@@ -78,10 +83,15 @@ class PcmReader:
             self._closed = True
             self._cond.notify_all()
 
+    def _check_stall(self):
+        if self._stall_seconds is not None and time.monotonic() - self._last_data >= self._stall_seconds:
+            self._eof = True
+
     def wait_for_audio(self, should_stop=None):
         """Wait for real PCM. Spawning ffmpeg alone is not a successful connection."""
         with self._cond:
             while len(self._buffer) < BYTES_PER_SAMPLE:
+                self._check_stall()
                 if self._closed or self._eof or (should_stop and should_stop()):
                     return False
                 self._cond.wait(0.1)
@@ -122,6 +132,7 @@ class PcmReader:
                 available = len(self._buffer) // BYTES_PER_SAMPLE
                 if available >= min_samples:
                     break
+                self._check_stall()
                 if self._eof:
                     if available >= min_tail_samples:
                         break
