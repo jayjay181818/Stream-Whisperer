@@ -315,6 +315,14 @@ class SettingsPanel(QWidget):
         self.log_level_combo.setToolTip("Choose the minimum level of messages to log")
         body.addLayout(_combo_row("Log Level:", self.log_level_combo))
 
+    def show_proxy_field(self, field):
+        """Open the proxy section and put the cursor in the field that needs fixing."""
+        section = self.sections['proxy_twitch']
+        section.set_expanded(True)
+        section.layout().activate()
+        self.findChild(QScrollArea).ensureWidgetVisible(field)
+        field.setFocus()
+
     # --- Proxy & Twitch ---
     def _build_proxy_twitch_section(self, parent_layout):
         body = self._add_section(parent_layout, 'proxy_twitch', "Proxy && Twitch", expanded=False)
@@ -338,7 +346,9 @@ class SettingsPanel(QWidget):
 
         proxy_grid.addWidget(QLabel("Port:"), 2, 0)
         self.proxy_port_spin = QSpinBox()
-        self.proxy_port_spin.setRange(1, 65535)
+        # Zero stands for a missing port, so that a bad saved value isn't rounded to a real one.
+        self.proxy_port_spin.setRange(0, 65535)
+        self.proxy_port_spin.setSpecialValueText("Not set")
         self.proxy_port_spin.setValue(8080)
         proxy_grid.addWidget(self.proxy_port_spin, 2, 1)
 

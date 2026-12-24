@@ -7,6 +7,7 @@ resolving it through the Python API and then again by launching the streamlink C
 """
 
 import logging
+import os
 import re
 import subprocess
 import threading
@@ -80,10 +81,61 @@ def build_proxy_url(scheme, host, port, username=None, password=None):
             host = f"[{IPv6Address(host.strip('[]'))}]"
         except ValueError:
             raise ValueError("Enter the proxy port in the port field") from None
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError("Enter a proxy port between 1 and 65535")
     auth = ""
     if username:
         auth = f"{quote(username, safe='')}:{quote(password or '', safe='')}@"
     return f"{scheme}://{auth}{host}:{port}"
+
+
+def direct_url_proxy_problem(url, proxy_type):
+    """
+    Say why FFmpeg can't open a Direct URL through this proxy, or return None.
+
+    FFmpeg uses proxies only for http(s) media, and only http:// proxies. It ignores
+    any other combination and connects directly, so the caller must refuse instead.
+    """
+    protocol = _ffmpeg_protocol(url)
+    if not protocol:
+        return None  # Local file: no network connection to protect.
+    if protocol not in ("http", "https"):
+        return ("Direct URL can only use a proxy for http and https addresses. "
+                "Use another address or turn off the proxy.")
+    if proxy_type.lower() != "http":
+        return (f"Direct URL can't use a proxy of type {proxy_type.upper()}. "
+                "Choose an HTTP proxy, or turn off Direct URL or the proxy.")
+    return None
+
+
+def _ffmpeg_protocol(url):
+    """Read the protocol the way FFmpeg does. Local files return an empty string."""
+    if url.startswith("subfile,"):
+        return "subfile"
+    match = re.match(r"([A-Za-z0-9+.-]+):", url)
+    protocol = match.group(1).lower() if match else ""
+    # One letter is a Windows drive.
+    return "" if len(protocol) == 1 or protocol in ("file", "pipe") else protocol
+
+
+def _open_direct_url(url, proxy_url, popen):
+    options = {"loglevel": "panic"}
+    process_options = {}
+    if proxy_url:
+        problem = direct_url_proxy_problem(url, urlsplit(proxy_url).scheme)
+        if problem:
+            raise PermanentStreamError(problem)
+        if _ffmpeg_protocol(url):
+            # Playlists may only lead to protocols that FFmpeg sends through the proxy.
+            options["protocol_whitelist"] = "http,https,httpproxy,tls,tcp,crypto,data"
+        # The environment also covers playlist segments, and keeps the password out of
+        # the command line. An inherited no_proxy would make FFmpeg skip the proxy.
+        env = {k: v for k, v in os.environ.items()
+               if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
+        env["http_proxy"] = proxy_url
+        process_options["env"] = env
+    args = ffmpeg.compile(_pcm_output(ffmpeg.input(url, **options)))
+    return StreamAudio(popen(args, stdout=subprocess.PIPE, **process_options))
 
 
 def _streamlink_session(proxy_url):
@@ -92,6 +144,8 @@ def _streamlink_session(proxy_url):
     session = Streamlink()
     if proxy_url:
         session.set_option("http-proxy", proxy_url)
+        # The Twitch and Kick plugins can start a browser, which would not use the proxy.
+        session.set_option("webbrowser", False)
     return session
 
 
@@ -198,7 +252,8 @@ def open_stream_audio(url, preferred_quality='audio_only', *, direct_url=False,
         preferred_quality: Streamlink quality to try first; falls back to audio-only
             qualities, then 'best', then whatever is available.
         twitch_token: Optional Twitch OAuth token sent as an API header.
-        proxy_url: Optional proxy URL used for all Streamlink HTTP requests.
+        proxy_url: Optional proxy URL used for all Streamlink HTTP requests. With
+            direct_url, a proxy that FFmpeg can't use raises PermanentStreamError.
         low_latency: Twitch low-latency mode (prefetches segments, live edge 2);
             delivers audio ~5 s sooner but can stutter on poor connections.
         popen: Callable used to start ffmpeg (lets the GUI hide console windows).
@@ -207,8 +262,7 @@ def open_stream_audio(url, preferred_quality='audio_only', *, direct_url=False,
         StreamUnavailableError: the URL has no playable streams (e.g. channel offline).
     """
     if direct_url:
-        args = ffmpeg.compile(_pcm_output(ffmpeg.input(url, loglevel="panic")))
-        return StreamAudio(popen(args, stdout=subprocess.PIPE))
+        return _open_direct_url(url, proxy_url, popen)
 
     from streamlink.exceptions import NoPluginError, StreamlinkError
     from streamlink.options import Options

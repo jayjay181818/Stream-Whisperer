@@ -44,7 +44,7 @@ from core.retry_policy import (
     StreamUnavailableError,
     wait_for_retry_delay,
 )
-from core.stream_source import build_proxy_url, is_recording, is_twitch_url, open_stream_audio, streamlink_url
+from core.stream_source import build_proxy_url, direct_url_proxy_problem, is_recording, is_twitch_url, open_stream_audio, streamlink_url
 from core.audio_reader import PcmReader, SAMPLE_RATE
 from core.streaming import StreamingTranscriber, ends_sentence
 from core.whisper_cpp import load_whisper_cpp, transcribe_whisper_cpp
@@ -387,6 +387,10 @@ class AudioWorker(QThread):
         if not direct_url:
             url = streamlink_url(url)
 
+        # Refuse a proxy that can't be used before anything reaches the network.
+        proxy_config = self._proxy_config()
+        self._proxy_url(proxy_config, url, direct_url)
+
         # Preflight: validate the Twitch token once per session, not on every reconnect
         # (it is a blocking HTTP request with a 5 s timeout)
         try:
@@ -417,16 +421,6 @@ class AudioWorker(QThread):
         self.processing_config['faster_whisper_args'], self.processing_config['whisper_cpp_args'] = self._active_backend
         # Open stream connection
         self.stream_status_changed.emit("Connecting to stream..." if not self.is_reconnecting else "Reestablishing stream connection...")
-        proxy_config = None
-        if self.config.get('proxy_enabled', False):
-            proxy_config = {
-                'type': self.config.get('proxy_type', 'http'),
-                'host': self.config.get('proxy_host'),
-                'port': self.config.get('proxy_port'),
-                'username': self.config.get('proxy_username'),
-                'password': self.config.get('proxy_password')
-            }
-
         self.ffmpeg_process, _ = self.open_stream_with_proxy(
             url, direct_url, preferred_quality, proxy_config
         )
@@ -1008,24 +1002,45 @@ class AudioWorker(QThread):
         self._log_event("Reconnect window expired", logging.ERROR)
         self.reconnection_failed.emit(message)
     
+    def _proxy_config(self):
+        if not self.config.get('proxy_enabled', False):
+            return None
+        return {
+            'type': self.config.get('proxy_type'),
+            'host': self.config.get('proxy_host'),
+            'port': self.config.get('proxy_port'),
+            'username': self.config.get('proxy_username'),
+            'password': self.config.get('proxy_password')
+        }
+
+    @staticmethod
+    def _proxy_url(proxy_config, stream, direct_url):
+        """Build the proxy URL, or end the session if the proxy can't be used. Never go direct."""
+        if proxy_config is None:
+            return None
+        proxy_type = proxy_config.get('type', 'http') or 'none'
+        try:
+            proxy_url = build_proxy_url(proxy_type, proxy_config.get('host') or "", proxy_config.get('port'),
+                                        proxy_config.get('username'), proxy_config.get('password'))
+        except ValueError as exc:
+            raise PermanentStreamError(f"Proxy not usable: {exc}. Nothing was connected.") from None
+        problem = direct_url_proxy_problem(stream, proxy_type) if direct_url else None
+        if problem:
+            raise PermanentStreamError(problem)
+        return proxy_url
+
     def open_stream_with_proxy(self, stream, direct_url, preferred_quality, proxy_config=None):
         """Open the stream's audio as PCM. Returns (ffmpeg_process, None)."""
+        proxy_url = self._proxy_url(proxy_config, stream, direct_url)
+        if proxy_url:
+            self.stream_status_changed.emit(
+                f"Using proxy: {proxy_config.get('type', 'http').lower()}://"
+                f"{proxy_config['host']}:{proxy_config['port']}")
         if direct_url:
-            if proxy_config:
-                self.twitch_status_changed.emit("Direct URL bypasses the proxy and Twitch token")
-            else:
-                self.twitch_status_changed.emit("Direct URL mode: Twitch token not used")
-            self._stream_audio = open_stream_audio(stream, direct_url=True, popen=_popen_hidden)
+            self.twitch_status_changed.emit("Direct URL mode: Twitch token not used")
+            self._stream_audio = open_stream_audio(
+                stream, direct_url=True, proxy_url=proxy_url, popen=_popen_hidden)
             return self._stream_audio.process, None
-
-        proxy_url = None
-        if proxy_config and proxy_config.get('host'):
-            proxy_type = proxy_config.get('type', 'http').lower()
-            proxy_host = proxy_config.get('host')
-            proxy_port = proxy_config.get('port', 8080)
-            proxy_url = build_proxy_url(proxy_type, proxy_host, proxy_port,
-                                        proxy_config.get('username'), proxy_config.get('password'))
-            self.stream_status_changed.emit(f"Using proxy: {proxy_type}://{proxy_host}:{proxy_port}")
 
         twitch = is_twitch_url(stream)
         twitch_token = self.config.get('twitch_auth_token') if twitch else None
