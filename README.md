@@ -38,13 +38,19 @@ Supports all platforms compatible with Streamlink, including:
 - Facebook Live
 - And [many more](https://streamlink.github.io/plugins.html)
 
-## What's new in v1.1.3
+## What's new in v1.1.4
+
+Your Twitch token and proxy password move to the system credential store. A proxy that can't be used
+stops the connection instead of being skipped. Recordings from other sites play once from start to
+finish, and silent streams reconnect. [Read the v1.1.4 changelog](changelog/v1.1.4_CHANGELOG.MD).
+
+## Earlier releases
+
+### v1.1.3
 
 Stop and Close keep the window responsive while the current operation finishes. A brief outage
 no longer opens a dialog that cancels the retry. A failed save leaves the last complete transcript
 in place, and recordings run once through the end. [Read the v1.1.3 changelog](changelog/v1.1.3_CHANGELOG.MD).
-
-## Earlier releases
 
 ### v1.1.2
 
@@ -148,9 +154,10 @@ python translator.py twitch.tv/your_channel
 
 - For a local media file, enter the path and enable **Direct URL**. Leave Direct URL off for a
   Twitch video or clip page. Known recordings use the full audio and stop at the end.
-- Direct HTTP(S) paths ending in `.mp4`, `.m4v`, `.mkv`, `.webm`, `.mov`, `.wav`, `.m4a`, `.flac` or
-  `.mp3` also use recording mode. Other network inputs, including playlists, use the live policy.
-  Disable auto-reconnection for a one-off stream with an unrecognised address.
+- For other sites and direct links, the app checks what the server delivers: a finished playlist or a
+  file with a known size is a recording. Anything it can't identify uses the live policy. Disable
+  auto-reconnection for a one-off stream like that.
+- Streamlink opens YouTube live streams but refuses many finished YouTube videos.
 - Choose **Auto-Save** before connecting to keep a transcript file per session. Each update replaces
   the previous file only after a complete write. If a write fails, keep the app open for the retry
   or use **Export** to save to a different location.

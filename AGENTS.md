@@ -38,6 +38,8 @@ Stream Whisperer transcribes and translates livestream audio in real time. It ha
 - **core/auto_save.py** keeps one transcript per run and retries unsaved entries.
 - **core/transcript_io.py** writes atomic UTF-8 snapshots and timed SRT files for both applications. CSV files use `CSV_ENCODING` (UTF-8 with a byte order mark, for Excel); other formats have no mark.
 - **core/whisper_cpp.py** adapts pywhispercpp and whispercpp language and translation options.
+- **core/repetition.py** tells real repeated speech from Whisper's repetition loops (CLI and GUI).
+- **core/secret_store.py** keeps the Twitch token and proxy password in the system credential store. GUI tests must import `gui_test_support`, which replaces it with an in-memory store.
 - **core/states.py**: Application state management and reconnection strategies
 - **core/utils.py**: Utility functions for device detection and platform optimization
 
@@ -200,6 +202,10 @@ python test_transcript_safety.py      # interrupted writes, logs, metadata and s
 python test_minimal_gui.py            # main window, stylesheet, panels, detachable window
 python test_search_filters.py         # transcript search and filters
 python test_whisper_cpp_integration.py  # whisper.cpp backend (Metal parts are skipped off macOS)
+python test_stream_sources.py         # recordings or live, stalled sources, radio (localhost servers)
+python test_transcription_loop.py     # failed chunks, repeated speech, voice detection warnings
+python test_secure_settings.py        # credential store, migration, prompt saving
+python test_proxy_and_filter.py       # proxy refusals and leaks, Hide Native English
 python test_installer_and_csv.py      # installer failures (pip is faked), pins, CSV encoding, CI workflow
 
 # .github/workflows/tests.yml runs every test_*.py on Windows and Linux for pull requests
@@ -256,7 +262,7 @@ on CPU it is slower than chunk mode. Faster-Whisper only; Interval and Dual Proc
 model falls behind it merges up to 3 intervals per call, and beyond 30 s of backlog it skips old audio to
 return to live. For known recordings, it holds back the producer at 30 seconds of buffered audio
 and returns every interval, including the short tail. `is_recording` in `core/stream_source.py`
-selects the policy. A recorded source ends after its first playback.
+guesses from the address and `resolve_recording` replaces the guess with what the server delivers. A recorded source ends after its first playback.
 
 ### Process Management
 `ProcessManager.cleanup_all()` requests termination for registered children, waits for a grace

@@ -1,5 +1,18 @@
 # Stream Whisperer test results
 
+## v1.1.4 · Windows · 24 December 2026
+
+| Check | Result |
+| --- | --- |
+| Test scripts | All 17 passed with ctranslate2 4.8.2 and streamlink 8.4.0, and again with 4.9.4 and 8.6.3. |
+| Live Twitch | One public channel on CUDA with the small model. Audio in 3.8 s, average delay 0.5 s, Force Reconnect back in 1.7 s, Stop in 0.5 s. |
+| Real sites | A Dailymotion video and a public HLS playlist were read as recordings, and a YouTube live stream as live. Streamlink refused two finished YouTube videos. |
+| Credential store | A throwaway secret was stored, read back and deleted in Windows Credential Manager. |
+
+GUI tests failed on timing while Windows itself stalled window calls. The same scripts, and unchanged
+v1.1.3 code, stalled in the same way. All passed once it cleared. Native macOS, a real proxy service
+and a session of several hours were outside this run.
+
 ## v1.1.3 · Windows · 23 December 2026
 
 Run the standalone scripts listed in [AGENTS.md](../../AGENTS.md) from the activated virtual

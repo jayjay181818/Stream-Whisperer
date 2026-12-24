@@ -11,6 +11,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+import unittest.mock
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -79,6 +80,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 @unittest.skipUnless(shutil.which("ffmpeg"), "Requires FFmpeg on PATH")
 class StreamSourceTests(unittest.TestCase):
+    def test_protected_video_stops_with_an_explanation(self):
+        """Streamlink will never open it, so retrying every ten seconds is pointless."""
+        from streamlink.exceptions import PluginError
+
+        error = PluginError("This plugin does not support protected videos, try yt-dlp instead")
+        with unittest.mock.patch("streamlink.Streamlink.streams", side_effect=error):
+            with self.assertRaisesRegex(stream_source.PermanentStreamError, "protected video"):
+                stream_source.open_stream_audio("https://www.youtube.com/watch?v=sample")
+
     @classmethod
     def setUpClass(cls):
         cls.directory = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)

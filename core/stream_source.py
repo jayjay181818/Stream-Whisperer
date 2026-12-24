@@ -478,7 +478,11 @@ def open_stream_audio(url, preferred_quality='audio_only', *, direct_url=False,
             hooks.remove(remember)
     except NoPluginError:
         raise PermanentStreamError("Unsupported stream URL. Check the address or use Direct URL for media.") from None
-    except (StreamlinkError, ConnectionError, TimeoutError):
+    except (StreamlinkError, ConnectionError, TimeoutError) as exc:
+        if "protected videos" in str(exc):
+            # Streamlink opens YouTube live streams but refuses many finished videos. Retrying can't help.
+            raise PermanentStreamError(
+                "Streamlink can't open this protected video. Download it, then open the file with Direct URL.") from None
         # Do not include signed URLs, proxy credentials or auth headers in diagnostics.
         raise StreamUnavailableError("Streamlink could not reach or open the stream.") from None
     finally:
