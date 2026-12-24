@@ -258,6 +258,7 @@ class StreamAudio:
         self._evidence_ready = threading.Event()
         if evidence is None:
             self._evidence_ready.set()
+        self._error_thread = None
         self._stream_fd = stream_fd
         self._pump_thread = pump_thread
         self._session = session
@@ -285,6 +286,21 @@ class StreamAudio:
         finally:
             self._evidence_ready.set()
 
+    def watch_errors(self):
+        """FFmpeg exits 0 when a download is cut short, so look for the error it prints."""
+        def run(pipe):
+            try:
+                for line in pipe:
+                    # The text can include a signed URL. Keep only the outcome.
+                    if b"ends prematurely" in line or b"Error during demuxing" in line:
+                        self._read_error.set()
+            except (OSError, ValueError):
+                pass  # pipe closed while stopping
+
+        self._error_thread = threading.Thread(
+            target=run, args=(self.process.stderr,), daemon=True, name="stream-audio-errors")
+        self._error_thread.start()
+
     def start_probe(self):
         threading.Thread(target=self._collect_evidence, daemon=True, name="stream-audio-probe").start()
 
@@ -301,6 +317,8 @@ class StreamAudio:
             exit_code = self.process.wait(timeout=1)
         except subprocess.TimeoutExpired:
             raise PermanentStreamError("FFmpeg did not finish decoding the recording.") from None
+        if self._error_thread is not None:
+            self._error_thread.join(1)
         if exit_code or self._read_error.is_set():
             raise PermanentStreamError("Recording interrupted. The transcript may be incomplete.")
 
@@ -348,14 +366,18 @@ def open_stream_audio(url, preferred_quality='audio_only', *, direct_url=False,
         StreamUnavailableError: the URL has no playable streams (e.g. channel offline).
     """
     if direct_url:
-        output = _pcm_output(ffmpeg.input(url, loglevel="panic"))
+        remote = urlsplit(url).scheme in ("http", "https")
+        output = _pcm_output(ffmpeg.input(url, loglevel="error" if remote else "panic"))
         if _is_stdin(url):
             # The media itself arrives on standard input, and reopening it can't help.
             return StreamAudio(popen(ffmpeg.compile(output), stdout=subprocess.PIPE))
         # FFmpeg reads commands such as "q" from an inherited terminal.
         args = ffmpeg.compile(output.global_args("-nostdin"))
-        audio = StreamAudio(popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE),
+        pipes = {"stderr": subprocess.PIPE} if remote else {}
+        audio = StreamAudio(popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, **pipes),
                             evidence=lambda: _probe_direct_url(url), stall_seconds=DIRECT_STALL_SECONDS)
+        if remote:
+            audio.watch_errors()
         audio.start_probe()
         return audio
 

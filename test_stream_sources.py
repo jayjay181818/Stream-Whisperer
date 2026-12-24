@@ -52,14 +52,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.endless(name)
             if name == "live-ended.m3u8":
                 name = "live.m3u8" if not self.server.ended.is_set() else "vod.m3u8"
-            path = self.server.folder / name
+            path = self.server.folder / name.partition("?")[0]
             if not path.is_file():
                 return self.send_error(404)
             data = path.read_bytes()
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            self.wfile.write(data[:len(data) // 2] if "?cut" in self.path else data)
         except OSError:
             pass  # the client closed the connection
 
@@ -161,6 +161,14 @@ class StreamSourceTests(unittest.TestCase):
             self.check_recording("cli", name, True)
         self.check_recording("gui", "vod.m3u8", True)
 
+    def test_recording_cut_short_is_not_reported_as_finished(self):
+        for app, name in (("cli", "vod.ogg?cut"), ("gui", "vod.mp3?cut")):
+            with self.subTest(app=app, name=name):
+                seconds, retries, messages = self.play(app, name, direct=True)
+                self.assertGreater(seconds, SECONDS / 4)
+                self.assertEqual(retries, 0)
+                self.assertNotIn("Recording finished", messages)
+
     def test_dropped_radio_reconnects(self):
         for app, name in (("cli", "radio.mp3"), ("gui", "radio.mp3"), ("cli", "chunkless.mp3")):
             with self.subTest(app=app, name=name):
@@ -214,6 +222,8 @@ class StreamSourceTests(unittest.TestCase):
             source.process.kill()
             source.process.wait()
             source.process.stdout.close()
+            if source.process.stderr is not None:
+                source.process.stderr.close()
             source.close()
 
     def test_evidence_decides_and_unknown_inputs_keep_the_guess(self):
