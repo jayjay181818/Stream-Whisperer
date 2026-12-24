@@ -94,6 +94,7 @@ class SecureSettingsTests(unittest.TestCase):
 
     def notice(self, window):
         self.assertFalse(window._secret_notice.isHidden())
+        self.assertIn("Problem with", window._secret_notice.text())
         self.assertNotIn("S3CRET", window._secret_notice.toolTip() + window._secret_notice.text())
         return window._secret_notice.toolTip()
 
@@ -133,6 +134,7 @@ class SecureSettingsTests(unittest.TestCase):
                 self.assertEqual(window.twitch_token_input.text(), TOKEN)
                 self.assertEqual(window.proxy_password_input.text(), PASSWORD)
                 self.assertIn("still saved as plain text", self.notice(window))
+                self.assertLess(window.minimumSizeHint().width(), window.width())
                 window.interval_spin.setValue(9)
                 window.close()
                 self.assertEqual(self.settings.value("twitch_auth_token"), TOKEN)

@@ -1580,6 +1580,7 @@ class MainWindow(QMainWindow):
         self._unsaved_secrets = set()  # the user's changes that the store refused
         self._secret_notice = QLabel()
         self._secret_notice.setVisible(False)
+        self._secret_notice.setMinimumWidth(1)  # long text must not widen the window
         self.status_bar.addPermanentWidget(self._secret_notice)
 
         self._save_timer = QTimer(self)
@@ -1678,7 +1679,7 @@ class MainWindow(QMainWindow):
         if text == self._secret_notice.toolTip():
             return
         names = " and ".join(self._secret_fields[key][0] for key in self._secret_problems)
-        self._secret_notice.setText(f"⚠ Problem saving {names}" if names else "")
+        self._secret_notice.setText(f"⚠ Problem with {names} (hover for details)" if names else "")
         self._secret_notice.setToolTip(text)
         self._secret_notice.setVisible(bool(text))
         if text:

@@ -56,17 +56,17 @@ class SecretStore:
             # One service per secret: Windows rewrites entries that share a service name.
             return getattr(self._backend, method)(f"{SERVICE}/{name}", name, *args)
         except Exception as exc:
-            problem = f"could not {action} the credential store ({type(exc).__name__})"
+            problem = f"the credential store could not be {action} ({type(exc).__name__})"
         # Raised outside the handler so the original exception isn't attached as context.
         raise SecretStoreError(problem)
 
     def get(self, name):
         """The stored secret, or None if there isn't one."""
-        return self._call("read from", "get_password", name)
+        return self._call("read", "get_password", name)
 
     def set(self, name, value):
         """Store a secret and read it back. Raises unless the store returns the same value."""
-        self._call("write to", "set_password", name, value)
+        self._call("updated", "set_password", name, value)
         problem = None
         try:
             if self.get(name) != value:
@@ -84,4 +84,4 @@ class SecretStore:
     def delete(self, name):
         """Remove a secret. It is not an error if there is none."""
         if self.get(name) is not None:
-            self._call("delete from", "delete_password", name)
+            self._call("updated", "delete_password", name)
