@@ -19,6 +19,7 @@ from gui.style import (
 )
 from gui.panels import ConnectionBar, TranscriptPanel, SettingsPanel
 from core.stream_source import build_proxy_url, check_proxy_connection
+from core.whisper_options import model_note, model_problem
 
 
 class _ProxyCheck(QObject):
@@ -519,6 +520,7 @@ class MainWindow(QMainWindow):
         sp = self.settings_panel
         self.status_label = sp.status_label
         self.language_combo = sp.language_combo
+        self.model_note_label = sp.model_note_label
         self.interval_spin = sp.interval_spin
         self.quality_combo = sp.quality_combo
         self.beam_spin = sp.beam_spin
@@ -621,6 +623,8 @@ class MainWindow(QMainWindow):
         for control in (self.model_combo, self.task_combo, self.language_combo, self.quality_combo,
                         self.device_combo, self.proxy_type_combo):
             control.currentTextChanged.connect(self._next_session_hint)
+        for control in (self.model_combo, self.task_combo, self.language_combo):
+            control.currentTextChanged.connect(self._update_model_note)
         for control in (self.interval_spin, self.beam_spin, self.best_spin, self.proxy_port_spin):
             control.valueChanged.connect(self._next_session_hint)
         for control in (self.vad_check, self.direct_url_check, self.lock_language_check, self.low_latency_check,
@@ -628,6 +632,15 @@ class MainWindow(QMainWindow):
             control.toggled.connect(self._next_session_hint)
         for control in (self.url_input, self.proxy_host_input, self.proxy_username_input, self.proxy_password_input):
             control.textEdited.connect(self._next_session_hint)
+
+    def _update_model_note(self, *_):
+        """Say what the chosen model can't do before the session starts."""
+        model, _backend = self.model_manager.parse_model_selection(self.model_combo.currentText())
+        task = self.task_combo.currentText()
+        note = model_problem(model, task, self.language_combo.language()) or model_note(model, task) or ""
+        self.model_note_label.setText(note)
+        self.model_note_label.setVisible(bool(note))
+        self.model_combo.setToolTip(note)
 
     def _next_session_hint(self, *_):
         if self.audio_worker is not None and not self._stopping:
@@ -798,7 +811,7 @@ class MainWindow(QMainWindow):
             'url': self.url_input.text().strip(),
             'model': model_name,
             'task': self.task_combo.currentText(),
-            'language': None if self.language_combo.currentText() == 'auto' else self.language_combo.currentText(),
+            'language': None if self.language_combo.language() == 'auto' else self.language_combo.language(),
             'interval': self.interval_spin.value(),
             'preferred_quality': self.quality_combo.currentText(),
             'beam_size': None if self.beam_spin.value() == 0 else self.beam_spin.value(),
@@ -901,6 +914,10 @@ class MainWindow(QMainWindow):
             config = self.get_config()
             if not config["url"]:
                 QMessageBox.warning(self, "Error", "Please enter a stream URL")
+                return
+            problem = model_problem(config["model"], config["task"], config["language"])
+            if problem:
+                QMessageBox.warning(self, "Model", problem)
                 return
             self._prior_save_warning = self._save_warning
             self.save_logs_check.setText(self._save_logs_caption)
@@ -1576,7 +1593,7 @@ class MainWindow(QMainWindow):
     def _restore_settings(self):
         self.url_input.setText(self.settings.value('url', ''))
         self.model_combo.setCurrentText(self.settings.value('model', 'small'))
-        self.language_combo.setCurrentText(self.settings.value('language', 'auto'))
+        self.language_combo.set_language(self.settings.value('language', 'auto'))
 
         self.task_combo.setCurrentText(self.settings.value("task", self.task_combo.currentText()))
         self.interval_spin.setValue(self.settings.value("interval", self.interval_spin.value(), type=int))
@@ -1667,7 +1684,7 @@ class MainWindow(QMainWindow):
             return
         self.settings.setValue('url', self.url_input.text())
         self.settings.setValue('model', self.model_combo.currentText())
-        self.settings.setValue('language', self.language_combo.currentText())
+        self.settings.setValue('language', self.language_combo.language())
 
         self.settings.setValue("task", self.task_combo.currentText())
         self.settings.setValue("interval", self.interval_spin.value())

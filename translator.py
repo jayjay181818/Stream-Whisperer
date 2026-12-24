@@ -45,6 +45,10 @@ from core.retry_policy import (
 )
 from core.stream_source import is_recording, open_stream_audio
 from core.audio_reader import PcmReader
+from core.whisper_options import (
+    FASTER_WHISPER_MODELS, LANGUAGES, WHISPER_MODELS, decode_task, is_english_only, model_note, model_problem,
+    resolve_language,
+)
 
 
 def is_openai_whisper_available():
@@ -509,16 +513,16 @@ def cli():
     parser = argparse.ArgumentParser(description="Parameters for translator.py")
     parser.add_argument('URL', type=str, help='Stream website and channel name, e.g. twitch.tv/forsen')
     parser.add_argument('--model', type=str,
-                        choices=['tiny', 'tiny.en', 'small', 'small.en', 'medium', 'medium.en', 'large', 'large-v3'],
+                        choices=FASTER_WHISPER_MODELS,
                         default='small',
                         help='Model to be used for generating audio transcription. Smaller models are faster and use '
-                             'less VRAM, but are also less accurate. .en models are more accurate but only work on '
-                             'English audio.')
+                             'less VRAM, but are also less accurate. .en and distil models only work on English '
+                             'audio, and distil models need faster-whisper. Turbo models cannot translate.')
     parser.add_argument('--task', type=str, choices=['transcribe', 'translate'], default='translate',
                         help='Whether to transcribe the audio (keep original language) or translate to English.')
     parser.add_argument('--language', type=str, default='auto',
                         help='Language spoken in the stream. Default option is to auto detect the spoken language. '
-                             'See https://github.com/openai/whisper for available languages.')
+                             'Give a name or code, such as Japanese or ja.')
     parser.add_argument('--interval', type=int, default=5,
                         help='Interval between calls to the language model in seconds.')
     parser.add_argument('--history_buffer_size', type=int, default=0,
@@ -585,10 +589,11 @@ def cli():
         parser.error("--interval must be between 1 and 30 seconds")
     if args["history_buffer_size"] < 0 or args["beam_size"] < 0 or args["best_of"] < 1:
         parser.error("History size and beam size must be non-negative. --best_of must be positive.")
-    language = args["language"].strip().lower()
-    aliases = {"english": "en", "japanese": "ja", "french": "fr", "spanish": "es", "german": "de",
-               "chinese": "zh", "italian": "it", "korean": "ko", "russian": "ru", "portuguese": "pt"}
-    args["language"] = aliases.get(language, language)
+    language = resolve_language(args["language"])
+    if language is None:
+        parser.error(f"Unknown language '{args['language']}'. Use --language auto, or one of: "
+                     + ", ".join(f"{code} ({name})" for code, name in sorted(LANGUAGES.items())))
+    args["language"] = language
     args["use_vad"] = not args.pop("disable_vad")
     args["low_latency"] = not args.pop("disable_low_latency")
     use_faster_whisper = args.pop("use_faster_whisper")
@@ -615,16 +620,23 @@ def cli():
         if args.pop(legacy):
             print(f"--{legacy} is ignored: reconnection uses a fixed 10 s retry policy.")
 
-    if args["model"].endswith(".en"):
-        if args["language"] not in ("auto", "en"):
-            parser.error("English-only models require --language en or auto")
-        args["language"] = "en"
+    using_faster_whisper = use_faster_whisper or auto_faster_whisper
+    # A model folder replaces --model, so the limits of the named model don't apply to it.
+    if not (using_faster_whisper and faster_whisper_model_path):
+        model = args["model"]
+        if not using_faster_whisper and model not in WHISPER_MODELS:
+            parser.error(f"The {model} model needs faster-whisper. Add --use_faster_whisper.")
+        problem = model_problem(model, args["task"], args["language"])
+        if problem:
+            parser.error(problem)
+        note = model_note(model, args["task"])
+        if note:
+            print(f"Note: {note}")
+        if is_english_only(model):
+            args["language"] = "en"
+        args["task"] = decode_task(model, args["task"], args["language"])
     if args["language"] == "auto":
         args["language"] = None
-    elif (use_faster_whisper or auto_faster_whisper) and not (
-        2 <= len(args["language"]) <= 3 and args["language"].isalpha()
-    ):
-        parser.error("Use an ISO language code such as en or ja, or --language auto.")
 
     if args['beam_size'] == 0:
         args['beam_size'] = None
