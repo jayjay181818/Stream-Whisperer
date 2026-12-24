@@ -23,7 +23,7 @@ Stream Whisperer is a powerful application that provides real-time transcription
   - **CUDA (NVIDIA)**: GPU acceleration with automatic fallback to CPU
   - **MPS (Apple)**: Metal Performance Shaders for PyTorch models
 - **Voice Activity Detection**: Silero VAD for improved accuracy
-- **Language Auto-Detection**: Supports 100+ languages
+- **Language Auto-Detection**: Supports 100 languages
 
 ### 🔄 **Robust Connectivity**
 - **Auto-Reconnection**: Handles temporary network issues automatically
@@ -212,18 +212,24 @@ python translator.py "recording.mp4" --direct_url --task transcribe --save_trans
 **Model Sizes (Both Engines):**
 | Model | Size | Speed | Accuracy | VRAM Usage |
 |-------|------|-------|----------|------------|
-| `tiny` | 39 MB | Fastest | Good | ~1GB |
-| `small` | 244 MB | Fast | Better | ~2GB |
-| `medium` | 769 MB | Moderate | Great | ~5GB |
-| `large` | 1550 MB | Slower | Best | ~10GB |
+| `tiny` | 75 MB | Fastest | Good | ~1GB |
+| `base` | 145 MB | Very fast | Fair | ~1GB |
+| `small` | 485 MB | Fast | Better | ~2GB |
+| `medium` | 1.5 GB | Moderate | Great | ~5GB |
+| `large-v2`, `large-v3` (`large`) | 3 GB | Slower | Best | ~10GB |
+| `large-v3-turbo` (`turbo`) | 1.6 GB | Fast | Great | ~6GB |
+
+- Turbo models can't translate. Use them with the **transcribe** task.
+- Models ending in `.en`, and the `distil-` models, only understand English. The `distil-` models need
+  faster-whisper.
 
 ### Command Line Options
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--model` | `small` | Whisper model size (tiny, small, medium, large) |
+| `--model` | `small` | Whisper model (see the table above; `--help` lists them all) |
 | `--task` | `translate` | transcribe (original language) or translate (to English) |
-| `--language` | `auto` | Source language (auto-detect or specific) |
+| `--language` | `auto` | Source language as a name or code, such as `Japanese` or `ja` |
 | `--interval` | `5` | Processing interval in seconds, from 1 to 30 |
 | `--preferred_quality` | `audio_only` | Stream quality preference |
 | `--disable_low_latency` | `False` | Turn off Twitch low-latency streaming |

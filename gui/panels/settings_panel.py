@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt
 
 from gui.style import perf_bar_style
 from .collapsible import CollapsibleSection
+from .language_combo import LanguageCombo
 
 
 def _spin_row(label_text, spin):
@@ -94,8 +95,14 @@ class SettingsPanel(QWidget):
     def _build_transcription_section(self, parent_layout):
         body = self._add_section(parent_layout, 'transcription', "Transcription", expanded=True)
 
-        self.language_combo = QComboBox()
-        self.language_combo.addItems(['auto', 'en', 'es', 'fr', 'de', 'it', 'pt', 'ru', 'ja', 'ko'])
+        # What the chosen model can't do, such as translate
+        self.model_note_label = QLabel()
+        self.model_note_label.setObjectName("modelNote")
+        self.model_note_label.setWordWrap(True)
+        self.model_note_label.hide()
+        body.addWidget(self.model_note_label)
+
+        self.language_combo = LanguageCombo()
         body.addLayout(_combo_row("Language:", self.language_combo))
 
         self.interval_spin = QSpinBox()

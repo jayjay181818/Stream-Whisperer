@@ -11,8 +11,9 @@ import importlib.util
 # Add parent directory for imports
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# Import shared utilities
-
+from core.whisper_options import (
+    FASTER_WHISPER_MODELS, MODEL_SIZES, WHISPER_CPP_MODELS, WHISPER_MODELS, is_english_only,
+)
 
 
 class ModelManager(QObject):
@@ -27,11 +28,7 @@ class ModelManager(QObject):
     model_error = Signal(str)  # error message
     models_detected = Signal(dict)  # available models
     
-    # Standard Whisper model sizes
-    WHISPER_MODELS = [
-        'tiny', 'tiny.en', 'small', 'small.en', 
-        'medium', 'medium.en', 'large', 'large-v3'
-    ]
+    WHISPER_MODELS = WHISPER_MODELS
     
     def __init__(self):
         super().__init__()
@@ -66,8 +63,7 @@ class ModelManager(QObject):
         if importlib.util.find_spec('faster_whisper') is not None:
             try:
                 # Modern faster-whisper can auto-download standard Whisper models from HF.
-                # So expose the same list as OpenAI Whisper by default.
-                detected['faster_whisper'] = self.WHISPER_MODELS.copy()
+                detected['faster_whisper'] = FASTER_WHISPER_MODELS.copy()
 
                 # Additionally, if the user has local CT2-converted models, include them as well.
                 model_paths = [
@@ -91,7 +87,7 @@ class ModelManager(QObject):
             try:
                 # Try pywhispercpp first (more reliable)
                 from pywhispercpp.model import Model
-                detected['whisper_cpp'] = self.WHISPER_MODELS.copy()
+                detected['whisper_cpp'] = WHISPER_CPP_MODELS.copy()
             except ImportError:
                 # Fallback to whispercpp
                 if importlib.util.find_spec('whispercpp') is not None:
@@ -100,7 +96,7 @@ class ModelManager(QObject):
                         # Test if the API is compatible by checking basic functionality
                         if hasattr(whispercpp, 'Whisper') and hasattr(whispercpp.Whisper, 'from_pretrained'):
                             # whisper.cpp supports standard Whisper model sizes
-                            detected['whisper_cpp'] = self.WHISPER_MODELS.copy()
+                            detected['whisper_cpp'] = WHISPER_CPP_MODELS.copy()
                     except Exception:
                         # If there are any compatibility issues, don't expose whisper.cpp
                         detected['whisper_cpp'] = []
@@ -121,22 +117,10 @@ class ModelManager(QObject):
             'type': model_type,
             'available': self.is_model_available(model_name, model_type),
             'size': 'unknown',
-            'languages': 'multilingual' if not model_name.endswith('.en') else 'english'
+            'languages': 'english' if is_english_only(model_name) else 'multilingual'
         }
         
-        # Add size estimates (approximate)
-        size_estimates = {
-            'tiny': '39 MB',
-            'tiny.en': '39 MB', 
-            'small': '244 MB',
-            'small.en': '244 MB',
-            'medium': '769 MB',
-            'medium.en': '769 MB',
-            'large': '1550 MB',
-            'large-v3': '~1550 MB'
-        }
-        
-        info['size'] = size_estimates.get(model_name, size_estimates.get(model_name.replace('-v2', '').replace('-v3', ''), 'unknown'))
+        info['size'] = MODEL_SIZES.get(model_name.removesuffix('.en'), 'unknown')
         
         return info
     
@@ -220,7 +204,7 @@ class ModelManager(QObject):
         }
         
         # Check if Metal device is requested - force whisper.cpp on macOS
-        if device == 'metal' and sys.platform == 'darwin':
+        if device == 'metal' and sys.platform == 'darwin' and model_name in WHISPER_CPP_MODELS:
             # Override to use whisper.cpp regardless of original model_type
             config['model_type'] = 'whisper_cpp'
             config['whisper_cpp_args'] = {

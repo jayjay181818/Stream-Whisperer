@@ -11,6 +11,8 @@ def load_whisper_cpp(name, use_gpu=True):
         factory = getattr(Whisper, "from_pretrained", Whisper)
         kwargs = {"use_gpu": use_gpu} if "use_gpu" in inspect.signature(factory).parameters else {}
         return factory(name, **kwargs)
+    # pywhispercpp has no unversioned names.
+    name = {"large": "large-v3", "turbo": "large-v3-turbo"}.get(name, name)
     return Model(name, n_threads=4 if use_gpu else 8)
 
 

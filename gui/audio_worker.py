@@ -52,6 +52,7 @@ from core.stream_source import (
 from core.audio_reader import PcmReader, SAMPLE_RATE
 from core.streaming import StreamingTranscriber, ends_sentence
 from core.whisper_cpp import load_whisper_cpp, transcribe_whisper_cpp
+from core.whisper_options import decode_task, is_english_only, model_problem
 
 # Catch-up policy when the model can't keep up with the stream
 MAX_MERGED_INTERVALS = 3   # process up to this many intervals in one model call when behind
@@ -358,9 +359,11 @@ class AudioWorker(QThread):
 
         model_name = self.config.get('model', 'small')
         language = self.config.get('language')
-        if model_name.endswith(".en"):
-            if language and language != "en":
-                raise ValueError("Select a multilingual model for non-English audio.")
+        task = self.config.get('task', 'transcribe')
+        problem = model_problem(model_name, task, language)
+        if problem:
+            raise ValueError(problem)
+        if is_english_only(model_name):
             language = "en"
         interval = self.config.get('interval', 5)
         if not 1 <= interval <= 30:
@@ -383,6 +386,8 @@ class AudioWorker(QThread):
             'decode_options': {k: v for k, v in self.config.items()
                              if k in ['beam_size', 'best_of', 'task']}
         }
+        if 'task' in self.config:
+            self.processing_config['decode_options']['task'] = decode_task(model_name, task, language)
 
         # Prepare rolling buffer parameters (history + current interval)
         self._rolling_audio = np.zeros(0, dtype=np.float32)
