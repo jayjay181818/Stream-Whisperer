@@ -635,6 +635,7 @@ class MainWindow(QMainWindow):
         self.transcript_panel.clear_cancel_btn.clicked.connect(self.clear_bar.hide)
         self.transcript_panel.clear_confirm_btn.clicked.connect(self._discard_transcript)
         self.detach_btn.clicked.connect(self.toggle_detach_transcript)
+        self.transcript_panel.reattach_btn.clicked.connect(self.toggle_detach_transcript)
         self.minimal_mode_btn.clicked.connect(self.toggle_minimal_mode)
         self.transcript_panel.exit_minimal_btn.clicked.connect(self.exit_minimal_mode)
         self.always_on_top_btn.clicked.connect(self.toggle_always_on_top)
@@ -1617,6 +1618,7 @@ class MainWindow(QMainWindow):
             self.transcript_display.setHtml(content)
             self._save_overlay_geometry()
             self.detached_window.hide()
+            self.transcript_panel.detached_notice.hide()
             self.transcript_display.show()
             self.on_main_search_changed(self.main_search_input.text())
             _scroll_to_bottom(self.transcript_display)
@@ -1632,7 +1634,9 @@ class MainWindow(QMainWindow):
             self.detached_window.raise_()
             _scroll_to_bottom(self.detached_window.transcript_display)
             self.transcript_display.hide()
-            
+            self.scroll_indicator.hide()
+            self.transcript_panel.detached_notice.show()
+
             self.detach_btn.setText("Attach")
             self.detach_btn.setToolTip("Attach transcript back to main window")
             self.is_transcript_detached = True

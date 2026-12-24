@@ -200,6 +200,26 @@ class TranscriptPanel(QWidget):
         self.main_transcript_display.setAcceptRichText(True)
         layout.addWidget(self.main_transcript_display, 1)
 
+        # --- Stands in for the transcript while it is detached, so the rows around it stay put ---
+        self.detached_notice = QWidget()
+        self.detached_notice.setObjectName("detachedNotice")
+        self.detached_notice.setVisible(False)
+        notice = QVBoxLayout(self.detached_notice)
+        notice.setSpacing(8)
+        notice.addStretch()
+        for text, name in (("Captions are in the overlay window", "noticeTitle"),
+                           ("Filters and display options here still apply to it.", "noticeText")):
+            label = QLabel(text)
+            label.setObjectName(name)
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setWordWrap(True)
+            notice.addWidget(label)
+        self.reattach_btn = QPushButton("Bring Captions Back")
+        notice.addSpacing(6)
+        notice.addWidget(self.reattach_btn, 0, Qt.AlignmentFlag.AlignHCenter)
+        notice.addStretch()
+        layout.addWidget(self.detached_notice, 1)
+
         # --- Scroll-paused indicator pill ---
         self.scroll_indicator = QLabel("Scroll paused — scroll to bottom to resume auto-scroll")
         self.scroll_indicator.setObjectName("scroll_indicator")

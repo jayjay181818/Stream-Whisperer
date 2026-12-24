@@ -500,6 +500,19 @@ QWidget#connectionBar QLabel {{
     color: {t.TEXT_MUTED};
 }}
 
+/* ===== Shown in place of a detached transcript ===== */
+QWidget#detachedNotice {{
+    background-color: {t.BG_TRANSCRIPT};
+    border: 1px solid {t.BORDER_SUBTLE};
+    border-radius: {t.RADIUS_LG}px;
+}}
+
+QLabel#noticeTitle {{
+    color: {t.TEXT};
+    font-size: 16px;
+    font-weight: 600;
+}}
+
 /* ===== Minimal mode drag strip ===== */
 QWidget#minimalBar {{
     background-color: {t.BG_SURFACE};

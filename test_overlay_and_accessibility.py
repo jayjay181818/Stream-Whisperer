@@ -238,6 +238,28 @@ class MinimalModeTests(WindowTests):
         self.assertIn("Do not lose me", window.transcript_display.toPlainText())
 
 
+class DetachedLayoutTests(WindowTests):
+    def test_controls_stay_where_they_were_while_detached(self):
+        window = self.window()
+        self.caption(window)
+        app.processEvents()
+        panel = window.transcript_panel
+        rows = (panel.toolbar_widget, panel.action_row_widget)
+        before = [row.geometry() for row in rows]
+        window.toggle_detach_transcript()
+        app.processEvents()
+        self.assertEqual([row.geometry() for row in rows], before)
+        self.assertTrue(panel.detached_notice.isVisible())
+        self.assertGreater(panel.detached_notice.height(), 300)
+
+        panel.reattach_btn.click()
+        app.processEvents()
+        self.assertFalse(window.is_transcript_detached)
+        self.assertFalse(panel.detached_notice.isVisible())
+        self.assertTrue(window.transcript_display.isVisible())
+        self.assertEqual([row.geometry() for row in rows], before)
+
+
 class ClearTests(WindowTests):
     def test_clear_asks_first_and_captions_keep_arriving(self):
         window = self.window()
