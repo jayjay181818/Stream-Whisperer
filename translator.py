@@ -44,7 +44,7 @@ from core.retry_policy import (
     StreamUnavailableError,
     wait_for_retry_delay,
 )
-from core.stream_source import is_recording, open_stream_audio
+from core.stream_source import StreamAudio, is_recording, open_stream_audio, resolve_recording
 from core.audio_reader import PcmReader
 
 MAX_CONSECUTIVE_ERRORS = 5  # failed chunks in a row before the session stops (same as the GUI)
@@ -215,7 +215,11 @@ def handle_audio_stream(ffmpeg_process, model_obj, vad_obj, processing_config, f
         processing_config: Dict with interval, history_buffer_size, language, decode_options
         faster_whisper_args: faster-whisper configuration (can be None)
     """
-    reader = PcmReader(ffmpeg_process.stdout, recording=processing_config.get("recording", False))
+    source = processing_config.get("source")
+    processing_config["recording"] = resolve_recording(
+        source, processing_config.get("recording", False), "media_seconds" in processing_config, should_stop)
+    reader = PcmReader(ffmpeg_process.stdout, recording=processing_config["recording"],
+                       stall_seconds=source.stall_seconds if isinstance(source, StreamAudio) else None)
     try:
         if not reader.wait_for_audio(should_stop):
             if reader.recording:
@@ -462,17 +466,18 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
                 logger.info("Opening stream...")
                 process, source = open_stream(url, direct_url, preferred_quality, low_latency)
                 manager.register_process(process)
+                processing_config["source"] = source
                 received = handle_audio_stream(
                     process, model_obj, vad_obj, processing_config, faster_whisper_args,
                     saved, on_audio=audio_received, should_stop=should_stop,
                 )
                 if received is False:
                     raise StreamUnavailableError("No audio received")
-                if recording:
+                if processing_config["recording"]:
                     source.check_recording()
-                logger.info("Recording finished" if recording else "Stream ended")
+                logger.info("Recording finished" if processing_config["recording"] else "Stream ended")
             except (StreamUnavailableError, ConnectionError, TimeoutError) as exc:
-                if recording or not auto_reconnect:
+                if processing_config["recording"] or not auto_reconnect:
                     raise
                 logger.warning("Connection interrupted: %s", exc)
             finally:
@@ -484,7 +489,7 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
                         source.close()
                 cleaning_up = False
 
-            if recording or not auto_reconnect or interrupted:
+            if processing_config["recording"] or not auto_reconnect or interrupted:
                 break
             attempts += 1
             retry.mark_offline()
