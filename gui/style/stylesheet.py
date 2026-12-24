@@ -670,6 +670,9 @@ def detached_stylesheet(value: int, caption_px: int = t.TRANSCRIPT_FONT_PX) -> s
             placeholder-text-color: {t.TEXT_MUTED};
             padding: 3px 8px;
         }}
+        QSlider {{
+            background: transparent;
+        }}
         QSlider::groove:horizontal {{
             background-color: rgba({raised_rgb}, {controls_alpha});
             height: 4px;

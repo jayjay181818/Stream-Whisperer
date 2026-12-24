@@ -147,13 +147,14 @@ class TranscriptPanel(QWidget):
         display.setContentsMargins(0, 0, 0, 0)
         display.setSpacing(6)
 
-        display.addWidget(QLabel("Text Size:"))
         self.caption_size_spin = QSpinBox()
         self.caption_size_spin.setAccessibleName("Caption text size")
         self.caption_size_spin.setToolTip("Caption text size here and in the overlay")
         self.caption_size_spin.setRange(*tokens.TRANSCRIPT_FONT_PX_RANGE)
         self.caption_size_spin.setValue(tokens.TRANSCRIPT_FONT_PX)
+        self.caption_size_spin.setPrefix("Text: ")
         self.caption_size_spin.setSuffix(" px")
+        self.caption_size_spin.setFixedWidth(108)
         display.addWidget(self.caption_size_spin)
 
         display.addWidget(QLabel("Non-English Color:"))
