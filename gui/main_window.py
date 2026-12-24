@@ -18,6 +18,7 @@ from gui.style import (
     colored_line, non_english_color, tokens
 )
 from gui.panels import ConnectionBar, TranscriptPanel, SettingsPanel
+from core.secret_store import SecretStore, SecretStoreError, SecretStoreUnavailable
 from core.stream_source import build_proxy_url, check_proxy_connection
 
 
@@ -401,6 +402,7 @@ class MainWindow(QMainWindow):
         self.setup_model_manager()
         self.setup_export_manager()
         self.setup_shortcuts()
+        self._setup_settings_saving()
         self.load_settings()
         # Theme is now applied globally by theme_manager in gui_translator.py
         # Note: debug log connections are set when worker is created
@@ -415,6 +417,7 @@ class MainWindow(QMainWindow):
             transparency = self.settings.value('transparency', 100, type=int)
             self._detached_window.transparency_slider.setValue(transparency)
             self._detached_window.on_transparency_changed(transparency)
+            self._detached_window.transparency_slider.valueChanged.connect(self._schedule_save)
         return self._detached_window
 
     def init_ui(self):
@@ -1565,6 +1568,123 @@ class MainWindow(QMainWindow):
             self.detach_btn.setToolTip("Attach transcript back to main window")
             self.is_transcript_detached = True
 
+    def _setup_settings_saving(self):
+        """Save shortly after any change, so a crash doesn't lose it."""
+        self._secret_store = SecretStore()
+        self._secret_fields = {
+            'proxy_password': ("proxy password", self.proxy_password_input),
+            'twitch_auth_token': ("Twitch token", self.twitch_token_input),
+        }
+        self._handled_secrets = {}  # field text already loaded, stored, or tried
+        self._secret_problems = {}  # key -> message for the user
+        self._unsaved_secrets = set()  # the user's changes that the store refused
+        self._secret_notice = QLabel()
+        self._secret_notice.setVisible(False)
+        self._secret_notice.setMinimumWidth(1)  # long text must not widen the window
+        self.status_bar.addPermanentWidget(self._secret_notice)
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(1000)
+        self._save_timer.timeout.connect(self.save_settings)
+        for combo in (self.model_combo, self.language_combo, self.task_combo, self.quality_combo, self.device_combo,
+                      self.proxy_type_combo, self.transcript_format_combo, self.log_level_combo,
+                      self.non_english_color_combo, self.language_display_combo):
+            combo.currentTextChanged.connect(self._schedule_save)
+        for spin in (self.interval_spin, self.beam_spin, self.best_spin, self.proxy_port_spin):
+            spin.valueChanged.connect(self._schedule_save)
+        for button in (self.vad_check, self.direct_url_check, self.proxy_enabled_check, self.always_on_top_btn,
+                       self.save_transcripts_check, self.save_logs_check, self.hide_english_check,
+                       self.auto_reconnect_check, self.dual_processing_check, self.low_latency_check,
+                       self.lock_language_check, self.streaming_mode_check):
+            button.toggled.connect(self._schedule_save)
+        for field in (self.url_input, self.proxy_host_input, self.proxy_username_input, self.proxy_password_input,
+                      self.twitch_token_input, self.transcript_folder_input, self.log_folder_input):
+            field.textChanged.connect(self._schedule_save)
+
+    def _schedule_save(self, *_):
+        if not self._loading_settings:
+            self._save_timer.start()
+
+    def _load_secret(self, key):
+        """Fill in a secret, moving a plain-text value from older versions to the credential store."""
+        name, field = self._secret_fields[key]
+        old_value = self.settings.value(key, '', type=str)
+        value = old_value
+        try:
+            if old_value:
+                self._secret_store.set(key, old_value)  # verified by reading it back
+                self._forget_plain_text(key, stored=True)
+            else:
+                value = self._secret_store.get(key) or ''
+                if self.settings.contains(key):
+                    self.settings.remove(key)
+        except SecretStoreError as exc:
+            if old_value:
+                self._secret_problems[key] = self._still_plain_text(name, exc)
+            elif self.settings.value(f'{key}_stored', False, type=bool):
+                self._secret_problems[key] = (
+                    f"Your saved {name} could not be loaded, because {exc}. Enter it again to use it now.")
+        field.setText(value)
+        self._handled_secrets[key] = value
+
+    @staticmethod
+    def _still_plain_text(name, exc):
+        return (f"Your {name} is still saved as plain text in this app's settings, because {exc}. "
+                "It still works, and the move is tried again at the next start.")
+
+    def _forget_plain_text(self, key, *, stored):
+        """Drop the plain-text value. The flag only says that a secret should exist."""
+        if stored:
+            self.settings.setValue(f'{key}_stored', True)
+        else:
+            self.settings.remove(f'{key}_stored')
+        self.settings.remove(key)
+        self.settings.sync()
+
+    def _save_secrets(self, retry=False):
+        """Update the credential store for secrets that changed. Never writes them to settings."""
+        for key, (name, field) in self._secret_fields.items():
+            value = field.text()
+            if value == self._handled_secrets.get(key) and not (retry and key in self._unsaved_secrets):
+                continue
+            self._handled_secrets[key] = value
+            try:
+                if value:
+                    self._secret_store.set(key, value)
+                    self._forget_plain_text(key, stored=True)
+                else:
+                    self.settings.remove(key)  # Cleared by the user, so it goes even if the store fails.
+                    self._secret_store.delete(key)
+                    self._forget_plain_text(key, stored=False)
+                self._secret_problems.pop(key, None)
+                self._unsaved_secrets.discard(key)
+            except SecretStoreError as exc:
+                self._unsaved_secrets.add(key)
+                if value and value == self.settings.value(key, '', type=str):
+                    self._secret_problems[key] = self._still_plain_text(name, exc)
+                elif value:
+                    self._secret_problems[key] = (
+                        f"Your {name} was not saved, because {exc}. It works until you close the app.")
+                elif (isinstance(exc, SecretStoreUnavailable)
+                      and not self.settings.value(f'{key}_stored', False, type=bool)):
+                    self._secret_problems.pop(key, None)  # It was never in the credential store.
+                    self._unsaved_secrets.discard(key)
+                else:
+                    self._secret_problems[key] = f"Your saved {name} could not be deleted, because {exc}."
+        self._show_secret_problems()
+
+    def _show_secret_problems(self):
+        text = "\n".join(self._secret_problems.values())
+        if text == self._secret_notice.toolTip():
+            return
+        names = " and ".join(self._secret_fields[key][0] for key in self._secret_problems)
+        self._secret_notice.setText(f"⚠ Problem with {names} (hover for details)" if names else "")
+        self._secret_notice.setToolTip(text)
+        self._secret_notice.setVisible(bool(text))
+        if text:
+            self.status_bar.showMessage(text.replace("\n", " "), 20000)
+
     def load_settings(self):
         """Restoring a widget can synchronously trigger a save of all the others."""
         self._loading_settings = True
@@ -1572,6 +1692,7 @@ class MainWindow(QMainWindow):
             self._restore_settings()
         finally:
             self._loading_settings = False
+        self._show_secret_problems()
 
     def _restore_settings(self):
         self.url_input.setText(self.settings.value('url', ''))
@@ -1598,14 +1719,14 @@ class MainWindow(QMainWindow):
             self.proxy_host_input.setText(self.settings.value('proxy_host', ''))
             self.proxy_port_spin.setValue(self.settings.value('proxy_port', 8080, type=int))
             self.proxy_username_input.setText(self.settings.value('proxy_username', ''))
-            self.proxy_password_input.setText(self.settings.value('proxy_password', ''))
+            self._load_secret('proxy_password')
 
             # Update proxy status after loading settings
             self.on_proxy_enabled_changed(self.proxy_enabled_check.isChecked())
 
         # Load Twitch auth token
         if hasattr(self, 'twitch_token_input'):
-            self.twitch_token_input.setText(self.settings.value('twitch_auth_token', ''))
+            self._load_secret('twitch_auth_token')
 
         # Overlay transparency is restored when the detached window is first created
 
@@ -1665,6 +1786,7 @@ class MainWindow(QMainWindow):
         """Save current settings"""
         if self._loading_settings:
             return
+        self._save_timer.stop()
         self.settings.setValue('url', self.url_input.text())
         self.settings.setValue('model', self.model_combo.currentText())
         self.settings.setValue('language', self.language_combo.currentText())
@@ -1684,7 +1806,6 @@ class MainWindow(QMainWindow):
             self.settings.setValue('proxy_host', self.proxy_host_input.text())
             self.settings.setValue('proxy_port', self.proxy_port_spin.value())
             self.settings.setValue('proxy_username', self.proxy_username_input.text())
-            self.settings.setValue('proxy_password', self.proxy_password_input.text())
 
         # Save overlay settings
         if self._detached_window is not None:
@@ -1699,10 +1820,7 @@ class MainWindow(QMainWindow):
             self.settings.setValue('save_logs', self.save_logs_check.isChecked())
             self.settings.setValue('log_folder', self.log_folder_input.text())
             self.settings.setValue('log_level', self.log_level_combo.currentText())
-        
-        # Save Twitch token
-        if hasattr(self, 'twitch_token_input'):
-            self.settings.setValue('twitch_auth_token', self.twitch_token_input.text())
+
         # Save Non-English color preference
         if hasattr(self, 'non_english_color_combo'):
             self.settings.setValue('non_english_color', self.non_english_color_combo.currentText())
@@ -1732,6 +1850,8 @@ class MainWindow(QMainWindow):
             self.settings.setValue('lock_language', self.lock_language_check.isChecked())
         if hasattr(self, 'streaming_mode_check'):
             self.settings.setValue('streaming_mode', self.streaming_mode_check.isChecked())
+        self.settings.sync()
+        self._save_secrets()
 
     def closeEvent(self, event):
         """Keep this window and its worker alive until pending saves are complete."""
@@ -1743,7 +1863,12 @@ class MainWindow(QMainWindow):
         if not self._can_discard_transcript():
             event.ignore()
             return
+        already_shown = self._secret_notice.toolTip()
         self.save_settings()
+        self._save_secrets(retry=True)
+        if self._secret_problems and self._secret_notice.toolTip() != already_shown:
+            # The status bar is about to disappear, so this is the last chance to say it.
+            QMessageBox.warning(self, "Not saved", self._secret_notice.toolTip())
         self.is_transcript_detached = False
         if self._detached_window is not None:
             self._detached_window.close()
