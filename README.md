@@ -100,7 +100,7 @@ unchanged. See [changelog/v1.1.1_CHANGELOG.MD](changelog/v1.1.1_CHANGELOG.MD).
 
 ### 1. Clone and Setup
 ```bash
-git clone --branch testing https://github.com/jayjay181818/Stream-Whisperer.git
+git clone https://github.com/jayjay181818/Stream-Whisperer.git
 cd Stream-Whisperer
 
 # Create virtual environment
@@ -411,6 +411,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ## 🙏 Acknowledgments
 
+- [stream-translator](https://github.com/fortypercnt/stream-translator) by fortypercnt - The project Stream Whisperer is built on (MIT License)
 - [OpenAI Whisper](https://github.com/openai/whisper) - Core transcription engine
 - [faster-whisper](https://github.com/guillaumekln/faster-whisper) - Performance optimizations
 - [Streamlink](https://github.com/streamlink/streamlink) - Stream extraction

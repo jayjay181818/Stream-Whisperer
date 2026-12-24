@@ -3,7 +3,7 @@
 **Release Date**: January 22, 2025  
 **Git Tag**: `v1.0.8`  
 **Branch**: `testing`  
-**Commit**: `116c5ab`
+**Commit**: tagged `v1.0.8`
 
 ## 🚀 Release Highlights
 
@@ -120,7 +120,7 @@ Metal Acceleration Results:
 4. **Verify Installation**: Check for "metal" option in GUI device dropdown
 
 ### **For New Users**
-1. **Clone Repository**: `git clone https://github.com/your-repo/stream-whisperer.git`
+1. **Clone Repository**: `git clone https://github.com/jayjay181818/Stream-Whisperer.git`
 2. **Switch to Testing**: `git checkout testing`
 3. **Install Dependencies**: `python install_gui.py`
 4. **Launch Application**: `python gui_translator.py`
