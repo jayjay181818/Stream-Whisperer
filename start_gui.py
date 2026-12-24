@@ -67,10 +67,10 @@ def check_dependencies(python_exe):
     print("🔍 Checking dependencies...")
     
     try:
-        result = subprocess.run([str(python_exe), "-c", "import PySide6"],
+        result = subprocess.run([str(python_exe), "-c", "import PySide6, keyring"],
                                 capture_output=True, text=True)
         if result.returncode != 0:
-            print("❌ PySide6 not found. Installing dependencies...")
+            print("❌ Some packages are missing. Installing dependencies...")
             
             # Install dependencies
             install_result = subprocess.run([str(python_exe), "-m", "pip", "install", "-r", "requirements-gui.txt"],
@@ -83,7 +83,7 @@ def check_dependencies(python_exe):
                 
             print("✅ Dependencies installed successfully")
         else:
-            print("✅ PySide6 found")
+            print("✅ Required packages found")
         
         # Check metadata without loading PyTorch or initialising the GPU driver.
         torch_check = subprocess.run(

@@ -32,9 +32,9 @@ if not exist "gui_translator.py" (
 )
 
 echo 🔍 Checking dependencies...
-python -c "import PySide6" >nul 2>&1
+python -c "import PySide6, keyring" >nul 2>&1
 if errorlevel 1 (
-    echo ❌ PySide6 not found. Installing dependencies...
+    echo ❌ Some packages are missing. Installing dependencies...
     pip install -r requirements-gui.txt
     if errorlevel 1 (
         echo ❌ Failed to install dependencies
@@ -43,7 +43,7 @@ if errorlevel 1 (
     )
     echo ✅ Dependencies installed successfully
 ) else (
-    echo ✅ PySide6 found
+    echo ✅ Required packages found
 )
 
 REM Verify installation without loading PyTorch or initialising CUDA.

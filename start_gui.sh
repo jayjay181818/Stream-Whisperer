@@ -33,11 +33,11 @@ fi
 
 echo "✅ Virtual environment activated: $VIRTUAL_ENV"
 
-# Check if PySide6 is installed
+# Check if PySide6 and keyring are installed
 echo "🔍 Checking dependencies..."
-python -c "import PySide6" 2>/dev/null
+python -c "import PySide6, keyring" 2>/dev/null
 if [ $? -ne 0 ]; then
-    echo "❌ PySide6 not found. Installing dependencies..."
+    echo "❌ Some packages are missing. Installing dependencies..."
     pip install -r requirements-gui.txt
     if [ $? -ne 0 ]; then
         echo "❌ Failed to install dependencies"
@@ -45,7 +45,7 @@ if [ $? -ne 0 ]; then
     fi
     echo "✅ Dependencies installed successfully"
 else
-    echo "✅ PySide6 found"
+    echo "✅ Required packages found"
 fi
 
 # Verify installation without loading PyTorch or initialising CUDA.
