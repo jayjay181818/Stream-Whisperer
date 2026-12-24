@@ -294,6 +294,20 @@ class AppTests(unittest.TestCase):
         self.assertEqual([round(e["start_seconds"] * SAMPLE_RATE) for e in entries], [0] + ends[:-1])
         self.assertEqual(model.lengths, list(np.diff([0] + ends)))
 
+    def test_times_carry_on_after_a_reconnect(self):
+        entries = []
+        saved = SimpleNamespace(add_transcript_entry=lambda *args, **times: entries.append(
+            (times["start_seconds"], times["end_seconds"])))
+        config = {"interval": 5, "history_buffer_size": 0, "language": "en", "decode_options": {}}
+        model, audio = Recorder(), talk(24)
+        with patch("translator.TranscriptLogger"):
+            for _ in range(2):
+                process = SimpleNamespace(stdout=io.BytesIO(audio.tobytes()))
+                self.assertTrue(translator.handle_audio_stream(process, model, None, config, {"model_id": "tiny"}, saved))
+        self.assertEqual(entries[0][0], 0)
+        self.assertEqual([start for start, _ in entries[1:]], [end for _, end in entries[:-1]])
+        self.assertAlmostEqual(entries[-1][1], sum(model.lengths) / SAMPLE_RATE)
+
     def test_checkbox_is_saved_and_reaches_the_worker(self):
         settings = temporary_settings()
         window = MainWindow(settings=settings)
