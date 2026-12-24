@@ -6,12 +6,16 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 
+# Excel reads a CSV as the local code page unless it starts with a byte order mark.
+CSV_ENCODING = "utf-8-sig"
+
+
 @contextmanager
-def atomic_text(path):
+def atomic_text(path, encoding="utf-8"):
     """Place a fully written file alongside its destination before replacing it."""
     target = Path(path)
     temporary = NamedTemporaryFile(
-        mode="w", encoding="utf-8", newline="", dir=target.parent,
+        mode="w", encoding=encoding, newline="", dir=target.parent,
         prefix=f".{target.name}.", suffix=".tmp", delete=False,
     )
     try:

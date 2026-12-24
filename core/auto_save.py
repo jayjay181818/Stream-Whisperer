@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 from .config import AutoSaveConfig
 from .logging_config import get_logger
-from .transcript_io import atomic_text, write_srt
+from .transcript_io import CSV_ENCODING, atomic_text, write_srt
 
 logger = get_logger(__name__)
 
@@ -88,7 +88,8 @@ class AutoSaveManager:
         fmt = self.config.transcript_format
         if not self.transcript_path.parent.is_dir():
             self._ensure_directory_exists(self.config.transcript_folder)
-        with atomic_text(self.transcript_path) as handle:
+        encoding = CSV_ENCODING if fmt == "csv" else "utf-8"
+        with atomic_text(self.transcript_path, encoding) as handle:
             if fmt == "txt":
                 handle.write("# Stream Whisperer Transcript\n")
                 handle.write(f"# Session: {self.current_session_id}\n")
