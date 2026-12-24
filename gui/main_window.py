@@ -12,10 +12,11 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import QRect, Qt, QSettings, QPropertyAnimation, QEasingCurve, Signal, QObject, QThreadPool, QTimer, Slot
 from PySide6.QtGui import QShortcut, QKeySequence, QColor, QTextCharFormat, QTextCursor
 import datetime
+import re
 
 from gui.style import (
     perf_bar_style, scroll_indicator_style, detached_stylesheet,
-    colored_line, non_english_color, tokens
+    caption_size_style, colored_line, non_english_color, tokens
 )
 from gui.panels import ConnectionBar, TranscriptPanel, SettingsPanel
 from gui.panels.frameless import DragBar, FramelessResizer, reachable_geometry
@@ -87,6 +88,11 @@ def _at_bottom(display):
     return bar.maximum() - bar.value() <= 50
 
 
+def _movable_html(display):
+    """Captions as HTML without the display's own font, so they take on the font of where they go."""
+    return re.sub(r'<body style="[^"]*">', "<body>", display.toHtml(), count=1)
+
+
 def _append_caption(display, html):
     follow = _at_bottom(display)
     display.append(html)
@@ -98,6 +104,7 @@ class DetachableTranscriptWindow(QMainWindow):
     """Detachable transcript window with transparency control"""
 
     closed = Signal()
+    caption_size_stepped = Signal(int)
 
     def closeEvent(self, event):
         self.closed.emit()
@@ -214,6 +221,16 @@ class DetachableTranscriptWindow(QMainWindow):
         self.transparency_label = QLabel("100%")
         controls_layout.addWidget(self.transparency_label)
         
+        # Caption size
+        self.caption_px = tokens.TRANSCRIPT_FONT_PX
+        for text, step, name in (("A−", -2, "Smaller captions"), ("A+", 2, "Larger captions")):
+            button = QPushButton(text)
+            button.setFixedSize(36, 26)
+            button.setToolTip(name)
+            button.setAccessibleName(name)
+            button.clicked.connect(lambda _=False, step=step: self.caption_size_stepped.emit(step))
+            controls_layout.addWidget(button)
+
         # Always on top toggle
         self.always_on_top_btn = QPushButton("Pinned")
         self.always_on_top_btn.setCheckable(True)
@@ -257,7 +274,14 @@ class DetachableTranscriptWindow(QMainWindow):
         """Handle transparency slider changes - ONLY affects backgrounds, NOT text"""
         self.transparency_label.setText(f"{value}%")
         # Pure CSS transparency - NO setWindowOpacity to avoid affecting text
-        self.setStyleSheet(detached_stylesheet(value))
+        self.setStyleSheet(detached_stylesheet(value, self.caption_px))
+
+    def set_caption_px(self, pixels):
+        follow = _at_bottom(self.transcript_display)
+        self.caption_px = pixels
+        self.on_transparency_changed(self.transparency_slider.value())
+        if follow:
+            _scroll_to_bottom(self.transcript_display)
         
     def toggle_always_on_top(self, checked):
         """Toggle always on top behavior"""
@@ -393,6 +417,7 @@ class MainWindow(QMainWindow):
         self.setup_export_manager()
         self.setup_shortcuts()
         self.load_settings()
+        self._apply_caption_size(self.settings.value('caption_font_px', tokens.TRANSCRIPT_FONT_PX, type=int))
         # Theme is now applied globally by theme_manager in gui_translator.py
         # Note: debug log connections are set when worker is created
     
@@ -406,10 +431,32 @@ class MainWindow(QMainWindow):
             transparency = self.settings.value('transparency', 100, type=int)
             self._detached_window.transparency_slider.setValue(transparency)
             self._detached_window.on_transparency_changed(transparency)
+            self._detached_window.set_caption_px(self.caption_px)
+            self._detached_window.caption_size_stepped.connect(
+                lambda step: self.set_caption_size(self.caption_px + step))
             geometry = self.settings.value('overlay_geometry')
             if isinstance(geometry, QRect) and geometry.isValid():
                 self._detached_window.setGeometry(reachable_geometry(geometry))
         return self._detached_window
+
+    def _apply_caption_size(self, pixels):
+        smallest, largest = tokens.TRANSCRIPT_FONT_PX_RANGE
+        self.caption_px = max(smallest, min(largest, pixels))
+        follow = _at_bottom(self.transcript_display)
+        self.transcript_display.setStyleSheet(caption_size_style(self.caption_px))
+        if follow:
+            _scroll_to_bottom(self.transcript_display)
+        spin = self.transcript_panel.caption_size_spin
+        spin.blockSignals(True)
+        spin.setValue(self.caption_px)
+        spin.blockSignals(False)
+        if self._detached_window is not None:
+            self._detached_window.set_caption_px(self.caption_px)
+
+    def set_caption_size(self, pixels):
+        """One caption size for the main transcript and the overlay, kept between runs."""
+        self._apply_caption_size(pixels)
+        self.settings.setValue('caption_font_px', self.caption_px)
 
     def _save_overlay_geometry(self):
         if self._detached_window is not None:
@@ -593,6 +640,7 @@ class MainWindow(QMainWindow):
         self.always_on_top_btn.clicked.connect(self.toggle_always_on_top)
 
         # Display options
+        self.transcript_panel.caption_size_spin.valueChanged.connect(self.set_caption_size)
         self.non_english_color_combo.currentTextChanged.connect(self.on_language_filter_changed)
         self.hide_english_check.toggled.connect(self.on_language_filter_changed)
         self.language_display_combo.currentTextChanged.connect(self.on_language_filter_changed)
@@ -1565,7 +1613,7 @@ class MainWindow(QMainWindow):
         """Toggle between attached and detached transcript window"""
         if self.is_transcript_detached:
             # Attach: copy content back and hide detached window
-            content = self.detached_window.transcript_display.toHtml()
+            content = _movable_html(self.detached_window.transcript_display)
             self.transcript_display.setHtml(content)
             self._save_overlay_geometry()
             self.detached_window.hide()
@@ -1578,7 +1626,7 @@ class MainWindow(QMainWindow):
             self.is_transcript_detached = False
         else:
             # Detach: copy content to detached window and hide main
-            content = self.transcript_display.toHtml()
+            content = _movable_html(self.transcript_display)
             self.detached_window.set_transcript_text(content)
             self.detached_window.show()
             self.detached_window.raise_()

@@ -7,7 +7,7 @@ from unittest.mock import patch
 from gui_test_support import temporary_settings
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QMouseEvent, QTextFormat
 from PySide6.QtTest import QTest
 from shiboken6 import isValid
 from PySide6.QtWidgets import (
@@ -156,6 +156,43 @@ class OverlayTests(WindowTests):
         for lost in (QRect(3300, 100, 600, 400), QRect(100, -300, 600, 400), QRect(100, 1035, 600, 400)):
             self.assertTrue(screens[0].contains(reachable_geometry(lost, screens)))
         self.assertEqual(reachable_geometry(QRect(5000, 0, 4000, 3000), screens), screens[0])
+
+    def caption_pixels(self, display):
+        """Size the first caption's words are drawn at, not just what the style sheet says."""
+        display.ensurePolished()
+        fragments = display.document().firstBlock().begin()
+        sizes = []
+        while not fragments.atEnd():
+            sizes.append(fragments.fragment().charFormat())
+            fragments += 1
+        explicit = sizes[-1].font().pixelSize() if sizes[-1].hasProperty(QTextFormat.Property.FontPixelSize) else 0
+        return explicit or display.document().defaultFont().pixelSize()
+
+    def test_caption_size_applies_to_both_displays_and_is_remembered(self):
+        settings = temporary_settings()
+        window = self.window(settings)
+        self.caption(window)
+        self.assertEqual(self.caption_pixels(window.transcript_display), 14)
+        window.toggle_detach_transcript()
+        overlay = window.detached_window
+        next(b for b in overlay.findChildren(QAbstractButton) if b.accessibleName() == "Larger captions").click()
+        self.assertEqual(self.caption_pixels(overlay.transcript_display), 16)
+        window.transcript_panel.caption_size_spin.setValue(30)
+        self.assertEqual(self.caption_pixels(overlay.transcript_display), 30)
+        overlay.transparency_slider.setValue(40)
+        self.assertEqual(self.caption_pixels(overlay.transcript_display), 30)
+        window.toggle_detach_transcript()
+        self.assertEqual(self.caption_pixels(window.transcript_display), 30)
+        window.set_caption_size(500)
+        self.assertEqual(window.caption_px, 48)
+        window.set_caption_size(26)
+        window.close()
+
+        again = self.window(settings)
+        self.assertEqual(again.transcript_panel.caption_size_spin.value(), 26)
+        again.toggle_detach_transcript()
+        self.caption(again)
+        self.assertEqual(self.caption_pixels(again.detached_window.transcript_display), 26)
 
     def test_damaged_saved_geometry_is_ignored(self):
         settings = temporary_settings()

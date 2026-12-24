@@ -2,11 +2,11 @@
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QPushButton, QLabel,
-    QComboBox, QCheckBox, QTextEdit, QToolButton, QSizePolicy
+    QComboBox, QCheckBox, QSpinBox, QTextEdit, QToolButton, QSizePolicy
 )
 from PySide6.QtCore import Qt
 
-from gui.style import scroll_indicator_style
+from gui.style import scroll_indicator_style, tokens
 from .frameless import DragBar
 
 
@@ -146,6 +146,15 @@ class TranscriptPanel(QWidget):
         display = QHBoxLayout(self.display_options_widget)
         display.setContentsMargins(0, 0, 0, 0)
         display.setSpacing(6)
+
+        display.addWidget(QLabel("Text Size:"))
+        self.caption_size_spin = QSpinBox()
+        self.caption_size_spin.setAccessibleName("Caption text size")
+        self.caption_size_spin.setToolTip("Caption text size here and in the overlay")
+        self.caption_size_spin.setRange(*tokens.TRANSCRIPT_FONT_PX_RANGE)
+        self.caption_size_spin.setValue(tokens.TRANSCRIPT_FONT_PX)
+        self.caption_size_spin.setSuffix(" px")
+        display.addWidget(self.caption_size_spin)
 
         display.addWidget(QLabel("Non-English Color:"))
         self.non_english_color_combo = QComboBox()

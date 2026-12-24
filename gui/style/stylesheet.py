@@ -588,8 +588,13 @@ def _rgb(hex_color: str):
     return f"{int(h[0:2], 16)}, {int(h[2:4], 16)}, {int(h[4:6], 16)}"
 
 
-def detached_stylesheet(value: int) -> str:
-    """Window-level stylesheet for the detached transcript at a given opacity.
+def caption_size_style(pixels: int) -> str:
+    """Widget-level rule that puts the chosen caption size on top of the application QSS."""
+    return f"QTextEdit#main_transcript_display {{ font-size: {pixels}px; }}"
+
+
+def detached_stylesheet(value: int, caption_px: int = t.TRANSCRIPT_FONT_PX) -> str:
+    """Window-level stylesheet for the detached transcript at a given opacity and caption size.
 
     Only backgrounds fade with the slider; the transcript text stays fully
     opaque, and the slider/buttons keep a minimum visibility so the window
@@ -674,7 +679,7 @@ def detached_stylesheet(value: int) -> str:
         QTextEdit#detached_transcript_display {{
             background-color: rgba({transcript_rgb}, {background_alpha});
             color: rgba({transcript_text_rgb}, 255);
-            font-size: {t.TRANSCRIPT_FONT_SIZE};
+            font-size: {caption_px}px;
             font-weight: 600;
             padding: 10px;
             border: none;

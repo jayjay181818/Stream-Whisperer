@@ -84,7 +84,9 @@ FONT_FAMILY = '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif'
 FONT_MONO = '"Cascadia Mono", "Consolas", monospace'
 FONT_SIZE = "13px"             # base UI
 FONT_SIZE_SMALL = "11px"
-TRANSCRIPT_FONT_SIZE = "14px"  # hero text, larger than the chrome
+TRANSCRIPT_FONT_PX = 14        # default caption size, larger than the chrome; the user can change it
+TRANSCRIPT_FONT_PX_RANGE = (10, 48)
+TRANSCRIPT_FONT_SIZE = f"{TRANSCRIPT_FONT_PX}px"
 DEBUG_LOG_FONT_SIZE = "12px"
 
 # Shape
