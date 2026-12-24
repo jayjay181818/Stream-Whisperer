@@ -35,6 +35,7 @@ from core.auto_save import create_auto_save_manager
 from core.config import AutoSaveConfig
 from core.performance_monitor import PerformanceMonitor
 from core.process_manager import ProcessManager
+from core.repetition import drop_false_repeats
 from core.retry_policy import (
     OFFLINE_RETRY_INTERVAL_SECONDS,
     POST_CONNECT_OFFLINE_TIMEOUT_SECONDS,
@@ -45,6 +46,8 @@ from core.retry_policy import (
 )
 from core.stream_source import is_recording, open_stream_audio
 from core.audio_reader import PcmReader
+
+MAX_CONSECUTIVE_ERRORS = 5  # failed chunks in a row before the session stops (same as the GUI)
 
 
 def is_openai_whisper_available():
@@ -191,7 +194,11 @@ def setup_models(model_name, faster_whisper_args=None, use_vad=True):
     if use_vad:
         from vad import VAD
         vad_obj = VAD()
-        logger.info("VAD (Voice Activity Detection) enabled")
+        if vad_obj.warning:
+            logger.warning(vad_obj.warning)
+            vad_obj = None
+        else:
+            logger.info("VAD (Voice Activity Detection) enabled")
     
     return model_obj, vad_obj
 
@@ -237,6 +244,7 @@ def _decode_audio(reader, model_obj, vad_obj, processing_config, faster_whisper_
     lock_language = processing_config.get('lock_language') and not language
     locked_language = None
     recent_languages = []
+    consecutive_errors = 0
     if faster_whisper_args:
         decode_options = faster_whisper_decode_options(decode_options)
 
@@ -299,50 +307,64 @@ def _decode_audio(reader, model_obj, vad_obj, processing_config, faster_whisper_
         # Mark start of processing for performance monitoring
         performance_monitor.start_processing()
 
-        if vad_obj and vad_obj.no_speech(audio):
-            transcript_logger.log_transcript(datetime.now().strftime("%H:%M:%S"), "", "")
-            record_chunk(chunk)
-            continue
-        audio_buffer.append(audio)
+        try:
+            if vad_obj and vad_obj.no_speech(audio):
+                transcript_logger.log_transcript(datetime.now().strftime("%H:%M:%S"), "", "")
+                record_chunk(chunk)
+                continue
+            audio_buffer.append(audio)
 
-        # Decode the audio
-        clear_buffers = False
-        scores = []
-        if faster_whisper_args:
-            segments, info = model_obj.transcribe(audio,
-                                              language=language or locked_language,
-                                              **decode_options)
-            
-            decoded_language = f"({language or info.language})"
-            decoded_text = ""
-            previous_segment = ""
-            for segment in segments:
-                scores.append((segment.end - segment.start, segment.avg_logprob))
-                if segment.text != previous_segment:
-                    decoded_text += segment.text
-                    previous_segment = segment.text
-                    
-            new_prefix = decoded_text
-    
-        else:
-            result = model_obj.transcribe(np.concatenate(audio_buffer.get_all()),
-                                      prefix="".join(previous_text.get_all()),
-                                      language=language or locked_language,
-                                      without_timestamps=True,
-                                      **decode_options)
-            
-            decoded_language = f"({language or result.get('language') or ''})"
-            decoded_text = result.get("text")
-            new_prefix = ""
-            for segment in result["segments"]:
-                if "avg_logprob" in segment:
-                    scores.append((segment["end"] - segment["start"], segment["avg_logprob"]))
-                if segment["temperature"] < 0.5 and segment["no_speech_prob"] < 0.6:
-                    new_prefix += segment["text"]
-                else:
-                    # Clear history if the translation is unreliable, otherwise prompting on this leads to
-                    # repetition and getting stuck.
-                    clear_buffers = True
+            # Decode the audio
+            clear_buffers = False
+            scores = []
+            if faster_whisper_args:
+                segments, info = model_obj.transcribe(audio,
+                                                  language=language or locked_language,
+                                                  **decode_options)
+
+                decoded_language = f"({language or info.language})"
+                segments = list(segments)
+                scores = [(segment.end - segment.start, segment.avg_logprob) for segment in segments]
+                decoded_text = "".join(segment.text for segment in drop_false_repeats(segments))
+                new_prefix = decoded_text
+
+            else:
+                result = model_obj.transcribe(np.concatenate(audio_buffer.get_all()),
+                                          prefix="".join(previous_text.get_all()),
+                                          language=language or locked_language,
+                                          without_timestamps=True,
+                                          **decode_options)
+
+                decoded_language = f"({language or result.get('language') or ''})"
+                decoded_text = result.get("text")
+                new_prefix = ""
+                for segment in result["segments"]:
+                    if "avg_logprob" in segment:
+                        scores.append((segment["end"] - segment["start"], segment["avg_logprob"]))
+                    if segment["temperature"] < 0.5 and segment["no_speech_prob"] < 0.6:
+                        new_prefix += segment["text"]
+                    else:
+                        # Clear history if the translation is unreliable, otherwise prompting on this leads to
+                        # repetition and getting stuck.
+                        clear_buffers = True
+        except (ConnectionError, TimeoutError):
+            raise
+        except Exception as exc:
+            if should_stop and should_stop():
+                break
+            if processing_config.get("recording"):
+                # Like the GUI: a finished recording must not have a silent gap in its transcript
+                raise RuntimeError(f"Recording transcription interrupted: {exc}") from exc
+            consecutive_errors += 1
+            if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                raise RuntimeError(f"Transcription failed {MAX_CONSECUTIVE_ERRORS} times in a row: {exc}") from exc
+            logger.warning("Skipped %.0fs of audio, transcription error (%s/%s): %s",
+                           len(audio) / SAMPLE_RATE, consecutive_errors, MAX_CONSECUTIVE_ERRORS, exc)
+            # Start afresh, so the audio that failed isn't sent to the model again as context
+            audio_buffer.clear()
+            previous_text.clear()
+            continue
+        consecutive_errors = 0
 
         previous_text.append(new_prefix)
 

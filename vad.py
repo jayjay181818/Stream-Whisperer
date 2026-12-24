@@ -19,14 +19,19 @@ _VAD_OPTIONS = dict(
 
 class VAD:
     def __init__(self):
+        self.warning = None  # what to tell the user when the model can't be loaded
         try:
             from core.utils import import_faster_whisper
             import_faster_whisper()
             from faster_whisper.vad import VadOptions, get_speech_timestamps, get_vad_model
             get_vad_model()  # load the ONNX session now rather than on the first chunk
-        except Exception:
-            # If the model is unavailable, do not block processing (graceful disable)
+        except Exception as exc:
+            # If the model is unavailable, do not block processing. The caller shows the warning.
             self._get_speech_timestamps = None
+            self.warning = (
+                "Voice detection could not be loaded, so silent parts will be transcribed too "
+                f"({str(exc) or type(exc).__name__})."
+            )
             return
         self._get_speech_timestamps = get_speech_timestamps
         self._options = VadOptions(**_VAD_OPTIONS)

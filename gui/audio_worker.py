@@ -36,6 +36,7 @@ from core.config import AutoSaveConfig
 from core.logging_config import SessionLog
 from core.performance_monitor import PerformanceMonitor
 from core.process_manager import ProcessManager
+from core.repetition import drop_false_repeats
 from core.retry_policy import (
     OFFLINE_RETRY_INTERVAL_SECONDS,
     POST_CONNECT_OFFLINE_TIMEOUT_SECONDS,
@@ -126,6 +127,7 @@ class AudioWorker(QThread):
         self._media_seconds = 0.0
         self._connection_offset = 0.0
         self._file_warning = False
+        self._vad_warning = None  # shown once, on the first connection
 
         # Audio processing state
         self._rolling_audio = None
@@ -536,6 +538,10 @@ class AudioWorker(QThread):
         # Initialize VAD
         if use_vad:
             self.vad = VAD()
+            if self.vad.warning:
+                self._vad_warning = self.vad.warning
+                self._log_event(self._vad_warning, logging.WARNING)
+                self._debug(self._vad_warning)
 
         if not self.is_reconnecting:
             self.model_loading_progress.emit(80)
@@ -595,7 +601,9 @@ class AudioWorker(QThread):
             self.reconnection_success.emit()
         self.is_reconnecting = False
         self.reconnect_attempts = 0
-        self.stream_status_changed.emit("Connected - Processing audio...")
+        # Say it here, once: anything shown while loading is replaced within moments
+        warning, self._vad_warning = self._vad_warning, None
+        self.stream_status_changed.emit(f"Connected. {warning}" if warning else "Connected - Processing audio...")
         if first and self.auto_save_manager:
             try:
                 self.auto_save_manager.start_new_session()
@@ -833,15 +841,11 @@ class AudioWorker(QThread):
                     )
                     
                     decoded_language = language or info.language
-                    decoded_text = ""
-                    previous_segment = ""
-                    segment_scores = []
-                    for segment in segments:
-                        segment_scores.append((segment.end - segment.start, segment.avg_logprob))
-                        if segment.text != previous_segment:
-                            decoded_text += segment.text
-                            previous_segment = segment.text
-                    confidence = confidence_from_logprobs(segment_scores)
+                    segments = list(segments)
+                    decoded_text = "".join(segment.text for segment in drop_false_repeats(segments))
+                    confidence = confidence_from_logprobs([
+                        (segment.end - segment.start, segment.avg_logprob) for segment in segments
+                    ])
                             
                     new_prefix = decoded_text
                     
@@ -1082,12 +1086,7 @@ class AudioWorker(QThread):
                 input_audio, language=detected_language, **transcribe_options
             )
             
-            original_text = ""
-            previous_segment = ""
-            for segment in segments:
-                if segment.text != previous_segment:
-                    original_text += segment.text
-                    previous_segment = segment.text
+            original_text = "".join(segment.text for segment in drop_false_repeats(segments))
         else:
             # Use regular Whisper for transcription
             result = self.model.transcribe(
