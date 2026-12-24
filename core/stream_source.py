@@ -268,6 +268,8 @@ def _streamlink_session(proxy_url):
     session = Streamlink()
     if proxy_url:
         session.set_option("http-proxy", proxy_url)
+        # Since Streamlink 8.6, HTTP_PROXY and NO_PROXY would otherwise override this choice.
+        session.set_option("http-trust-env", False)
         # The Twitch and Kick plugins can start a browser, which would not use the proxy.
         session.set_option("webbrowser", False)
     return session
