@@ -32,11 +32,13 @@ class TranscriptPanel(QWidget):
         toolbar.setSpacing(6)
 
         self.main_search_input = QLineEdit()
+        self.main_search_input.setAccessibleName("Search captions")
         self.main_search_input.setPlaceholderText("Search transcripts…  (Ctrl+F)")
         self.main_search_input.setFixedHeight(30)
         toolbar.addWidget(self.main_search_input, 1)
 
         self.main_search_prev_btn = QToolButton()
+        self.main_search_prev_btn.setAccessibleName("Previous match")
         self.main_search_prev_btn.setText("↑")
         self.main_search_prev_btn.setAutoRaise(True)
         self.main_search_prev_btn.setFixedSize(28, 28)
@@ -44,6 +46,7 @@ class TranscriptPanel(QWidget):
         toolbar.addWidget(self.main_search_prev_btn)
 
         self.main_search_next_btn = QToolButton()
+        self.main_search_next_btn.setAccessibleName("Next match")
         self.main_search_next_btn.setText("↓")
         self.main_search_next_btn.setAutoRaise(True)
         self.main_search_next_btn.setFixedSize(28, 28)
@@ -51,10 +54,12 @@ class TranscriptPanel(QWidget):
         toolbar.addWidget(self.main_search_next_btn)
 
         self.main_search_results_label = QLabel("0/0")
+        self.main_search_results_label.setAccessibleName("Search results")
         self.main_search_results_label.setMinimumWidth(40)
         toolbar.addWidget(self.main_search_results_label)
 
         self.time_filter_combo = QComboBox()
+        self.time_filter_combo.setAccessibleName("Filter by time")
         self.time_filter_combo.addItems([
             "All Time", "Last 5min", "Last 10min", "Last 30min", "Last 1hr", "Last 2hr"
         ])
@@ -63,6 +68,7 @@ class TranscriptPanel(QWidget):
         toolbar.addWidget(self.time_filter_combo)
 
         self.language_filter_combo = QComboBox()
+        self.language_filter_combo.setAccessibleName("Filter by language")
         self.language_filter_combo.addItems([
             "All Languages", "English Only", "Non-English Only", "Detected Language"
         ])
@@ -71,6 +77,7 @@ class TranscriptPanel(QWidget):
         toolbar.addWidget(self.language_filter_combo)
 
         self.show_filters_btn = QToolButton()
+        self.show_filters_btn.setAccessibleName("Advanced filters")
         self.show_filters_btn.setText("⚙")
         self.show_filters_btn.setAutoRaise(True)
         self.show_filters_btn.setFixedSize(28, 28)
@@ -79,6 +86,7 @@ class TranscriptPanel(QWidget):
         toolbar.addWidget(self.show_filters_btn)
 
         self.show_display_btn = QToolButton()
+        self.show_display_btn.setAccessibleName("Display options")
         self.show_display_btn.setText("✦")
         self.show_display_btn.setAutoRaise(True)
         self.show_display_btn.setFixedSize(28, 28)
@@ -97,6 +105,7 @@ class TranscriptPanel(QWidget):
 
         advanced.addWidget(QLabel("Confidence:"))
         self.confidence_filter_combo = QComboBox()
+        self.confidence_filter_combo.setAccessibleName("Filter by confidence")
         self.confidence_filter_combo.addItems([
             "All", "High (>90%)", "Medium (>70%)", "Low (>50%)", "Very Low (>30%)"
         ])
@@ -105,6 +114,7 @@ class TranscriptPanel(QWidget):
 
         advanced.addWidget(QLabel("Contains:"))
         self.contains_filter_input = QLineEdit()
+        self.contains_filter_input.setAccessibleName("Filter by keywords")
         self.contains_filter_input.setPlaceholderText("Keywords (comma separated)")
         self.contains_filter_input.setMaximumWidth(200)
         advanced.addWidget(self.contains_filter_input)
@@ -124,6 +134,7 @@ class TranscriptPanel(QWidget):
 
         display.addWidget(QLabel("Non-English Color:"))
         self.non_english_color_combo = QComboBox()
+        self.non_english_color_combo.setAccessibleName("Non-English caption color")
         self.non_english_color_combo.addItems([
             "Default", "Green", "Red", "Blue", "Yellow", "Cyan", "Magenta", "Orange", "Purple"
         ])
@@ -132,6 +143,7 @@ class TranscriptPanel(QWidget):
 
         display.addWidget(QLabel("Display Mode:"))
         self.language_display_combo = QComboBox()
+        self.language_display_combo.setAccessibleName("Caption language display")
         self.language_display_combo.addItems([
             "Translated Only", "Both Languages", "Original Only"
         ])
@@ -156,6 +168,7 @@ class TranscriptPanel(QWidget):
 
         # --- Transcript display (hero) ---
         self.main_transcript_display = QTextEdit()
+        self.main_transcript_display.setAccessibleName("Captions")
         self.main_transcript_display.setObjectName("main_transcript_display")
         self.main_transcript_display.setReadOnly(True)
         self.main_transcript_display.setMinimumHeight(150)
@@ -178,6 +191,7 @@ class TranscriptPanel(QWidget):
         actions.setSpacing(6)
 
         self.format_combo = QComboBox()
+        self.format_combo.setAccessibleName("Export format")
         self.format_combo.setFixedHeight(28)
         actions.addWidget(self.format_combo)
 

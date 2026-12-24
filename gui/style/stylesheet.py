@@ -93,18 +93,18 @@ QPushButton:checked {{
 }}
 
 QPushButton[accent="true"] {{
-    background-color: {t.ACCENT};
+    background-color: {t.ACCENT_FILL};
     color: {t.TEXT_ON_ACCENT};
     border: none;
     font-weight: 600;
 }}
 
 QPushButton[accent="true"]:hover {{
-    background-color: {t.ACCENT_HOVER};
+    background-color: {t.ACCENT_FILL_HOVER};
 }}
 
 QPushButton[accent="true"]:pressed {{
-    background-color: {t.ACCENT_PRESSED};
+    background-color: {t.ACCENT_FILL_PRESSED};
 }}
 
 QPushButton[accent="true"]:disabled {{
@@ -113,18 +113,18 @@ QPushButton[accent="true"]:disabled {{
 }}
 
 QPushButton[danger="true"] {{
-    background-color: {t.ERROR};
+    background-color: {t.ERROR_FILL};
     color: {t.TEXT_ON_ACCENT};
     border: none;
     font-weight: 600;
 }}
 
 QPushButton[danger="true"]:hover {{
-    background-color: {t.ERROR_HOVER};
+    background-color: {t.ERROR_FILL_HOVER};
 }}
 
 QPushButton[danger="true"]:pressed {{
-    background-color: {t.ERROR_PRESSED};
+    background-color: {t.ERROR_FILL_PRESSED};
 }}
 
 QPushButton[danger="true"]:disabled {{
@@ -165,6 +165,7 @@ QLineEdit {{
     border: 1px solid {t.BORDER};
     border-radius: {t.RADIUS}px;
     padding: 4px 8px;
+    placeholder-text-color: {t.TEXT_MUTED};
     selection-background-color: {t.ACCENT_PRESSED};
     selection-color: {t.TEXT_ON_ACCENT};
 }}
@@ -176,10 +177,6 @@ QLineEdit:focus {{
 QLineEdit:disabled {{
     background-color: {t.BG_SURFACE};
     color: {t.TEXT_DISABLED};
-}}
-
-QLineEdit::placeholder {{
-    color: {t.TEXT_MUTED};
 }}
 
 QComboBox {{
@@ -587,6 +584,7 @@ def detached_stylesheet(value: int) -> str:
     raised_rgb = _rgb(t.BG_RAISED)
     transcript_rgb = _rgb(t.BG_TRANSCRIPT)
     accent_rgb = _rgb(t.ACCENT)
+    fill_rgb = _rgb(t.ACCENT_FILL)
     text_rgb = _rgb(t.TEXT)
     transcript_text_rgb = _rgb(t.TRANSCRIPT_TEXT)
 
@@ -620,14 +618,15 @@ def detached_stylesheet(value: int) -> str:
             background-color: rgba({_rgb(t.BG_HOVER)}, {min(255, int(controls_alpha * 1.2))});
         }}
         QPushButton:checked {{
-            background-color: rgba({accent_rgb}, {max(140, controls_alpha)});
-            color: rgba(255, 255, 255, {button_text_alpha});
+            background-color: rgba({fill_rgb}, {max(200, controls_alpha)});
+            color: rgba(255, 255, 255, 255);
         }}
         QLineEdit {{
             background-color: rgba({raised_rgb}, {max(120, controls_alpha)});
             color: rgba({text_rgb}, 255);
             border: 1px solid rgba({_rgb(t.BORDER)}, {controls_alpha});
             border-radius: {t.RADIUS}px;
+            placeholder-text-color: {t.TEXT_MUTED};
             padding: 3px 8px;
         }}
         QSlider::groove:horizontal {{
@@ -667,12 +666,12 @@ def detached_stylesheet(value: int) -> str:
             color: inherit !important;
         }}
         QTextEdit#detached_transcript_display::selection {{
-            background-color: rgba({accent_rgb}, 255);
+            background-color: rgba({fill_rgb}, 255);
             color: rgba(255, 255, 255, 255);
         }}
         QLabel {{
             background: transparent;
-            color: rgba({text_rgb}, {controls_alpha});
+            color: rgba({text_rgb}, {button_text_alpha});
         }}
     """
 

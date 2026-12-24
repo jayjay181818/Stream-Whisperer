@@ -24,26 +24,32 @@ ACCENT = "#A970FF"
 ACCENT_HOVER = "#B888FF"
 ACCENT_PRESSED = "#8F4FF0"
 ACCENT_MUTED = "#3D2E5C"          # accent-tinted fill for subtle highlights
+# Fills behind white text. ACCENT and ERROR themselves are too light for it.
+ACCENT_FILL = "#8547E6"
+ACCENT_FILL_HOVER = "#8F4FF0"
+ACCENT_FILL_PRESSED = "#7A3EDB"
 FOCUS_RING = "rgba(169, 112, 255, 0.45)"
 
 # Semantic
 SUCCESS = "#3FB950"
 WARNING = "#D29922"
 ERROR = "#F85149"
-ERROR_HOVER = "#FF6B64"
-ERROR_PRESSED = "#DA3633"
+ERROR_FILL = "#CF2E2B"
+ERROR_FILL_HOVER = "#DA3633"
+ERROR_FILL_PRESSED = "#B62324"
 INFO = "#58A6FF"
 
-# Text hierarchy
+# Text hierarchy. Every level keeps at least 4.5:1 on the backgrounds it is used on;
+# test_overlay_and_accessibility.py checks the pairs.
 TEXT = "#E6EDF3"
 TEXT_SECONDARY = "#99A3AE"
-TEXT_MUTED = "#6B7480"
-TEXT_DISABLED = "#4A5260"
+TEXT_MUTED = "#8B95A1"
+TEXT_DISABLED = "#7E8894"
 TEXT_ON_ACCENT = "#FFFFFF"
 
 # Transcript rendering (used by HTML generation, not QSS)
 TRANSCRIPT_TEXT = "#DCE3EA"
-TRANSCRIPT_TIMESTAMP = "#6B7480"
+TRANSCRIPT_TIMESTAMP = "#8B95A1"
 LANG_BADGE_BG = "#1C2733"
 LANG_BADGE_TEXT = "#79C0FF"
 
@@ -68,9 +74,10 @@ SEARCH_CURRENT_BG = (255, 165, 0, 200)
 SEARCH_TEXT = (0, 0, 0)
 
 # Performance score thresholds -> colors
-PERF_GOOD = SUCCESS    # score >= 80
-PERF_WARN = WARNING    # score >= 50
-PERF_BAD = ERROR       # score < 50
+# (deeper than the semantic colours: the percentage is drawn on top of them)
+PERF_GOOD = "#1F7A31"  # score >= 80
+PERF_WARN = "#8A6100"  # score >= 50
+PERF_BAD = "#C22A28"   # score < 50
 
 # Typography
 FONT_FAMILY = '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif'

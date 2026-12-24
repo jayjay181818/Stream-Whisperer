@@ -132,6 +132,7 @@ class DetachableTranscriptWindow(QMainWindow):
         
         # Close button in header
         self.close_btn = QPushButton("✕")
+        self.close_btn.setAccessibleName("Close overlay")
         self.close_btn.setFixedSize(26, 26)
         self.close_btn.setToolTip("Close detached window")
         self.close_btn.clicked.connect(self.close)
@@ -147,24 +148,28 @@ class DetachableTranscriptWindow(QMainWindow):
         
         # Search input
         self.search_input = QLineEdit()
+        self.search_input.setAccessibleName("Search captions")
         self.search_input.setPlaceholderText("Search transcripts…")
         self.search_input.textChanged.connect(self.on_search_changed)
         search_layout.addWidget(self.search_input)
 
         # Search controls
         self.search_prev_btn = QPushButton("↑")
+        self.search_prev_btn.setAccessibleName("Previous match")
         self.search_prev_btn.setFixedSize(26, 26)
         self.search_prev_btn.setToolTip("Previous match")
         self.search_prev_btn.clicked.connect(self.search_previous)
         search_layout.addWidget(self.search_prev_btn)
 
         self.search_next_btn = QPushButton("↓")
+        self.search_next_btn.setAccessibleName("Next match")
         self.search_next_btn.setFixedSize(26, 26)
         self.search_next_btn.setToolTip("Next match")
         self.search_next_btn.clicked.connect(self.search_next)
         search_layout.addWidget(self.search_next_btn)
 
         self.search_results_label = QLabel("0/0")
+        self.search_results_label.setAccessibleName("Search results")
         self.search_results_label.setMinimumWidth(40)
         search_layout.addWidget(self.search_results_label)
 
@@ -196,6 +201,7 @@ class DetachableTranscriptWindow(QMainWindow):
         # Transparency slider
         controls_layout.addWidget(QLabel("Transparency:"))
         self.transparency_slider = QSlider(Qt.Orientation.Horizontal)
+        self.transparency_slider.setAccessibleName("Background opacity")
         self.transparency_slider.setRange(0, 100)
         self.transparency_slider.setValue(100)
         self.transparency_slider.valueChanged.connect(self.on_transparency_changed)
@@ -220,6 +226,7 @@ class DetachableTranscriptWindow(QMainWindow):
         
         # Create transcript display - this text stays fully opaque
         self.transcript_display = QTextEdit()
+        self.transcript_display.setAccessibleName("Captions")
         self.transcript_display.setObjectName("detached_transcript_display")
         self.transcript_display.setReadOnly(True)
         # Font comes from the window stylesheet (detached_stylesheet)
@@ -668,6 +675,7 @@ class MainWindow(QMainWindow):
         
         # Add performance bar to status bar
         self.performance_bar = QProgressBar()
+        self.performance_bar.setAccessibleName("Performance score")
         self.performance_bar.setVisible(True)
         self.performance_bar.setRange(0, 100)
         self.performance_bar.setValue(100)
