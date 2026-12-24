@@ -1,6 +1,6 @@
 # Stream Whisperer v1.0.8 Release Summary
 
-**Release Date**: January 22, 2025  
+**Release Date**: August 22, 2025  
 **Git Tag**: `v1.0.8`  
 **Branch**: `testing`  
 **Commit**: tagged `v1.0.8`
