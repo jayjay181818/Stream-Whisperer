@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, quote, urljoin, urlsplit
 
 import ffmpeg
 
+from core.process_manager import start_with_children
 from core.retry_policy import PermanentStreamError, StreamUnavailableError
 
 SAMPLE_RATE = 16000
@@ -249,12 +250,13 @@ def _open_direct_url(url, proxy_url, popen):
     output = _pcm_output(ffmpeg.input(url, **options))
     if _is_stdin(url):
         # The media itself arrives on standard input, and reopening it can't help.
-        return StreamAudio(popen(ffmpeg.compile(output), stdout=subprocess.PIPE, **process_options))
+        return StreamAudio(start_with_children(popen, ffmpeg.compile(output), stdout=subprocess.PIPE, **process_options))
     if remote:
         process_options["stderr"] = subprocess.PIPE
     # FFmpeg reads commands such as "q" from an inherited terminal.
     args = ffmpeg.compile(output.global_args("-nostdin"))
-    audio = StreamAudio(popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, **process_options),
+    audio = StreamAudio(start_with_children(popen, args, stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.PIPE, **process_options),
                         evidence=lambda: _probe_direct_url(url, proxy_url), stall_seconds=DIRECT_STALL_SECONDS)
     if remote:
         audio.watch_errors()
@@ -495,7 +497,7 @@ def open_stream_audio(url, preferred_quality='audio_only', *, direct_url=False,
         # ~3 s. One second is plenty to identify the AAC stream.
         source = ffmpeg.input("pipe:", loglevel="panic", analyzeduration=1_000_000)
         args = ffmpeg.compile(_pcm_output(source))
-        process = popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        process = start_with_children(popen, args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     except BaseException:
         StreamAudio(None, stream_fd, session=session).close()
         raise

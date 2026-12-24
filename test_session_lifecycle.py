@@ -343,6 +343,29 @@ assert time.monotonic() - start < 2
 """
         subprocess.run([sys.executable, "-c", code], check=True, timeout=7)
 
+    @unittest.skipUnless(sys.platform == "win32", "FFmpeg launchers are a Windows package manager feature")
+    def test_stopping_a_launcher_also_stops_the_real_ffmpeg(self):
+        # Chocolatey's ffmpeg.exe starts the real one, which inherits and keeps the audio pipe.
+        code = """
+from core.process_manager import ProcessManager, start_with_children
+import sys, subprocess, threading, time
+real = "import time; print('ready', flush=True); time.sleep(20)"
+launcher = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {real!r}])"
+p = start_with_children(subprocess.Popen, [sys.executable, "-c", launcher], stdout=subprocess.PIPE)
+assert p.stdout.readline().strip() == b"ready"
+t = threading.Thread(target=p.stdout.read, daemon=True)
+t.start()
+time.sleep(0.15)
+manager = ProcessManager(timeout=2)
+manager.register_process(p)
+start = time.monotonic()
+manager.cleanup_all()
+t.join(1)
+assert p.poll() is not None and not t.is_alive() and p.stdout.closed
+assert time.monotonic() - start < 3
+"""
+        subprocess.run([sys.executable, "-c", code], check=True, timeout=15)
+
     def test_grace_period_precedes_kill(self):
         for stubborn in (True, False):
             order = []

@@ -80,7 +80,10 @@ def _hidden_subprocess_kwargs():
 
 
 def _popen_hidden(args, **kwargs):
+    flags = kwargs.pop('creationflags', 0)
     kwargs.update(_hidden_subprocess_kwargs())
+    if flags:
+        kwargs['creationflags'] = kwargs.get('creationflags', 0) | flags
     return subprocess.Popen(args, **kwargs)
 
 
