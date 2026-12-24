@@ -18,6 +18,7 @@ from gui.style import (
     colored_line, non_english_color, tokens
 )
 from gui.panels import ConnectionBar, TranscriptPanel, SettingsPanel
+from gui.panels.frameless import DragBar, FramelessResizer, reachable_geometry
 from core.stream_source import build_proxy_url, check_proxy_connection
 
 
@@ -464,6 +465,9 @@ class MainWindow(QMainWindow):
         self.splitter.setCollapsible(0, False)
         self.splitter.setCollapsible(1, False)
 
+        # Minimal mode has no system frame to resize with
+        self._minimal_resizer = FramelessResizer(self, central_widget, enabled=False)
+
         # Expose every panel widget as a MainWindow attribute so signal
         # handlers, settings persistence, and tests keep their contracts.
         self._alias_panel_widgets()
@@ -595,6 +599,7 @@ class MainWindow(QMainWindow):
         self.transcript_panel.clear_confirm_btn.clicked.connect(self._discard_transcript)
         self.detach_btn.clicked.connect(self.toggle_detach_transcript)
         self.minimal_mode_btn.clicked.connect(self.toggle_minimal_mode)
+        self.transcript_panel.exit_minimal_btn.clicked.connect(self.exit_minimal_mode)
         self.always_on_top_btn.clicked.connect(self.toggle_always_on_top)
 
         # Display options
@@ -1917,6 +1922,9 @@ class MainWindow(QMainWindow):
 
     def enter_minimal_mode(self):
         """Enter minimal overlay mode - show only transcript"""
+        # Both are overlays: with the captions detached, this window would have nothing to show.
+        if self.is_transcript_detached:
+            self.toggle_detach_transcript()
         try:
             # Store current state
             self.full_geometry = self.geometry()
@@ -1997,6 +2005,11 @@ class MainWindow(QMainWindow):
         self.settings_panel.setVisible(visible)
 
         tp = self.transcript_panel
+        tp.minimal_bar.setVisible(hide)
+        # The full window's minimum is far larger than an overlay should have to be
+        tp.setMinimumWidth(280 if hide else 400)
+        self.setMinimumSize(*((320, 200) if hide else (720, 550)))
+        self._minimal_resizer.set_enabled(hide)
         tp.toolbar_widget.setVisible(visible)
         tp.action_row_widget.setVisible(visible)
         tp.clear_bar.hide()

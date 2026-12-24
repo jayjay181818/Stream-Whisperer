@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt
 
 from gui.style import scroll_indicator_style
+from .frameless import DragBar
 
 
 class TranscriptPanel(QWidget):
@@ -24,6 +25,20 @@ class TranscriptPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
+
+        # --- Drag strip with a way out, shown only in minimal mode ---
+        self.minimal_bar = DragBar()
+        self.minimal_bar.setObjectName("minimalBar")
+        self.minimal_bar.setVisible(False)
+        strip = QHBoxLayout(self.minimal_bar)
+        strip.setContentsMargins(12, 4, 4, 4)
+        strip.addWidget(QLabel("Drag here to move"))
+        strip.addStretch()
+        self.exit_minimal_btn = QPushButton("Exit Minimal Mode")
+        self.exit_minimal_btn.setCursor(Qt.CursorShape.ArrowCursor)
+        self.exit_minimal_btn.setToolTip("Back to the full window (Escape or Ctrl+M)")
+        strip.addWidget(self.exit_minimal_btn)
+        layout.addWidget(self.minimal_bar)
 
         # --- Toolbar: search + primary filters + toggles ---
         self.toolbar_widget = QWidget()

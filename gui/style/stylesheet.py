@@ -500,6 +500,17 @@ QWidget#connectionBar QLabel {{
     color: {t.TEXT_MUTED};
 }}
 
+/* ===== Minimal mode drag strip ===== */
+QWidget#minimalBar {{
+    background-color: {t.BG_SURFACE};
+    border: 1px solid {t.BORDER_SUBTLE};
+    border-radius: {t.RADIUS_LG}px;
+}}
+
+QWidget#minimalBar QLabel {{
+    color: {t.TEXT_MUTED};
+}}
+
 /* ===== Question before clearing captions ===== */
 QWidget#clearBar {{
     background-color: {t.BG_SURFACE};

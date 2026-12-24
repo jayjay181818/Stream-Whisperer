@@ -90,6 +90,58 @@ class AccessibilityTests(WindowTests):
                 self.assertGreaterEqual(contrast(text.group(1) if text else tokens.TEXT_ON_ACCENT, background), 4.5)
 
 
+def drag(widget, start, moved):
+    """Drag with real events; the offscreen platform has no system move, so the fallback runs."""
+    origin = QPointF(widget.mapToGlobal(start))
+    left, none = Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+    offset = QPointF(moved)
+    for kind, delta, button, buttons in (
+            (QEvent.Type.MouseButtonPress, QPointF(), left, left),
+            (QEvent.Type.MouseMove, offset, none, left),
+            (QEvent.Type.MouseButtonRelease, offset, left, none)):
+        QApplication.sendEvent(widget, QMouseEvent(
+            kind, QPointF(start) + delta, origin + delta, button, buttons, Qt.KeyboardModifier.NoModifier))
+    app.processEvents()
+
+
+class MinimalModeTests(WindowTests):
+    def test_minimal_mode_can_be_dragged_resized_and_left_with_a_button(self):
+        window = self.window()
+        full_size = window.size()
+        window.enter_minimal_mode()
+        app.processEvents()
+        panel = window.transcript_panel
+        self.assertTrue(panel.exit_minimal_btn.isVisible())
+        self.assertEqual((window.width(), window.height()), (600, 400))
+
+        before = window.pos()
+        drag(panel.minimal_bar, QPoint(20, 10), QPoint(35, 25))
+        self.assertEqual(window.pos() - before, QPoint(35, 25))
+        body = window.centralWidget()
+        drag(body, QPoint(body.width() - 2, body.height() // 2), QPoint(50, 0))
+        self.assertEqual(window.width(), 650)
+
+        panel.exit_minimal_btn.click()
+        app.processEvents()
+        self.assertFalse(window.is_minimal_mode)
+        self.assertFalse(panel.minimal_bar.isVisible())
+        self.assertTrue(window.connection_bar.isVisible())
+        self.assertEqual(window.size(), full_size)
+        self.assertEqual((window.minimumWidth(), window.minimumHeight()), (720, 550))
+        drag(body, QPoint(body.width() - 2, body.height() // 2), QPoint(50, 0))
+        self.assertEqual(window.size(), full_size, "The full window must only resize from its own frame")
+
+    def test_minimal_mode_brings_detached_captions_back(self):
+        window = self.window()
+        self.caption(window, "Do not lose me")
+        window.toggle_detach_transcript()
+        window.enter_minimal_mode()
+        self.assertFalse(window.is_transcript_detached)
+        self.assertFalse(window.detached_window.isVisible())
+        self.assertTrue(window.transcript_display.isVisible())
+        self.assertIn("Do not lose me", window.transcript_display.toPlainText())
+
+
 class ClearTests(WindowTests):
     def test_clear_asks_first_and_captions_keep_arriving(self):
         window = self.window()
