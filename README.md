@@ -38,13 +38,19 @@ Supports all platforms compatible with Streamlink, including:
 - Facebook Live
 - And [many more](https://streamlink.github.io/plugins.html)
 
-## What's new in v1.1.4
+## What's new in v1.2.0
+
+Audio is cut at natural pauses, so fewer words are split. There are more models, all 100 Whisper
+languages, and an overlay you can resize with adjustable caption size.
+[Read the v1.2.0 changelog](changelog/v1.2.0_CHANGELOG.MD).
+
+## Earlier releases
+
+### v1.1.4
 
 Your Twitch token and proxy password move to the system credential store. A proxy that can't be used
 stops the connection instead of being skipped. Recordings from other sites play once from start to
 finish, and silent streams reconnect. [Read the v1.1.4 changelog](changelog/v1.1.4_CHANGELOG.MD).
-
-## Earlier releases
 
 ### v1.1.3
 

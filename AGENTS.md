@@ -40,6 +40,8 @@ Stream Whisperer transcribes and translates livestream audio in real time. It ha
 - **core/whisper_cpp.py** adapts pywhispercpp and whispercpp language and translation options.
 - **core/repetition.py** tells real repeated speech from Whisper's repetition loops (CLI and GUI).
 - **core/secret_store.py** keeps the Twitch token and proxy password in the system credential store. GUI tests must import `gui_test_support`, which replaces it with an in-memory store.
+- **core/segmenter.py** picks pauses to cut chunks at (CLI and GUI, not streaming captions).
+- **core/whisper_options.py** lists the models and languages both apps offer and what each model can't do.
 - **core/states.py**: Application state management and reconnection strategies
 - **core/utils.py**: Utility functions for device detection and platform optimization
 
@@ -206,6 +208,9 @@ python test_stream_sources.py         # recordings or live, stalled sources, rad
 python test_transcription_loop.py     # failed chunks, repeated speech, voice detection warnings
 python test_secure_settings.py        # credential store, migration, prompt saving
 python test_proxy_and_filter.py       # proxy refusals and leaks, Hide Native English
+python test_models_and_loading.py     # model lists, languages, unsupported combinations
+python test_segmenter.py              # pause cutting: exact samples, limits, caption times
+python test_overlay_and_accessibility.py  # overlay, minimal mode, contrast, screen-reader names
 python test_installer_and_csv.py      # installer failures (pip is faked), pins, CSV encoding, CI workflow
 
 # .github/workflows/tests.yml runs every test_*.py on Windows and Linux for pull requests
