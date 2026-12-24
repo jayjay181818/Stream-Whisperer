@@ -117,6 +117,15 @@ class SettingsPanel(QWidget):
         row, _, _ = _spin_row("Interval:", self.interval_spin)
         body.addLayout(row)
 
+        self.pause_cut_check = QCheckBox("Cut at natural pauses")
+        self.pause_cut_check.setChecked(True)
+        self.pause_cut_check.setToolTip(
+            "End each chunk in a pause between 0.6 and 1.4 times the Interval, so words\n"
+            "aren't split between captions. Turn off to cut exactly every Interval.\n"
+            "Not used by Streaming Captions."
+        )
+        body.addWidget(self.pause_cut_check)
+
         self.quality_combo = QComboBox()
         self.quality_combo.setAccessibleName("Stream quality")
         self.quality_combo.addItems(['audio_only', 'best', 'worst', 'audio_mp4a', 'audio_opus'])

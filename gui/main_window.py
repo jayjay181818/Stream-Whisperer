@@ -604,6 +604,7 @@ class MainWindow(QMainWindow):
         self.quality_combo = sp.quality_combo
         self.beam_spin = sp.beam_spin
         self.best_spin = sp.best_spin
+        self.pause_cut_check = sp.pause_cut_check
         self.vad_check = sp.vad_check
         self.direct_url_check = sp.direct_url_check
         self.low_latency_check = sp.low_latency_check
@@ -713,7 +714,7 @@ class MainWindow(QMainWindow):
         for control in (self.interval_spin, self.beam_spin, self.best_spin, self.proxy_port_spin):
             control.valueChanged.connect(self._next_session_hint)
         for control in (self.vad_check, self.direct_url_check, self.lock_language_check, self.low_latency_check,
-                        self.streaming_mode_check, self.proxy_enabled_check):
+                        self.streaming_mode_check, self.pause_cut_check, self.proxy_enabled_check):
             control.toggled.connect(self._next_session_hint)
         for control in (self.url_input, self.proxy_host_input, self.proxy_username_input, self.proxy_password_input):
             control.textEdited.connect(self._next_session_hint)
@@ -904,6 +905,7 @@ class MainWindow(QMainWindow):
             'preferred_quality': self.quality_combo.currentText(),
             'beam_size': None if self.beam_spin.value() == 0 else self.beam_spin.value(),
             'best_of': self.best_spin.value(),
+            'cut_at_pauses': self.pause_cut_check.isChecked(),
             'use_vad': self.vad_check.isChecked(),
             'direct_url': self.direct_url_check.isChecked(),
             'twitch_low_latency': self.low_latency_check.isChecked(),
@@ -1718,7 +1720,7 @@ class MainWindow(QMainWindow):
         for button in (self.vad_check, self.direct_url_check, self.proxy_enabled_check, self.always_on_top_btn,
                        self.save_transcripts_check, self.save_logs_check, self.hide_english_check,
                        self.auto_reconnect_check, self.dual_processing_check, self.low_latency_check,
-                       self.lock_language_check, self.streaming_mode_check):
+                       self.lock_language_check, self.streaming_mode_check, self.pause_cut_check):
             button.toggled.connect(self._schedule_save)
         for field in (self.url_input, self.proxy_host_input, self.proxy_username_input, self.proxy_password_input,
                       self.twitch_token_input, self.transcript_folder_input, self.log_folder_input):
@@ -1894,6 +1896,8 @@ class MainWindow(QMainWindow):
             self.lock_language_check.setChecked(self.settings.value('lock_language', False, type=bool))
         if hasattr(self, 'streaming_mode_check'):
             self.streaming_mode_check.setChecked(self.settings.value('streaming_mode', False, type=bool))
+        if hasattr(self, 'pause_cut_check'):
+            self.pause_cut_check.setChecked(self.settings.value('cut_at_pauses', True, type=bool))
         
         # Load auto-save settings
         if hasattr(self, 'save_transcripts_check'):
@@ -1973,6 +1977,8 @@ class MainWindow(QMainWindow):
             self.settings.setValue('lock_language', self.lock_language_check.isChecked())
         if hasattr(self, 'streaming_mode_check'):
             self.settings.setValue('streaming_mode', self.streaming_mode_check.isChecked())
+        if hasattr(self, 'pause_cut_check'):
+            self.settings.setValue('cut_at_pauses', self.pause_cut_check.isChecked())
         self.settings.sync()
         self._save_secrets()
 

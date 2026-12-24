@@ -50,6 +50,7 @@ from core.stream_source import (
     streamlink_url,
 )
 from core.audio_reader import PcmReader, SAMPLE_RATE
+from core.segmenter import PauseSegmenter
 from core.streaming import StreamingTranscriber, ends_sentence
 from core.whisper_cpp import load_whisper_cpp, transcribe_whisper_cpp
 from core.whisper_options import decode_task, is_english_only, model_problem
@@ -789,6 +790,7 @@ class AudioWorker(QThread):
         merged = self.config.get('max_merged_intervals', MAX_MERGED_INTERVALS)
         max_samples = int(max(interval, min(interval * merged, MAX_CHUNK_SECONDS)) * SAMPLE_RATE)
         max_backlog_samples = self.config.get('max_lag_seconds', MAX_LAG_SECONDS) * SAMPLE_RATE
+        segmenter = PauseSegmenter(interval) if self.config.get('cut_at_pauses', True) else None
 
         def record_chunk(chunk):
             nonlocal consecutive_errors
@@ -802,7 +804,7 @@ class AudioWorker(QThread):
         while not self._stop_reading():
             try:
                 chunk = reader.read_chunk(interval_samples, max_samples, max_backlog_samples,
-                                          should_stop=self._stop_reading)
+                                          should_stop=self._stop_reading, segmenter=segmenter)
                 if chunk is None:
                     if not self.should_stop and not self._reconnect_requested:
                         self.stream_status_changed.emit("Stream ended")
@@ -829,8 +831,10 @@ class AudioWorker(QThread):
                         self._rolling_audio = audio
                     else:
                         self._rolling_audio = np.concatenate((self._rolling_audio, audio))
-                    if self._rolling_audio.size > self._rolling_max_samples:
-                        self._rolling_audio = self._rolling_audio[-self._rolling_max_samples:]
+                    # Chunks can be longer than the interval; never trim the current one
+                    keep = max(self._rolling_max_samples, audio.size)
+                    if self._rolling_audio.size > keep:
+                        self._rolling_audio = self._rolling_audio[-keep:]
                 except Exception:
                     # Fallback: reset rolling buffer on any failure
                     self._rolling_audio = audio
