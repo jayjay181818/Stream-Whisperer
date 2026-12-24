@@ -107,6 +107,7 @@ class SettingsPanel(QWidget):
 
         self.language_combo = LanguageCombo()
         self.language_combo.setAccessibleName("Spoken language")
+        self.language_combo.lineEdit().setAccessibleName("Spoken language")
         body.addLayout(_combo_row("Language:", self.language_combo))
 
         self.interval_spin = QSpinBox()
