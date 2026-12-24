@@ -7,6 +7,7 @@ resolving it through the Python API and then again by launching the streamlink C
 """
 
 import logging
+import os
 import re
 import subprocess
 import threading
@@ -90,18 +91,24 @@ def _finite_response(headers):
     return total.strip().isdigit() and int(total) > 0
 
 
-def _probe_direct_url(url, depth=0):
+def _probe_direct_url(url, proxy_url=None, depth=0):
     """
     Ask the server whether a media URL ends: True, False, or None when there is no evidence.
 
     The request matches the one FFmpeg makes, so the server answers both the same way.
+    It goes through the session's proxy, and never around it.
     """
     if urlsplit(url).scheme not in ("http", "https"):
         return None
     import requests
 
+    http = requests.Session()
+    if proxy_url:
+        # Inherited settings such as NO_PROXY could otherwise send the request direct.
+        http.trust_env = False
+        http.proxies = {"http": proxy_url, "https": proxy_url}
     try:
-        with requests.get(url, stream=True, timeout=PROBE_TIMEOUT_SECONDS,
+        with http, http.get(url, stream=True, timeout=PROBE_TIMEOUT_SECONDS,
                           headers={"User-Agent": "Lavf/61", "Accept": "*/*", "Icy-MetaData": "1"}) as response:
             if not response.ok:
                 return None
@@ -126,7 +133,7 @@ def _probe_direct_url(url, depth=0):
         return None if manifest is None else not re.search(r"""\btype\s*=\s*["']dynamic["']""", manifest[0])
     if "#EXT-X-STREAM-INF" in text:
         variant = re.search(r"#EXT-X-STREAM-INF[^\n]*\n(?:\s*(?:#[^\n]*)?\n)*[ \t]*([^#\s][^\r\n]*)", text)
-        return _probe_direct_url(urljoin(base, variant[1].strip()), depth + 1) if variant and depth < 2 else None
+        return _probe_direct_url(urljoin(base, variant[1].strip()), proxy_url, depth + 1) if variant and depth < 2 else None
     if "#EXTINF" not in text:
         return None
     return re.search(r"^#EXT-X-ENDLIST\s*$", text, re.MULTILINE) is not None
@@ -185,10 +192,74 @@ def build_proxy_url(scheme, host, port, username=None, password=None):
             host = f"[{IPv6Address(host.strip('[]'))}]"
         except ValueError:
             raise ValueError("Enter the proxy port in the port field") from None
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError("Enter a proxy port between 1 and 65535")
     auth = ""
     if username:
         auth = f"{quote(username, safe='')}:{quote(password or '', safe='')}@"
     return f"{scheme}://{auth}{host}:{port}"
+
+
+def direct_url_proxy_problem(url, proxy_type):
+    """
+    Say why FFmpeg can't open a Direct URL through this proxy, or return None.
+
+    FFmpeg uses proxies only for http(s) media, and only http:// proxies. It ignores
+    any other combination and connects directly, so the caller must refuse instead.
+    """
+    protocol = _ffmpeg_protocol(url)
+    if not protocol:
+        return None  # Local file: no network connection to protect.
+    if protocol not in ("http", "https"):
+        return ("Direct URL can only use a proxy for http and https addresses. "
+                "Use another address or turn off the proxy.")
+    if proxy_type.lower() != "http":
+        return (f"Direct URL can't use a proxy of type {proxy_type.upper()}. "
+                "Choose an HTTP proxy, or turn off Direct URL or the proxy.")
+    return None
+
+
+def _ffmpeg_protocol(url):
+    """Read the protocol the way FFmpeg does. Local files return an empty string."""
+    if url.startswith("subfile,"):
+        return "subfile"
+    match = re.match(r"([A-Za-z0-9+.-]+):", url)
+    protocol = match.group(1).lower() if match else ""
+    # One letter is a Windows drive.
+    return "" if len(protocol) == 1 or protocol in ("file", "pipe") else protocol
+
+
+def _open_direct_url(url, proxy_url, popen):
+    remote = urlsplit(url).scheme.lower() in ("http", "https")
+    options = {"loglevel": "error" if remote else "panic"}
+    process_options = {}
+    if proxy_url:
+        problem = direct_url_proxy_problem(url, urlsplit(proxy_url).scheme)
+        if problem:
+            raise PermanentStreamError(problem)
+        if _ffmpeg_protocol(url):
+            # Playlists may only lead to protocols that FFmpeg sends through the proxy.
+            options["protocol_whitelist"] = "http,https,httpproxy,tls,tcp,crypto,data"
+        # The environment also covers playlist segments, and keeps the password out of
+        # the command line. An inherited no_proxy would make FFmpeg skip the proxy.
+        env = {k: v for k, v in os.environ.items()
+               if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
+        env["http_proxy"] = proxy_url
+        process_options["env"] = env
+    output = _pcm_output(ffmpeg.input(url, **options))
+    if _is_stdin(url):
+        # The media itself arrives on standard input, and reopening it can't help.
+        return StreamAudio(popen(ffmpeg.compile(output), stdout=subprocess.PIPE, **process_options))
+    if remote:
+        process_options["stderr"] = subprocess.PIPE
+    # FFmpeg reads commands such as "q" from an inherited terminal.
+    args = ffmpeg.compile(output.global_args("-nostdin"))
+    audio = StreamAudio(popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, **process_options),
+                        evidence=lambda: _probe_direct_url(url, proxy_url), stall_seconds=DIRECT_STALL_SECONDS)
+    if remote:
+        audio.watch_errors()
+    audio.start_probe()
+    return audio
 
 
 def _streamlink_session(proxy_url):
@@ -197,6 +268,8 @@ def _streamlink_session(proxy_url):
     session = Streamlink()
     if proxy_url:
         session.set_option("http-proxy", proxy_url)
+        # The Twitch and Kick plugins can start a browser, which would not use the proxy.
+        session.set_option("webbrowser", False)
     return session
 
 
@@ -357,7 +430,8 @@ def open_stream_audio(url, preferred_quality='audio_only', *, direct_url=False,
         preferred_quality: Streamlink quality to try first; falls back to audio-only
             qualities, then 'best', then whatever is available.
         twitch_token: Optional Twitch OAuth token sent as an API header.
-        proxy_url: Optional proxy URL used for all Streamlink HTTP requests.
+        proxy_url: Optional proxy URL used for all Streamlink HTTP requests. With
+            direct_url, a proxy that FFmpeg can't use raises PermanentStreamError.
         low_latency: Twitch low-latency mode (prefetches segments, live edge 2);
             delivers audio ~5 s sooner but can stutter on poor connections.
         popen: Callable used to start ffmpeg (lets the GUI hide console windows).
@@ -366,20 +440,7 @@ def open_stream_audio(url, preferred_quality='audio_only', *, direct_url=False,
         StreamUnavailableError: the URL has no playable streams (e.g. channel offline).
     """
     if direct_url:
-        remote = urlsplit(url).scheme in ("http", "https")
-        output = _pcm_output(ffmpeg.input(url, loglevel="error" if remote else "panic"))
-        if _is_stdin(url):
-            # The media itself arrives on standard input, and reopening it can't help.
-            return StreamAudio(popen(ffmpeg.compile(output), stdout=subprocess.PIPE))
-        # FFmpeg reads commands such as "q" from an inherited terminal.
-        args = ffmpeg.compile(output.global_args("-nostdin"))
-        pipes = {"stderr": subprocess.PIPE} if remote else {}
-        audio = StreamAudio(popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, **pipes),
-                            evidence=lambda: _probe_direct_url(url), stall_seconds=DIRECT_STALL_SECONDS)
-        if remote:
-            audio.watch_errors()
-        audio.start_probe()
-        return audio
+        return _open_direct_url(url, proxy_url, popen)
 
     from streamlink.exceptions import NoPluginError, StreamlinkError
     from streamlink.options import Options

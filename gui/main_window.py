@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QSettings, QPropertyAnimation, QEasingCurve, Signal, QObject, QThreadPool, QTimer, Slot
 from PySide6.QtGui import QShortcut, QKeySequence, QColor, QTextCharFormat, QTextCursor
 import datetime
+import re
 
 from gui.style import (
     perf_bar_style, scroll_indicator_style, detached_stylesheet,
@@ -19,7 +20,34 @@ from gui.style import (
 )
 from gui.panels import ConnectionBar, TranscriptPanel, SettingsPanel
 from core.secret_store import SecretStore, SecretStoreError, SecretStoreUnavailable
-from core.stream_source import build_proxy_url, check_proxy_connection
+from core.stream_source import build_proxy_url, check_proxy_connection, direct_url_proxy_problem
+
+# For captions of unknown language. The first list holds words that other languages don't
+# use, the second English words that some do ("was", "is", "in", "on", "for", "a").
+_ENGLISH_ONLY_WORDS = frozenset("""
+    the and you that this with they their there these those what which who why how when where would could
+    should does did doesn't didn't don't isn't aren't wasn't won't can't couldn't wouldn't shouldn't haven't
+    i'm i've i'll i'd you're you've you'll he's she's it's that's there's what's let's we're we've we'll
+    they're they've your yours our his its from into about because been being were are has going gonna
+    know think thank thanks really right very every everyone everything something nothing much many
+    other now again good great need look looking make said got before through yes welcome
+""".split())
+_SHARED_ENGLISH_WORDS = frozenset("""
+    a an i is it in on of or to be by at as so up us we he she me my no not do for but if was will have had
+    can may might all one two him them back down off go like time day new her over want see come most more
+    than then some any here out after while say get just people hello okay please
+""".split())
+# Common words of other languages that never stand alone in an English sentence.
+_NOT_ENGLISH_WORDS = frozenset("""
+    der das und ist nicht ich wir sie ein eine einen dem den mit auf auch aber haus
+    het een niet ik zijn dat deze maar wij jij ook naar van voor de en
+    que el los las una por para como pero con esta este muy porque
+    le les des est et dans pour avec nous vous je il elle qui pas sur une du au ce cette mais
+    che di della sono non anche questo questa perche gli nel
+    nao voce isso uma os da na em
+    och att det som jag inte har vi med til ikke jeg og er
+    nie jest sie ale ve bir bu ang ng mga yung ini itu yang dan
+""".split())
 
 
 class _ProxyCheck(QObject):
@@ -620,6 +648,7 @@ class MainWindow(QMainWindow):
         self.proxy_port_spin.valueChanged.connect(self.update_proxy_status)
         self.proxy_test_btn.clicked.connect(self.test_proxy_connection)
         self.direct_url_check.toggled.connect(self.update_proxy_status)
+        self.url_input.textChanged.connect(self.update_proxy_status)
 
         for control in (self.model_combo, self.task_combo, self.language_combo, self.quality_combo,
                         self.device_combo, self.proxy_type_combo):
@@ -818,12 +847,8 @@ class MainWindow(QMainWindow):
 
         # Add proxy configuration
         proxy_type = self.proxy_type_combo.currentText() if hasattr(self, 'proxy_type_combo') else 'None'
-        proxy_enabled = (hasattr(self, 'proxy_enabled_check') and
-                        self.proxy_enabled_check.isChecked() and
-                        proxy_type != 'None' and
-                        self.proxy_host_input.text().strip())
-
-        if proxy_enabled:
+        if hasattr(self, 'proxy_enabled_check') and self.proxy_enabled_check.isChecked():
+            # Pass on incomplete settings too. The worker refuses them instead of going direct.
             proxy_config = {
                 'proxy_enabled': True,
                 'proxy_type': proxy_type.lower(),
@@ -904,6 +929,14 @@ class MainWindow(QMainWindow):
             config = self.get_config()
             if not config["url"]:
                 QMessageBox.warning(self, "Error", "Please enter a stream URL")
+                return
+            proxy_problem = self._proxy_problem()
+            if proxy_problem:
+                message, field = proxy_problem
+                self.on_status_changed(f"Not connected. {message}")
+                QMessageBox.warning(self, "Proxy Settings", (
+                    f"{message}\n\nNothing was connected. To connect without a proxy, untick Enable Proxy."))
+                self.settings_panel.show_proxy_field(field)
                 return
             self._prior_save_warning = self._save_warning
             self.save_logs_check.setText(self._save_logs_caption)
@@ -1078,37 +1111,34 @@ class MainWindow(QMainWindow):
         return colored_line(text, non_english_color(color_name))
 
     def _seems_english(self, text):
-        """Simple heuristic to determine if text appears to be in English"""
-        # This is a basic heuristic - in a production system you might want more sophisticated detection
-        english_words = {'the', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'with', 'by', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been', 'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would', 'could', 'should', 'may', 'might', 'can', 'this', 'that', 'these', 'those', 'i', 'you', 'he', 'she', 'it', 'we', 'they'}
-        words = text.lower().split()
-        if not words:
+        """
+        Guess from the words alone, for captions whose language is unknown.
+
+        Hiding a foreign caption is worse than showing an English one, so any doubt
+        counts as not English.
+        """
+        words = re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)*", text.lower().replace("\u2019", "'"))
+        if any(not word.isascii() for word in words) or any(word in _NOT_ENGLISH_WORDS for word in words):
             return False
-        english_count = sum(1 for word in words[:10] if word.strip('.,!?";:()[]{}') in english_words)  # Check first 10 words
-        return english_count >= len(words[:10]) * 0.3  # If 30% or more are common English words
+        # Require two different words that only English uses, and enough of them overall.
+        if len(_ENGLISH_ONLY_WORDS.intersection(words)) < 2:
+            return False
+        english_count = sum(word in _ENGLISH_ONLY_WORDS or word in _SHARED_ENGLISH_WORDS for word in words)
+        return english_count >= len(words) * 0.4
+
+    def _is_native_english(self, entry):
+        """Trust the detected or selected language. Guess from the text only without one."""
+        language = (entry['language'] or '').strip().lower().replace('_', '-')
+        if language not in ('', 'auto', 'none', 'unknown', 'und'):
+            return language == 'english' or language.split('-')[0] == 'en'
+        if entry.get('task_mode', 'transcribe') == 'translate':
+            # The caption is English whatever was spoken. Only the original text can tell.
+            return self._seems_english(entry.get('original_non_english_text') or '')
+        return self._seems_english(entry['original_text'])
 
     def _should_display_entry(self, entry):
         """Determine if an entry should be displayed based on current filters"""
-        if not self.hide_english_check.isChecked():
-            return True  # Show all if not hiding native English
-            
-        # Only hide if this is NATIVE English
-        entry_task_mode = entry.get('task_mode', 'transcribe')  # Default to transcribe for older entries
-        
-        if entry_task_mode == 'translate':
-            # In translate mode, hide if it's likely native English that didn't need translation
-            # This happens when Whisper detects English language but we're in translate mode
-            is_likely_native_english = (
-                (entry['language'] and entry['language'].lower() == 'en') or
-                (not entry['language'] and self._seems_english(entry['original_text']))
-            )
-            return not is_likely_native_english
-        else:
-            # In transcribe mode, hide if the original content is English
-            is_native_english = (not entry['language'] or 
-                               entry['language'].lower() == 'en' or 
-                               self._seems_english(entry['original_text']))
-            return not is_native_english
+        return not (self.hide_english_check.isChecked() and self._is_native_english(entry))
 
     def _format_display_text(self, entry):
         """Format the display text based on current settings"""
@@ -1717,7 +1747,7 @@ class MainWindow(QMainWindow):
             else:
                 self.proxy_type_combo.setCurrentText('None')
             self.proxy_host_input.setText(self.settings.value('proxy_host', ''))
-            self.proxy_port_spin.setValue(self.settings.value('proxy_port', 8080, type=int))
+            self.proxy_port_spin.setValue(self._saved_proxy_port())
             self.proxy_username_input.setText(self.settings.value('proxy_username', ''))
             self._load_secret('proxy_password')
 
@@ -1897,6 +1927,39 @@ class MainWindow(QMainWindow):
         if proxy_type == 'None':
             self.proxy_enabled_check.setChecked(False)
 
+    def _saved_proxy_port(self):
+        """Return 0 (not set) for a damaged value instead of the nearest valid port."""
+        try:
+            port = int(self.settings.value('proxy_port', 8080))
+        except (TypeError, ValueError):
+            return 0
+        return port if 1 <= port <= 65535 else 0
+
+    def _proxy_problem(self):
+        """Return (message, field to fix) if the enabled proxy can't be used, or None."""
+        if not self.proxy_enabled_check.isChecked():
+            return None
+        proxy_type = self.proxy_type_combo.currentText()
+        host = self.proxy_host_input.text().strip()
+        if proxy_type == 'None':
+            return "The proxy is enabled but has no type. Choose a proxy type.", self.proxy_type_combo
+        if not host:
+            return "The proxy is enabled but has no host. Enter the proxy host.", self.proxy_host_input
+        if not self.proxy_port_spin.hasAcceptableInput() or not self.proxy_port_spin.value():
+            return ("The proxy is enabled but has no port. Enter a proxy port between 1 and 65535.",
+                    self.proxy_port_spin)
+        try:
+            build_proxy_url(proxy_type, host, self.proxy_port_spin.value())
+        except ValueError as exc:
+            return f"The proxy settings are not valid. {exc}.", self.proxy_host_input
+        if self.direct_url_check.isChecked():
+            url = self.url_input.text().strip()
+            problem = direct_url_proxy_problem(url, proxy_type)
+            if problem:
+                # Another proxy type only helps if the address itself can use a proxy.
+                return problem, self.url_input if direct_url_proxy_problem(url, 'http') else self.proxy_type_combo
+        return None
+
     def update_proxy_status(self):
         """Update proxy status label based on current settings"""
         if not hasattr(self, 'proxy_enabled_check'):
@@ -1907,21 +1970,15 @@ class MainWindow(QMainWindow):
         self.proxy_test_btn.setEnabled(enabled)
         proxy_type = self.proxy_type_combo.currentText() if hasattr(self, 'proxy_type_combo') else 'None'
 
-        if not enabled or proxy_type == 'None':
+        if not enabled:
             self.proxy_status_label.setText("Proxy: Disabled")
-        elif self.direct_url_check.isChecked():
-            self.proxy_status_label.setText("Proxy: Direct URL bypasses this proxy")
-        elif not self.proxy_host_input.text().strip():
-            self.proxy_status_label.setText("Proxy: Enabled - Enter host address")
+            return
+        problem = self._proxy_problem()
+        if problem:
+            self.proxy_status_label.setText(f"Proxy: {problem[0]}")
         else:
             host = self.proxy_host_input.text().strip()
-            port = self.proxy_port_spin.value()
-            try:
-                build_proxy_url(proxy_type, host, port)
-            except ValueError:
-                self.proxy_status_label.setText("Proxy: Check host and port")
-                return
-            self.proxy_status_label.setText(f"Proxy: {proxy_type} - {host}:{port}")
+            self.proxy_status_label.setText(f"Proxy: {proxy_type} - {host}:{self.proxy_port_spin.value()}")
 
     @Slot(str)
     def on_debug_log(self, message: str):
