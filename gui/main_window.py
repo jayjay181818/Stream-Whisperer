@@ -9,16 +9,17 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QSplitter, QMessageBox, QSlider
 )
-from PySide6.QtCore import Qt, QSettings, QPropertyAnimation, QEasingCurve, Signal, QObject, QThreadPool, QTimer, Slot
+from PySide6.QtCore import QRect, Qt, QSettings, QPropertyAnimation, QEasingCurve, Signal, QObject, QThreadPool, QTimer, Slot
 from PySide6.QtGui import QShortcut, QKeySequence, QColor, QTextCharFormat, QTextCursor
 import datetime
 import re
 
 from gui.style import (
     perf_bar_style, scroll_indicator_style, detached_stylesheet,
-    colored_line, non_english_color, tokens
+    caption_size_style, colored_line, non_english_color, tokens
 )
 from gui.panels import ConnectionBar, TranscriptPanel, SettingsPanel
+from gui.panels.frameless import DragBar, FramelessResizer, reachable_geometry
 from core.secret_store import SecretStore, SecretStoreError, SecretStoreUnavailable
 from core.stream_source import build_proxy_url, check_proxy_connection, direct_url_proxy_problem
 from core.whisper_options import model_note, model_problem
@@ -116,6 +117,11 @@ def _at_bottom(display):
     return bar.maximum() - bar.value() <= 50
 
 
+def _movable_html(display):
+    """Captions as HTML without the display's own font, so they take on the font of where they go."""
+    return re.sub(r'<body style="[^"]*">', "<body>", display.toHtml(), count=1)
+
+
 def _append_caption(display, html):
     follow = _at_bottom(display)
     display.append(html)
@@ -127,6 +133,7 @@ class DetachableTranscriptWindow(QMainWindow):
     """Detachable transcript window with transparency control"""
 
     closed = Signal()
+    caption_size_stepped = Signal(int)
 
     def closeEvent(self, event):
         self.closed.emit()
@@ -141,6 +148,7 @@ class DetachableTranscriptWindow(QMainWindow):
             Qt.WindowType.WindowStaysOnTopHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMinimumSize(360, 220)
         self.setGeometry(100, 100, 600, 400)
         
         # Create main widget and layout
@@ -150,8 +158,9 @@ class DetachableTranscriptWindow(QMainWindow):
         main_layout.setContentsMargins(8, 8, 8, 8)
         
         # Add draggable header area
-        self.header_widget = QWidget()
+        self.header_widget = DragBar()
         self.header_widget.setObjectName("draggable_header")
+        self.header_widget.setToolTip("Drag to move. Drag an edge or corner to resize.")
         self.header_widget.setMinimumHeight(40)  # Bigger draggable area
         self.header_widget.setMaximumHeight(40)
         header_layout = QHBoxLayout(self.header_widget)
@@ -162,8 +171,10 @@ class DetachableTranscriptWindow(QMainWindow):
         
         # Close button in header
         self.close_btn = QPushButton("✕")
+        self.close_btn.setAccessibleName("Close overlay")
         self.close_btn.setFixedSize(26, 26)
         self.close_btn.setToolTip("Close detached window")
+        self.close_btn.setCursor(Qt.CursorShape.ArrowCursor)
         self.close_btn.clicked.connect(self.close)
         header_layout.addWidget(self.close_btn)
         
@@ -177,24 +188,28 @@ class DetachableTranscriptWindow(QMainWindow):
         
         # Search input
         self.search_input = QLineEdit()
+        self.search_input.setAccessibleName("Search captions")
         self.search_input.setPlaceholderText("Search transcripts…")
         self.search_input.textChanged.connect(self.on_search_changed)
         search_layout.addWidget(self.search_input)
 
         # Search controls
         self.search_prev_btn = QPushButton("↑")
+        self.search_prev_btn.setAccessibleName("Previous match")
         self.search_prev_btn.setFixedSize(26, 26)
         self.search_prev_btn.setToolTip("Previous match")
         self.search_prev_btn.clicked.connect(self.search_previous)
         search_layout.addWidget(self.search_prev_btn)
 
         self.search_next_btn = QPushButton("↓")
+        self.search_next_btn.setAccessibleName("Next match")
         self.search_next_btn.setFixedSize(26, 26)
         self.search_next_btn.setToolTip("Next match")
         self.search_next_btn.clicked.connect(self.search_next)
         search_layout.addWidget(self.search_next_btn)
 
         self.search_results_label = QLabel("0/0")
+        self.search_results_label.setAccessibleName("Search results")
         self.search_results_label.setMinimumWidth(40)
         search_layout.addWidget(self.search_results_label)
 
@@ -226,6 +241,7 @@ class DetachableTranscriptWindow(QMainWindow):
         # Transparency slider
         controls_layout.addWidget(QLabel("Transparency:"))
         self.transparency_slider = QSlider(Qt.Orientation.Horizontal)
+        self.transparency_slider.setAccessibleName("Background opacity")
         self.transparency_slider.setRange(0, 100)
         self.transparency_slider.setValue(100)
         self.transparency_slider.valueChanged.connect(self.on_transparency_changed)
@@ -234,6 +250,16 @@ class DetachableTranscriptWindow(QMainWindow):
         self.transparency_label = QLabel("100%")
         controls_layout.addWidget(self.transparency_label)
         
+        # Caption size
+        self.caption_px = tokens.TRANSCRIPT_FONT_PX
+        for text, step, name in (("A−", -2, "Smaller captions"), ("A+", 2, "Larger captions")):
+            button = QPushButton(text)
+            button.setFixedSize(36, 26)
+            button.setToolTip(name)
+            button.setAccessibleName(name)
+            button.clicked.connect(lambda _=False, step=step: self.caption_size_stepped.emit(step))
+            controls_layout.addWidget(button)
+
         # Always on top toggle
         self.always_on_top_btn = QPushButton("Pinned")
         self.always_on_top_btn.setCheckable(True)
@@ -250,6 +276,7 @@ class DetachableTranscriptWindow(QMainWindow):
         
         # Create transcript display - this text stays fully opaque
         self.transcript_display = QTextEdit()
+        self.transcript_display.setAccessibleName("Captions")
         self.transcript_display.setObjectName("detached_transcript_display")
         self.transcript_display.setReadOnly(True)
         # Font comes from the window stylesheet (detached_stylesheet)
@@ -267,36 +294,23 @@ class DetachableTranscriptWindow(QMainWindow):
         # Connect scroll bar to monitor scrolling
         self.transcript_display.verticalScrollBar().valueChanged.connect(self._on_scroll_changed)
         
-        # Initialize drag functionality
-        self.drag_position = None
-        
+        self.resizer = FramelessResizer(self, central_widget)
+
         # Initialize with full opacity styling
         self.on_transparency_changed(100)
-        
-    def mousePressEvent(self, event):
-        """Handle mouse press for window dragging"""
-        if event.button() == Qt.MouseButton.LeftButton:
-            # Check if click was in header area
-            header_rect = self.header_widget.geometry()
-            if header_rect.contains(event.position().toPoint()):
-                self.drag_position = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-                event.accept()
-        
-    def mouseMoveEvent(self, event):
-        """Handle mouse move for window dragging"""
-        if event.buttons() == Qt.MouseButton.LeftButton and self.drag_position is not None:
-            self.move(event.globalPosition().toPoint() - self.drag_position)
-            event.accept()
-            
-    def mouseReleaseEvent(self, event):
-        """Handle mouse release to stop dragging"""
-        self.drag_position = None
         
     def on_transparency_changed(self, value):
         """Handle transparency slider changes - ONLY affects backgrounds, NOT text"""
         self.transparency_label.setText(f"{value}%")
         # Pure CSS transparency - NO setWindowOpacity to avoid affecting text
-        self.setStyleSheet(detached_stylesheet(value))
+        self.setStyleSheet(detached_stylesheet(value, self.caption_px))
+
+    def set_caption_px(self, pixels):
+        follow = _at_bottom(self.transcript_display)
+        self.caption_px = pixels
+        self.on_transparency_changed(self.transparency_slider.value())
+        if follow:
+            _scroll_to_bottom(self.transcript_display)
         
     def toggle_always_on_top(self, checked):
         """Toggle always on top behavior"""
@@ -433,6 +447,7 @@ class MainWindow(QMainWindow):
         self.setup_shortcuts()
         self._setup_settings_saving()
         self.load_settings()
+        self._apply_caption_size(self.settings.value('caption_font_px', tokens.TRANSCRIPT_FONT_PX, type=int))
         # Theme is now applied globally by theme_manager in gui_translator.py
         # Note: debug log connections are set when worker is created
     
@@ -447,7 +462,36 @@ class MainWindow(QMainWindow):
             self._detached_window.transparency_slider.setValue(transparency)
             self._detached_window.on_transparency_changed(transparency)
             self._detached_window.transparency_slider.valueChanged.connect(self._schedule_save)
+            self._detached_window.set_caption_px(self.caption_px)
+            self._detached_window.caption_size_stepped.connect(
+                lambda step: self.set_caption_size(self.caption_px + step))
+            geometry = self.settings.value('overlay_geometry')
+            if isinstance(geometry, QRect) and geometry.isValid():
+                self._detached_window.setGeometry(reachable_geometry(geometry))
         return self._detached_window
+
+    def _apply_caption_size(self, pixels):
+        smallest, largest = tokens.TRANSCRIPT_FONT_PX_RANGE
+        self.caption_px = max(smallest, min(largest, pixels))
+        follow = _at_bottom(self.transcript_display)
+        self.transcript_display.setStyleSheet(caption_size_style(self.caption_px))
+        if follow:
+            _scroll_to_bottom(self.transcript_display)
+        spin = self.transcript_panel.caption_size_spin
+        spin.blockSignals(True)
+        spin.setValue(self.caption_px)
+        spin.blockSignals(False)
+        if self._detached_window is not None:
+            self._detached_window.set_caption_px(self.caption_px)
+
+    def set_caption_size(self, pixels):
+        """One caption size for the main transcript and the overlay, kept between runs."""
+        self._apply_caption_size(pixels)
+        self.settings.setValue('caption_font_px', self.caption_px)
+
+    def _save_overlay_geometry(self):
+        if self._detached_window is not None:
+            self.settings.setValue('overlay_geometry', self._detached_window.geometry())
 
     def init_ui(self):
         """Initialize the user interface"""
@@ -488,6 +532,9 @@ class MainWindow(QMainWindow):
         self.splitter.setStretchFactor(1, 0)
         self.splitter.setCollapsible(0, False)
         self.splitter.setCollapsible(1, False)
+
+        # Minimal mode has no system frame to resize with
+        self._minimal_resizer = FramelessResizer(self, central_widget, enabled=False)
 
         # Expose every panel widget as a MainWindow attribute so signal
         # handlers, settings persistence, and tests keep their contracts.
@@ -544,6 +591,7 @@ class MainWindow(QMainWindow):
         self.format_combo = tp.format_combo
         self.export_btn = tp.export_btn
         self.clear_btn = tp.clear_btn
+        self.clear_bar = tp.clear_bar
         self.detach_btn = tp.detach_btn
         self.minimal_mode_btn = tp.minimal_mode_btn
         self.always_on_top_btn = tp.always_on_top_btn
@@ -615,12 +663,17 @@ class MainWindow(QMainWindow):
         # Transcript display + actions
         self.transcript_display.verticalScrollBar().valueChanged.connect(self._on_scroll_changed)
         self.export_btn.clicked.connect(self.export_transcript)
-        self.clear_btn.clicked.connect(self.clear_transcript)
+        self.clear_btn.clicked.connect(self.request_clear)
+        self.transcript_panel.clear_cancel_btn.clicked.connect(self.clear_bar.hide)
+        self.transcript_panel.clear_confirm_btn.clicked.connect(self._discard_transcript)
         self.detach_btn.clicked.connect(self.toggle_detach_transcript)
+        self.transcript_panel.reattach_btn.clicked.connect(self.toggle_detach_transcript)
         self.minimal_mode_btn.clicked.connect(self.toggle_minimal_mode)
+        self.transcript_panel.exit_minimal_btn.clicked.connect(self.exit_minimal_mode)
         self.always_on_top_btn.clicked.connect(self.toggle_always_on_top)
 
         # Display options
+        self.transcript_panel.caption_size_spin.valueChanged.connect(self.set_caption_size)
         self.non_english_color_combo.currentTextChanged.connect(self.on_language_filter_changed)
         self.hide_english_check.toggled.connect(self.on_language_filter_changed)
         self.language_display_combo.currentTextChanged.connect(self.on_language_filter_changed)
@@ -713,6 +766,7 @@ class MainWindow(QMainWindow):
         
         # Add performance bar to status bar
         self.performance_bar = QProgressBar()
+        self.performance_bar.setAccessibleName("Performance score")
         self.performance_bar.setVisible(True)
         self.performance_bar.setRange(0, 100)
         self.performance_bar.setValue(100)
@@ -801,7 +855,9 @@ class MainWindow(QMainWindow):
         """Handle escape key press"""
         if self.is_minimal_mode:
             self.exit_minimal_mode()
-        # In full mode, escape does nothing to avoid accidental closes
+        else:
+            self.clear_bar.hide()
+        # In full mode, escape never closes the window
 
     def export_transcript(self):
         """Export current transcript data"""
@@ -1560,10 +1616,25 @@ class MainWindow(QMainWindow):
             return self.export_transcript() and len(self.transcript_data) == count
         return choice == button.Discard
 
+    def request_clear(self):
+        """Ask in the window before erasing captions. A dialog would block a live session."""
+        if not self.transcript_data and not self.all_transcript_entries:
+            self._discard_transcript()
+            return
+        self.transcript_panel.clear_question_label.setText(
+            "Auto-save failed, so these captions are not in a file. Export them first, or clear them anyway?"
+            if self._save_warning else "Clear all captions? You can't undo this."
+        )
+        self.clear_bar.show()
+        self.transcript_panel.clear_cancel_btn.setFocus()
+
     def clear_transcript(self):
         """Clear transcript display"""
-        if not self._can_discard_transcript():
-            return
+        if self._can_discard_transcript():
+            self._discard_transcript()
+
+    def _discard_transcript(self):
+        self.clear_bar.hide()
         # Clear main transcript display
         self.transcript_display.clear()
         # Clear detached window if it exists
@@ -1592,9 +1663,11 @@ class MainWindow(QMainWindow):
         """Toggle between attached and detached transcript window"""
         if self.is_transcript_detached:
             # Attach: copy content back and hide detached window
-            content = self.detached_window.transcript_display.toHtml()
+            content = _movable_html(self.detached_window.transcript_display)
             self.transcript_display.setHtml(content)
+            self._save_overlay_geometry()
             self.detached_window.hide()
+            self.transcript_panel.detached_notice.hide()
             self.transcript_display.show()
             self.on_main_search_changed(self.main_search_input.text())
             _scroll_to_bottom(self.transcript_display)
@@ -1604,13 +1677,15 @@ class MainWindow(QMainWindow):
             self.is_transcript_detached = False
         else:
             # Detach: copy content to detached window and hide main
-            content = self.transcript_display.toHtml()
+            content = _movable_html(self.transcript_display)
             self.detached_window.set_transcript_text(content)
             self.detached_window.show()
             self.detached_window.raise_()
             _scroll_to_bottom(self.detached_window.transcript_display)
             self.transcript_display.hide()
-            
+            self.scroll_indicator.hide()
+            self.transcript_panel.detached_notice.show()
+
             self.detach_btn.setText("Attach")
             self.detach_btn.setToolTip("Attach transcript back to main window")
             self.is_transcript_detached = True
@@ -1857,6 +1932,7 @@ class MainWindow(QMainWindow):
         # Save overlay settings
         if self._detached_window is not None:
             self.settings.setValue('transparency', self._detached_window.transparency_slider.value())
+            self._save_overlay_geometry()
         if hasattr(self, 'always_on_top_btn'):
             self.settings.setValue('always_on_top', self.always_on_top_btn.isChecked())
         # Save auto-save settings
@@ -2088,6 +2164,9 @@ class MainWindow(QMainWindow):
 
     def enter_minimal_mode(self):
         """Enter minimal overlay mode - show only transcript"""
+        # Both are overlays: with the captions detached, this window would have nothing to show.
+        if self.is_transcript_detached:
+            self.toggle_detach_transcript()
         try:
             # Store current state
             self.full_geometry = self.geometry()
@@ -2168,8 +2247,14 @@ class MainWindow(QMainWindow):
         self.settings_panel.setVisible(visible)
 
         tp = self.transcript_panel
+        tp.minimal_bar.setVisible(hide)
+        # The full window's minimum is far larger than an overlay should have to be
+        tp.setMinimumWidth(280 if hide else 400)
+        self.setMinimumSize(*((320, 200) if hide else (720, 550)))
+        self._minimal_resizer.set_enabled(hide)
         tp.toolbar_widget.setVisible(visible)
         tp.action_row_widget.setVisible(visible)
+        tp.clear_bar.hide()
         # Collapsible rows: restore per their toggle state, never force-show
         tp.advanced_filters_widget.setVisible(visible and self.show_filters_btn.isChecked())
         tp.display_options_widget.setVisible(visible and self.show_display_btn.isChecked())

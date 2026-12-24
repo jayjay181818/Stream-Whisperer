@@ -93,18 +93,18 @@ QPushButton:checked {{
 }}
 
 QPushButton[accent="true"] {{
-    background-color: {t.ACCENT};
+    background-color: {t.ACCENT_FILL};
     color: {t.TEXT_ON_ACCENT};
     border: none;
     font-weight: 600;
 }}
 
 QPushButton[accent="true"]:hover {{
-    background-color: {t.ACCENT_HOVER};
+    background-color: {t.ACCENT_FILL_HOVER};
 }}
 
 QPushButton[accent="true"]:pressed {{
-    background-color: {t.ACCENT_PRESSED};
+    background-color: {t.ACCENT_FILL_PRESSED};
 }}
 
 QPushButton[accent="true"]:disabled {{
@@ -113,18 +113,18 @@ QPushButton[accent="true"]:disabled {{
 }}
 
 QPushButton[danger="true"] {{
-    background-color: {t.ERROR};
+    background-color: {t.ERROR_FILL};
     color: {t.TEXT_ON_ACCENT};
     border: none;
     font-weight: 600;
 }}
 
 QPushButton[danger="true"]:hover {{
-    background-color: {t.ERROR_HOVER};
+    background-color: {t.ERROR_FILL_HOVER};
 }}
 
 QPushButton[danger="true"]:pressed {{
-    background-color: {t.ERROR_PRESSED};
+    background-color: {t.ERROR_FILL_PRESSED};
 }}
 
 QPushButton[danger="true"]:disabled {{
@@ -165,6 +165,7 @@ QLineEdit {{
     border: 1px solid {t.BORDER};
     border-radius: {t.RADIUS}px;
     padding: 4px 8px;
+    placeholder-text-color: {t.TEXT_MUTED};
     selection-background-color: {t.ACCENT_PRESSED};
     selection-color: {t.TEXT_ON_ACCENT};
 }}
@@ -176,10 +177,6 @@ QLineEdit:focus {{
 QLineEdit:disabled {{
     background-color: {t.BG_SURFACE};
     color: {t.TEXT_DISABLED};
-}}
-
-QLineEdit::placeholder {{
-    color: {t.TEXT_MUTED};
 }}
 
 QComboBox {{
@@ -503,6 +500,41 @@ QWidget#connectionBar QLabel {{
     color: {t.TEXT_MUTED};
 }}
 
+/* ===== Shown in place of a detached transcript ===== */
+QWidget#detachedNotice {{
+    background-color: {t.BG_TRANSCRIPT};
+    border: 1px solid {t.BORDER_SUBTLE};
+    border-radius: {t.RADIUS_LG}px;
+}}
+
+QLabel#noticeTitle {{
+    color: {t.TEXT};
+    font-size: 16px;
+    font-weight: 600;
+}}
+
+/* ===== Minimal mode drag strip ===== */
+QWidget#minimalBar {{
+    background-color: {t.BG_SURFACE};
+    border: 1px solid {t.BORDER_SUBTLE};
+    border-radius: {t.RADIUS_LG}px;
+}}
+
+QWidget#minimalBar QLabel {{
+    color: {t.TEXT_MUTED};
+}}
+
+/* ===== Question before clearing captions ===== */
+QWidget#clearBar {{
+    background-color: {t.BG_SURFACE};
+    border: 1px solid {t.BORDER_STRONG};
+    border-radius: {t.RADIUS_LG}px;
+}}
+
+QWidget#clearBar QLabel {{
+    color: {t.TEXT};
+}}
+
 /* ===== Settings sidebar sections ===== */
 QPushButton#sectionHeader {{
     background-color: {t.BG_SURFACE};
@@ -569,8 +601,13 @@ def _rgb(hex_color: str):
     return f"{int(h[0:2], 16)}, {int(h[2:4], 16)}, {int(h[4:6], 16)}"
 
 
-def detached_stylesheet(value: int) -> str:
-    """Window-level stylesheet for the detached transcript at a given opacity.
+def caption_size_style(pixels: int) -> str:
+    """Widget-level rule that puts the chosen caption size on top of the application QSS."""
+    return f"QTextEdit#main_transcript_display {{ font-size: {pixels}px; }}"
+
+
+def detached_stylesheet(value: int, caption_px: int = t.TRANSCRIPT_FONT_PX) -> str:
+    """Window-level stylesheet for the detached transcript at a given opacity and caption size.
 
     Only backgrounds fade with the slider; the transcript text stays fully
     opaque, and the slider/buttons keep a minimum visibility so the window
@@ -587,6 +624,7 @@ def detached_stylesheet(value: int) -> str:
     raised_rgb = _rgb(t.BG_RAISED)
     transcript_rgb = _rgb(t.BG_TRANSCRIPT)
     accent_rgb = _rgb(t.ACCENT)
+    fill_rgb = _rgb(t.ACCENT_FILL)
     text_rgb = _rgb(t.TEXT)
     transcript_text_rgb = _rgb(t.TRANSCRIPT_TEXT)
 
@@ -600,13 +638,14 @@ def detached_stylesheet(value: int) -> str:
             font-family: {t.FONT_FAMILY};
             font-size: {t.FONT_SIZE};
         }}
+        /* Windows passes clicks through fully transparent pixels; the header must stay draggable */
         QWidget#draggable_header {{
-            background-color: rgba({surface_rgb}, {background_alpha});
+            background-color: rgba({surface_rgb}, {max(1, background_alpha)});
             border: none;
             border-radius: {t.RADIUS_LG}px;
         }}
         QWidget#draggable_header:hover {{
-            background-color: rgba({raised_rgb}, {min(255, int(background_alpha * 1.1))});
+            background-color: rgba({raised_rgb}, {max(1, min(255, int(background_alpha * 1.1)))});
         }}
         QPushButton {{
             background-color: rgba({raised_rgb}, {controls_alpha});
@@ -620,15 +659,19 @@ def detached_stylesheet(value: int) -> str:
             background-color: rgba({_rgb(t.BG_HOVER)}, {min(255, int(controls_alpha * 1.2))});
         }}
         QPushButton:checked {{
-            background-color: rgba({accent_rgb}, {max(140, controls_alpha)});
-            color: rgba(255, 255, 255, {button_text_alpha});
+            background-color: rgba({fill_rgb}, {max(200, controls_alpha)});
+            color: rgba(255, 255, 255, 255);
         }}
         QLineEdit {{
             background-color: rgba({raised_rgb}, {max(120, controls_alpha)});
             color: rgba({text_rgb}, 255);
             border: 1px solid rgba({_rgb(t.BORDER)}, {controls_alpha});
             border-radius: {t.RADIUS}px;
+            placeholder-text-color: {t.TEXT_MUTED};
             padding: 3px 8px;
+        }}
+        QSlider {{
+            background: transparent;
         }}
         QSlider::groove:horizontal {{
             background-color: rgba({raised_rgb}, {controls_alpha});
@@ -652,7 +695,7 @@ def detached_stylesheet(value: int) -> str:
         QTextEdit#detached_transcript_display {{
             background-color: rgba({transcript_rgb}, {background_alpha});
             color: rgba({transcript_text_rgb}, 255);
-            font-size: {t.TRANSCRIPT_FONT_SIZE};
+            font-size: {caption_px}px;
             font-weight: 600;
             padding: 10px;
             border: none;
@@ -667,12 +710,12 @@ def detached_stylesheet(value: int) -> str:
             color: inherit !important;
         }}
         QTextEdit#detached_transcript_display::selection {{
-            background-color: rgba({accent_rgb}, 255);
+            background-color: rgba({fill_rgb}, 255);
             color: rgba(255, 255, 255, 255);
         }}
         QLabel {{
             background: transparent;
-            color: rgba({text_rgb}, {controls_alpha});
+            color: rgba({text_rgb}, {button_text_alpha});
         }}
     """
 

@@ -177,8 +177,13 @@ Perfect for streamers who want to show transcripts on-screen:
 
 1. Click **Detach** below the transcript
 2. Adjust transparency with the slider
-3. Position the overlay anywhere on screen
-4. The overlay stays on top and shows live transcripts
+3. Drag the top strip to move the overlay, and any edge or corner to resize it. It opens in the same
+   place and size next time, or on the main screen if its monitor is no longer connected
+4. Use **A−** and **A+** to change the caption size, which is remembered too
+5. The overlay stays on top and shows live transcripts. Click **Attach** to bring them back
+
+**Minimal Mode** shrinks the main window to just the captions. Drag its top strip to move it, and click
+**Exit Minimal Mode** (or press Escape) to return to the full window.
 
 ### Command Line Interface
 

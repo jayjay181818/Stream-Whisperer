@@ -21,6 +21,7 @@ class ConnectionBar(QWidget):
         layout.setSpacing(8)
 
         self.url_input = QLineEdit()
+        self.url_input.setAccessibleName("Stream URL")
         self.url_input.setPlaceholderText(
             "Enter stream URL (e.g., https://twitch.tv/channel or twitch.tv/channel)"
         )
@@ -29,6 +30,7 @@ class ConnectionBar(QWidget):
 
         layout.addWidget(QLabel("Model"))
         self.model_combo = QComboBox()
+        self.model_combo.setAccessibleName("Model")
         self.model_combo.addItems(['small (Whisper)'])  # Populated by ModelManager
         self.model_combo.setMinimumHeight(32)
         self.model_combo.setMinimumWidth(160)
@@ -36,6 +38,7 @@ class ConnectionBar(QWidget):
 
         layout.addWidget(QLabel("Task"))
         self.task_combo = QComboBox()
+        self.task_combo.setAccessibleName("Task")
         self.task_combo.addItems(['translate', 'transcribe'])
         self.task_combo.setMinimumHeight(32)
         layout.addWidget(self.task_combo)
