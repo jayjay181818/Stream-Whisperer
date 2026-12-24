@@ -620,13 +620,14 @@ def detached_stylesheet(value: int) -> str:
             font-family: {t.FONT_FAMILY};
             font-size: {t.FONT_SIZE};
         }}
+        /* Windows passes clicks through fully transparent pixels; the header must stay draggable */
         QWidget#draggable_header {{
-            background-color: rgba({surface_rgb}, {background_alpha});
+            background-color: rgba({surface_rgb}, {max(1, background_alpha)});
             border: none;
             border-radius: {t.RADIUS_LG}px;
         }}
         QWidget#draggable_header:hover {{
-            background-color: rgba({raised_rgb}, {min(255, int(background_alpha * 1.1))});
+            background-color: rgba({raised_rgb}, {max(1, min(255, int(background_alpha * 1.1)))});
         }}
         QPushButton {{
             background-color: rgba({raised_rgb}, {controls_alpha});

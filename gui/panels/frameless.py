@@ -60,6 +60,8 @@ class _Grip(QSizeGrip):
 class FramelessResizer(QObject):
     """Resizes a frameless window from the margin around ``body``, and shows a grip."""
 
+    _enabled = False  # on the class: Qt still sends events while the window is being destroyed
+
     def __init__(self, window, body, enabled=True):
         super().__init__(window)
         self._window = window
@@ -101,11 +103,11 @@ class FramelessResizer(QObject):
         return edges
 
     def eventFilter(self, body, event):
+        if not self._enabled:
+            return False
         kind = event.type()
         if kind == QEvent.Type.Resize:
             self._place_grip()
-        elif not self._enabled:
-            pass
         elif kind == QEvent.Type.MouseMove:
             if self._drag and event.buttons() & Qt.MouseButton.LeftButton:
                 self._resize_to(event.globalPosition().toPoint())

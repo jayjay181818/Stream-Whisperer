@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QSplitter, QMessageBox, QSlider
 )
-from PySide6.QtCore import Qt, QSettings, QPropertyAnimation, QEasingCurve, Signal, QObject, QThreadPool, QTimer, Slot
+from PySide6.QtCore import QRect, Qt, QSettings, QPropertyAnimation, QEasingCurve, Signal, QObject, QThreadPool, QTimer, Slot
 from PySide6.QtGui import QShortcut, QKeySequence, QColor, QTextCharFormat, QTextCursor
 import datetime
 
@@ -112,6 +112,7 @@ class DetachableTranscriptWindow(QMainWindow):
             Qt.WindowType.WindowStaysOnTopHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMinimumSize(360, 220)
         self.setGeometry(100, 100, 600, 400)
         
         # Create main widget and layout
@@ -121,8 +122,9 @@ class DetachableTranscriptWindow(QMainWindow):
         main_layout.setContentsMargins(8, 8, 8, 8)
         
         # Add draggable header area
-        self.header_widget = QWidget()
+        self.header_widget = DragBar()
         self.header_widget.setObjectName("draggable_header")
+        self.header_widget.setToolTip("Drag to move. Drag an edge or corner to resize.")
         self.header_widget.setMinimumHeight(40)  # Bigger draggable area
         self.header_widget.setMaximumHeight(40)
         header_layout = QHBoxLayout(self.header_widget)
@@ -136,6 +138,7 @@ class DetachableTranscriptWindow(QMainWindow):
         self.close_btn.setAccessibleName("Close overlay")
         self.close_btn.setFixedSize(26, 26)
         self.close_btn.setToolTip("Close detached window")
+        self.close_btn.setCursor(Qt.CursorShape.ArrowCursor)
         self.close_btn.clicked.connect(self.close)
         header_layout.addWidget(self.close_btn)
         
@@ -245,30 +248,10 @@ class DetachableTranscriptWindow(QMainWindow):
         # Connect scroll bar to monitor scrolling
         self.transcript_display.verticalScrollBar().valueChanged.connect(self._on_scroll_changed)
         
-        # Initialize drag functionality
-        self.drag_position = None
-        
+        self.resizer = FramelessResizer(self, central_widget)
+
         # Initialize with full opacity styling
         self.on_transparency_changed(100)
-        
-    def mousePressEvent(self, event):
-        """Handle mouse press for window dragging"""
-        if event.button() == Qt.MouseButton.LeftButton:
-            # Check if click was in header area
-            header_rect = self.header_widget.geometry()
-            if header_rect.contains(event.position().toPoint()):
-                self.drag_position = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-                event.accept()
-        
-    def mouseMoveEvent(self, event):
-        """Handle mouse move for window dragging"""
-        if event.buttons() == Qt.MouseButton.LeftButton and self.drag_position is not None:
-            self.move(event.globalPosition().toPoint() - self.drag_position)
-            event.accept()
-            
-    def mouseReleaseEvent(self, event):
-        """Handle mouse release to stop dragging"""
-        self.drag_position = None
         
     def on_transparency_changed(self, value):
         """Handle transparency slider changes - ONLY affects backgrounds, NOT text"""
@@ -423,7 +406,14 @@ class MainWindow(QMainWindow):
             transparency = self.settings.value('transparency', 100, type=int)
             self._detached_window.transparency_slider.setValue(transparency)
             self._detached_window.on_transparency_changed(transparency)
+            geometry = self.settings.value('overlay_geometry')
+            if isinstance(geometry, QRect) and geometry.isValid():
+                self._detached_window.setGeometry(reachable_geometry(geometry))
         return self._detached_window
+
+    def _save_overlay_geometry(self):
+        if self._detached_window is not None:
+            self.settings.setValue('overlay_geometry', self._detached_window.geometry())
 
     def init_ui(self):
         """Initialize the user interface"""
@@ -1577,6 +1567,7 @@ class MainWindow(QMainWindow):
             # Attach: copy content back and hide detached window
             content = self.detached_window.transcript_display.toHtml()
             self.transcript_display.setHtml(content)
+            self._save_overlay_geometry()
             self.detached_window.hide()
             self.transcript_display.show()
             self.on_main_search_changed(self.main_search_input.text())
@@ -1722,6 +1713,7 @@ class MainWindow(QMainWindow):
         # Save overlay settings
         if self._detached_window is not None:
             self.settings.setValue('transparency', self._detached_window.transparency_slider.value())
+            self._save_overlay_geometry()
         if hasattr(self, 'always_on_top_btn'):
             self.settings.setValue('always_on_top', self.always_on_top_btn.isChecked())
         # Save auto-save settings

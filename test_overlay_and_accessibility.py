@@ -9,6 +9,7 @@ from gui_test_support import temporary_settings
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
+from shiboken6 import isValid
 from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QComboBox, QLineEdit, QMessageBox, QSlider, QSpinBox, QTextEdit
 )
@@ -39,8 +40,9 @@ class WindowTests(unittest.TestCase):
         return window
 
     def close(self, window):
-        window._save_warning = ""
-        window.close()
+        if isValid(window):  # a closed window deletes itself
+            window._save_warning = ""
+            window.close()
         app.processEvents()
 
     def caption(self, window, text="Hello there"):
@@ -102,6 +104,63 @@ def drag(widget, start, moved):
         QApplication.sendEvent(widget, QMouseEvent(
             kind, QPointF(start) + delta, origin + delta, button, buttons, Qt.KeyboardModifier.NoModifier))
     app.processEvents()
+
+
+class OverlayTests(WindowTests):
+    def test_overlay_moves_and_resizes_by_mouse(self):
+        overlay = self.window().detached_window
+        overlay.show()
+        app.processEvents()
+        self.assertTrue(overlay.resizer.grip.isVisible())
+        start = overlay.geometry()
+        body = overlay.centralWidget()
+        drag(overlay.header_widget, QPoint(30, 10), QPoint(40, 20))
+        self.assertEqual(overlay.geometry(), start.translated(40, 20))
+
+        start = overlay.geometry()
+        drag(body, QPoint(body.width() - 1, body.height() - 1), QPoint(60, 30))
+        self.assertEqual(overlay.geometry(), start.adjusted(0, 0, 60, 30))
+        start = overlay.geometry()
+        drag(body, QPoint(1, 150), QPoint(-25, 0))
+        self.assertEqual(overlay.geometry(), start.adjusted(-25, 0, 0, 0))
+        drag(body, QPoint(1, 150), QPoint(5000, 0))
+        self.assertGreaterEqual(overlay.width(), overlay.minimumWidth())
+        self.assertEqual(overlay.geometry().right(), start.right(), "The opposite edge must stay put")
+
+    def test_overlay_geometry_survives_a_restart(self):
+        settings = temporary_settings()
+        first = self.window(settings)
+        first.toggle_detach_transcript()
+        first.detached_window.setGeometry(140, 90, 520, 330)
+        first.close()
+        app.processEvents()
+        settings.sync()
+        again = self.window(settings)
+        again.toggle_detach_transcript()
+        self.assertEqual(again.detached_window.geometry(), QRect(140, 90, 520, 330))
+
+    def test_overlay_from_a_missing_monitor_comes_back(self):
+        settings = temporary_settings()
+        settings.setValue("overlay_geometry", QRect(-9000, 5000, 500, 300))
+        window = self.window(settings)
+        window.toggle_detach_transcript()
+        shown = window.detached_window.geometry()
+        self.assertEqual((shown.width(), shown.height()), (500, 300))
+        self.assertTrue(app.primaryScreen().availableGeometry().contains(shown))
+
+    def test_restored_position_is_kept_only_while_its_title_strip_is_reachable(self):
+        from gui.panels.frameless import reachable_geometry
+        screens = [QRect(0, 0, 1920, 1040), QRect(1920, 0, 1280, 1000)]
+        for kept in (QRect(2000, 100, 600, 400), QRect(-300, 50, 600, 400), QRect(1700, 900, 600, 400)):
+            self.assertEqual(reachable_geometry(kept, screens), kept)
+        for lost in (QRect(3300, 100, 600, 400), QRect(100, -300, 600, 400), QRect(100, 1035, 600, 400)):
+            self.assertTrue(screens[0].contains(reachable_geometry(lost, screens)))
+        self.assertEqual(reachable_geometry(QRect(5000, 0, 4000, 3000), screens), screens[0])
+
+    def test_damaged_saved_geometry_is_ignored(self):
+        settings = temporary_settings()
+        settings.setValue("overlay_geometry", "nonsense")
+        self.assertEqual(self.window(settings).detached_window.width(), 600)
 
 
 class MinimalModeTests(WindowTests):
