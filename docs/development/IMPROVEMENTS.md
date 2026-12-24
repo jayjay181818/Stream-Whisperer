@@ -1,5 +1,9 @@
 # Stream Whisperer - Architectural Improvements
 
+> Historical note about an early refactor. Some of it has since changed: neither app uses
+> `StreamConfig`, and reconnection follows `core/retry_policy.py`. See [AGENTS.md](../../AGENTS.md)
+> for the current architecture.
+
 ## Implementation Summary
 
 This document summarizes the architectural improvements implemented to address code quality, maintainability, and organization issues identified in the project review.
@@ -67,7 +71,6 @@ This document summarizes the architectural improvements implemented to address c
 
 **Files Modified:**
 - `core/config.py` (new)
-- `core/example_usage.py` (usage examples)
 
 ## 📁 New Project Structure
 
@@ -78,8 +81,7 @@ Stream-Whisperer/
 │   ├── utils.py                  # Platform utilities and shared functions
 │   ├── states.py                 # State management enums
 │   ├── logging_config.py         # Centralized logging configuration
-│   ├── config.py                 # Type-safe configuration management
-│   └── example_usage.py          # Usage examples and documentation
+│   └── config.py                 # Type-safe configuration management
 ├── gui/                          # GUI components
 │   ├── audio_worker.py           # IMPROVED: Better state management
 │   ├── model_manager.py          # IMPROVED: Uses shared utilities
@@ -163,8 +165,7 @@ All modules have been tested for import success:
 
 ### Medium Term (Medium Effort)
 1. Break down large GUI components (main_window.py)
-2. Implement comprehensive test suite
-3. Add error boundaries for better error handling
+2. Add error boundaries for better error handling
 
 ### Long Term (High Effort)
 1. Plugin architecture for model providers
@@ -173,13 +174,9 @@ All modules have been tested for import success:
 
 ## 🎉 Summary
 
-These improvements transform Stream Whisperer from a functional application into a well-architected, maintainable codebase. The changes follow software engineering best practices while maintaining backward compatibility and improving developer experience.
-
 **Impact**: 
 - **Code Duplication**: Eliminated ✅
 - **State Management**: Clear and explicit ✅ 
 - **Function Size**: Decomposed into focused functions ✅
 - **Logging**: Professional structured logging ✅
 - **Configuration**: Type-safe with validation ✅
-
-The codebase is now ready for scaling and further feature development with confidence.

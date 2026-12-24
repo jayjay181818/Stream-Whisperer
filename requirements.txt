@@ -6,8 +6,14 @@ ffmpeg-python==0.2.0
 openai-whisper==20250625; sys_platform != "win32"
 torch>=2.2
 faster-whisper==1.2.1
-ctranslate2==4.8.2
-streamlink==8.4.0
+ctranslate2==4.9.4
+streamlink==8.6.3
+# Pulled in by streamlink and the model downloads. Minimum versions carry security fixes.
+urllib3>=2.8.1
+requests>=2.34.2
+certifi>=2026.11.20
+idna>=3.22
+lxml>=6.2.1
 # Optional Metal acceleration for Apple Silicon
 # For Metal acceleration: pip install pywhispercpp
 # (Precompiled wheels available, faster installation than whisper-cpp-python)

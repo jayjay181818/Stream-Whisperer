@@ -10,7 +10,7 @@ from datetime import datetime
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QFileDialog
 
-from core.transcript_io import atomic_text, write_srt
+from core.transcript_io import CSV_ENCODING, atomic_text, write_srt
 
 
 class ExportManager(QObject):
@@ -130,7 +130,7 @@ class ExportManager(QObject):
             
             # Initialize file with headers if needed
             if format_type == 'csv':
-                with atomic_text(file_path) as f:
+                with atomic_text(file_path, CSV_ENCODING) as f:
                     writer = csv.writer(f)
                     writer.writerow(['Timestamp', 'Language', 'Text'])
             elif format_type == 'json':
@@ -235,7 +235,7 @@ class ExportManager(QObject):
                 f.write(json.dumps(row, ensure_ascii=False) + '\n')
 
     def _export_csv(self, transcript_data, file_path):
-        with atomic_text(file_path) as handle:
+        with atomic_text(file_path, CSV_ENCODING) as handle:
             writer = csv.writer(handle)
             writer.writerow(["Timestamp", "Language", "Text", "Original", "Translation",
                              "Confidence", "Start seconds", "End seconds"])
@@ -258,7 +258,8 @@ class ExportManager(QObject):
     
     def _append_csv_entry(self, entry, file_path):
         """Append single entry to CSV file"""
-        with open(file_path, 'a', newline='', encoding='utf-8') as f:
+        # Appending adds the byte order mark only when the file is missing or empty.
+        with open(file_path, 'a', newline='', encoding=CSV_ENCODING) as f:
             writer = csv.writer(f)
             writer.writerow([
                 entry.get('timestamp', ''),

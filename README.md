@@ -7,11 +7,11 @@ Stream Whisperer is a powerful application that provides real-time transcription
 ## ✨ Key Features
 
 ### 🖥️ **Modern GUI Interface**
-- **Interactive Dashboard**: Real-time transcript display with customizable fonts and themes
+- **Interactive Dashboard**: Real-time transcript with timestamps, search and filters
 - **Stream Controls**: Start/stop, quality selection, and model switching
-- **Export Options**: Save transcripts in multiple formats (TXT, SRT, JSON, CSV)
+- **Export Options**: Save transcripts in multiple formats (TXT, SRT, JSON, JSONL, CSV)
 - **Transparency Mode**: Detachable overlay window for streaming setups
-- **Dark Theme**: Professional interface optimized for extended use
+- **Dark Theme**: One built-in dark theme
 
 ### 🚀 **Advanced AI Capabilities**
 - **Dual Engine Support**: Choose between OpenAI Whisper and faster-whisper
@@ -112,6 +112,9 @@ python install_gui.py
 - **Apple Silicon Macs**: Automatically offers Metal acceleration (~15x faster)
 - **NVIDIA GPU Systems**: Automatically offers CUDA acceleration
 - **Other Systems**: CPU-only with faster-whisper optimizations
+
+The installer reinstalls PyTorch on every run and installs the versions listed in
+`requirements-gui.txt`. Press **Ctrl+C** to cancel. If a step fails, it lists the step and exits with an error.
 
 ### 3. Launch the Application
 ```bash
@@ -252,7 +255,7 @@ python translator.py twitch.tv/channel --disable_auto_reconnect
 
 **Metal acceleration provides the best performance on Apple Silicon Macs:**
 - **🚀 ~15x faster than CPU** - Real-time transcription with minimal latency
-- **💻 Optimized for Apple Silicon** - Uses dedicated Neural Engine and GPU
+- **💻 Optimized for Apple Silicon** - Runs on the GPU through Metal
 - **💾 Low memory usage** - Efficient model loading and inference
 - **🎯 Perfect accuracy** - Same quality as other Whisper implementations
 
@@ -288,7 +291,6 @@ python translator.py twitch.tv/channel --disable_auto_reconnect
 |----------|-------------|------------------|-------------|
 | **Apple Silicon** | Metal (whisper.cpp) | ~15x faster | Auto-detected |
 | **NVIDIA GPU** | faster-whisper + CUDA | ~4x faster | Auto-detected |
-| **AMD GPU** | faster-whisper + ROCm | ~3x faster | Manual setup |
 | **CPU Only** | faster-whisper | ~2x faster | Included |
 
 ### Hardware Acceleration Details
@@ -296,7 +298,7 @@ python translator.py twitch.tv/channel --disable_auto_reconnect
 - **Metal (Apple Silicon)**: Automatically detected and configured on M1/M2/M3/M4 Macs
 - **CUDA (NVIDIA)**: Automatically detected for CUDA 12.1+ systems
 - **MPS (Apple)**: Metal Performance Shaders for PyTorch models on Apple Silicon
-- **ROCm (AMD)**: Supported through PyTorch on compatible AMD GPUs
+- **AMD GPUs**: No installer option or built-in support; expect the app to use the CPU
 - **CPU Fallback**: Automatic if no hardware acceleration detected
 
 ### Memory Optimization
@@ -315,7 +317,7 @@ The GUI supports multiple export formats:
 - **SRT**: Standard subtitle format for video editing
 - **JSON**: Structured data with metadata
 - **JSONL**: One JSON object per line
-- **CSV**: Spreadsheet-compatible format
+- **CSV**: Opens in Excel and other spreadsheets, including Japanese and other non-Latin text
 
 ## 🛠️ Development & Advanced Usage
 
@@ -395,7 +397,6 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 - **Documentation**: See included markdown files for detailed guides
 - **Issues**: Report bugs and request features on GitHub
-- **Discussions**: Community support and feature discussions
 
 ---
 

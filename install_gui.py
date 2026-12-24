@@ -7,7 +7,12 @@ Checks dependencies and provides setup guidance.
 import sys
 import subprocess
 import os
-from typing import Optional
+from importlib.util import find_spec
+from pathlib import Path
+
+PROJECT_DIR = Path(__file__).resolve().parent
+REQUIREMENTS = PROJECT_DIR / "requirements.txt"
+GUI_REQUIREMENTS = PROJECT_DIR / "requirements-gui.txt"
 
 def check_python_version():
     """Check if Python version is compatible"""
@@ -44,10 +49,10 @@ def check_dependencies():
     missing = []
     
     for dep, description in dependencies.items():
-        try:
-            __import__(dep.lower() if dep != 'PySide6' else 'PySide6')
+        # Look the package up without importing it: Windows can't replace a loaded PyTorch.
+        if find_spec(dep) is not None:
             print(f"✓ {dep} ({description})")
-        except ImportError:
+        else:
             print(f"❌ {dep} ({description}) - Not installed")
             missing.append(dep)
     
@@ -144,107 +149,77 @@ def run_pip(*args: str) -> bool:
         return False
 
 
+def run_check(code: str) -> bool:
+    """Run a short check in a new interpreter, which sees the packages just installed."""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", cwd=PROJECT_DIR)
+    if result.returncode != 0:
+        lines = (result.stderr or "").strip().splitlines()
+        print(f"❌ Check failed: {lines[-1] if lines else 'no error message'}")
+        return False
+    return True
+
+
+def torch_requirement() -> str:
+    """Return the PyTorch line from requirements.txt."""
+    for line in REQUIREMENTS.read_text(encoding="utf-8").splitlines():
+        if line.startswith("torch") and not line.startswith(("torchvision", "torchaudio")):
+            return line.split("#")[0].strip()
+    raise ValueError(f"{REQUIREMENTS.name} has no torch line")
+
+
 def install_metal_acceleration() -> bool:
-    """Install pywhispercpp for Metal acceleration on Apple Silicon.
-    
-    Returns True if installation succeeds, False otherwise.
-    """
+    """Install pywhispercpp for Metal acceleration on Apple Silicon."""
     print("\n🚀 Installing Metal acceleration (pywhispercpp)...")
-    print("Note: Using precompiled wheels - much faster than building from source!")
-    
-    try:
-        # Install pywhispercpp
-        print("📦 Installing pywhispercpp...")
-        if not run_pip("install", "--upgrade", "pywhispercpp"):
-            print("❌ Failed to install pywhispercpp")
-            return False
-        
-        # Test the installation
-        print("🧪 Testing Metal acceleration...")
-        try:
-            from pywhispercpp.model import Model
-            print("✅ pywhispercpp import successful")
-            
-            # Test basic model loading (without downloading large models)
-            print("✅ Metal acceleration components installed successfully!")
-            print("   You can now select 'small (Whisper.cpp - METAL ACCELERATION)' in the GUI")
-            return True
-            
-        except ImportError as e:
-            print(f"❌ Import test failed: {e}")
-            print("The package installed but import failed")
-            return False
-            
-    except Exception as e:
-        print(f"❌ Metal acceleration installation failed: {e}")
-        print("\n💡 Troubleshooting tips:")
-        print("1. Make sure you have an active internet connection")
-        print("2. Try updating pip: pip install --upgrade pip")
-        print("3. Check if you're in the correct virtual environment")
+    if not run_pip("install", "--upgrade", "pywhispercpp"):
+        print("❌ Failed to install pywhispercpp")
+        print("   Check your internet connection and that the right virtual environment is active")
         return False
+    return run_check("from pywhispercpp.model import Model")
 
 
-def smart_install_pytorch_and_models(prefer_cuda: Optional[bool] = None) -> None:
-    """Install PyTorch and model packages in a smart, user-friendly way.
+def install_packages(acceleration: str) -> list[str]:
+    """Install everything for 'cpu', 'cuda' or 'metal' and return the steps that failed.
 
-    - If prefer_cuda is None, choose CUDA when an NVIDIA GPU is detected, else CPU.
-    - Installs OpenAI Whisper in all cases (already covered by requirements, safe to re-run).
-    - When CUDA is selected, also installs faster-whisper for best performance.
-    - Forces a final PyTorch install so it overrides any CPU build pulled from requirements.
+    PyTorch goes first so that requirements-gui.txt has the last word on every version.
     """
-    has_nvidia = detect_nvidia_gpu()
+    failures = []
+    torch = torch_requirement()
 
-    if prefer_cuda is None:
-        # Auto-preference with user-friendly messaging in interactive shells
-        prefer_cuda = has_nvidia
-
-    print("\n🧠 Smart install: selecting PyTorch build…")
-    print(f"   • NVIDIA GPU detected: {'Yes' if has_nvidia else 'No'}")
-    print(f"   • Preferred CUDA build: {'Yes' if prefer_cuda else 'No'}")
-
-    if prefer_cuda and has_nvidia:
-        # Ensure CUDA build is installed (overrides any CPU build installed earlier)
-        index_url = get_torch_cuda_index_url()
+    if acceleration == "cuda":
         print("\n⚡ Installing PyTorch (CUDA, cu128)…")
-        ok = run_pip("install", "--upgrade", "--force-reinstall", "torch", "torchvision", "--index-url", index_url)
-        if not ok:
+        if not run_pip("install", "--upgrade", "--force-reinstall", torch, "torchvision",
+                       "--index-url", get_torch_cuda_index_url()):
+            failures.append("PyTorch with CUDA support")
             print("⚠️  CUDA build install failed. Falling back to CPU-only PyTorch.")
-            run_pip("install", "--upgrade", "--force-reinstall", "torch")
-        print("\n⚡ Installing faster-whisper (GPU-optimized)…")
-        run_pip("install", "--upgrade", "faster-whisper")
-    else:
+    if acceleration != "cuda" or failures:
         print("\n🖥️  Installing PyTorch (CPU-only)…")
-        run_pip("install", "--upgrade", "--force-reinstall", "torch")
-        # faster-whisper also works on CPU via CTranslate2; install optionally for feature parity
-        print("\nℹ️  Installing faster-whisper (CPU mode)…")
-        run_pip("install", "--upgrade", "faster-whisper")
+        if not run_pip("install", "--upgrade", "--force-reinstall", torch):
+            failures.append("PyTorch")
 
-    # Ensure OpenAI Whisper is present (idempotent; requirements may have handled it already)
-    if sys.platform != 'win32':
-        print("\n📝 Ensuring OpenAI Whisper is installed…")
-        run_pip("install", "--upgrade", "git+https://github.com/openai/whisper.git")
+    print("\n📦 Installing the versions listed in requirements-gui.txt…")
+    if not run_pip("install", "-r", str(GUI_REQUIREMENTS)):
+        failures.append("Packages from requirements-gui.txt")
 
-def install_dependencies(missing_deps):
-    """Install missing Python dependencies"""
-    if not missing_deps:
-        return True
-        
-    print(f"\n📦 Installing missing dependencies: {', '.join(missing_deps)}")
-    
+    print("\n🧪 Checking the installed packages…")
+    if not run_check("import PySide6.QtWidgets, numpy, torch, ffmpeg, streamlink, faster_whisper"):
+        failures.append("Loading the installed packages")
+    if acceleration == "cuda" and not failures:
+        if not run_check("import torch; assert torch.cuda.is_available(), 'PyTorch cannot use the GPU'"):
+            failures.append("CUDA check (PyTorch cannot use the GPU)")
+    if acceleration == "metal" and not install_metal_acceleration():
+        failures.append("Metal acceleration (pywhispercpp)")
+    return failures
+
+
+def ask(prompt: str) -> str:
+    """Read an answer. Ctrl+C and a closed input both cancel the installation."""
     try:
-        # Install from requirements file if it exists
-        if os.path.exists('requirements-gui.txt'):
-            # Install the base dependencies first; PyTorch will be corrected by smart installer below
-            subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-r', 'requirements-gui.txt'])
-        else:
-            # Install individual packages
-            subprocess.check_call([sys.executable, '-m', 'pip', 'install'] + missing_deps)
-        
-        print("✓ Dependencies installed successfully")
-        return True
-    except subprocess.CalledProcessError as e:
-        print(f"❌ Failed to install dependencies: {e}")
-        return False
+        return input(prompt).strip().lower()
+    except EOFError:
+        # Windows can report Ctrl+C at a prompt as end of input.
+        raise KeyboardInterrupt from None
+
 
 def create_desktop_shortcut():
     """Create desktop shortcut (Linux/macOS)"""
@@ -275,8 +250,8 @@ Categories=AudioVideo;Audio;
     except Exception as e:
         print(f"⚠️  Could not create desktop shortcut: {e}")
 
-def main():
-    """Main installation process"""
+def install() -> int:
+    """Check the system, install the packages and return the exit code"""
     print("Stream Whisperer GUI - Installation Check")
     print("=" * 50)
     
@@ -296,18 +271,15 @@ def main():
         print("\n❌ System requirements not met. Please install required system packages.")
         sys.exit(1)
     
-    # Install missing dependencies
+    for path in (REQUIREMENTS, GUI_REQUIREMENTS):
+        if not path.is_file():
+            print(f"\n❌ {path.name} is missing from {PROJECT_DIR}. Download the project again.")
+            return 1
+
     if missing_deps:
-        try:
-            install_choice = input("\nInstall missing dependencies? (y/n): ").lower()
-        except (EOFError, KeyboardInterrupt):
-            install_choice = 'y'
-        if install_choice == 'y':
-            if not install_dependencies(missing_deps):
-                sys.exit(1)
-        else:
+        if ask("\nInstall missing dependencies? (y/n): ") not in ("y", "yes"):
             print("❌ Cannot proceed without required dependencies")
-            sys.exit(1)
+            return 1
 
     # Smart PyTorch + models installation with hardware detection
     print("\n🧪 Hardware Detection & Acceleration Options")
@@ -359,47 +331,34 @@ def main():
     
     options_str = '/'.join(available_options)
     
-    try:
-        choice = input(f"\nChoose acceleration [{options_str}] (default: {default_choice}): ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        choice = default_choice
-    
+    choice = ask(f"\nChoose acceleration [{options_str}] (default: {default_choice}): ")
+
     if choice not in available_options and choice != "":
         print(f"Invalid choice '{choice}', using default: {default_choice}")
         choice = default_choice
     elif choice == "":
         choice = default_choice
     
-    # Store results for final messaging
-    metal_success = False
-    
-    # Install based on choice
-    if choice == 'cuda' and has_nvidia:
-        print("\n⚡ Installing CUDA acceleration...")
-        smart_install_pytorch_and_models(prefer_cuda=True)
-    elif choice == 'metal' and has_apple_silicon:
-        print("\n🚀 Installing Metal acceleration...")
-        # Install CPU PyTorch first (Metal uses PyTorch MPS as fallback)
-        smart_install_pytorch_and_models(prefer_cuda=False)
-        # Then install Metal acceleration
-        metal_success = install_metal_acceleration()
-        if metal_success:
-            print("\n✅ Metal acceleration installed successfully!")
-        else:
-            print("\n⚠️  Metal acceleration installation failed, CPU/MPS mode will still work")
-    else:
-        print("\n🖥️  Installing CPU-only mode...")
-        # CPU-only installation
-        smart_install_pytorch_and_models(prefer_cuda=False)
-    
+    failures = install_packages(choice)
+    if failures:
+        print("\n" + "=" * 50)
+        print("❌ Installation did not finish. These steps failed:")
+        for step in failures:
+            print(f"  • {step}")
+        print("=" * 50)
+        print("See the messages above, fix the cause and run python install_gui.py again.")
+        return 1
+
     # Create desktop shortcut
     if sys.platform in ['linux', 'darwin']:
         try:
-            shortcut_choice = input("\nCreate desktop shortcut? (y/n): ").lower()
-            if shortcut_choice == 'y':
-                create_desktop_shortcut()
-        except (EOFError, KeyboardInterrupt):
+            shortcut_choice = ask("\nCreate desktop shortcut? (y/n): ")
+        except KeyboardInterrupt:
+            # Everything is installed by now, so only the shortcut is cancelled.
+            shortcut_choice = 'n'
             print("\nSkipping desktop shortcut creation.")
+        if shortcut_choice in ('y', 'yes'):
+            create_desktop_shortcut()
     
     # Final setup and guidance
     print("\n" + "=" * 50)
@@ -414,20 +373,13 @@ def main():
     
     # Add acceleration-specific guidance based on what was actually installed
     print("\n🎯 Acceleration Configuration:")
-    if choice == 'metal' and has_apple_silicon:
-        if metal_success:
-            print("\n🚀 Metal Acceleration Ready!")
-            print("  ✅ pywhispercpp installed successfully")
-            print("  🎯 In the GUI, select: 'small (Whisper.cpp - METAL ACCELERATION)'")
-            print("  ⚡ Expected performance: ~15x faster than CPU")
-            print("  🔄 Fallback options: MPS acceleration or CPU if needed")
-        else:
-            print("\n⚠️  Metal Acceleration Installation Failed")
-            print("  🔄 Available alternatives:")
-            print("    • MPS acceleration (GPU accelerated PyTorch)")
-            print("    • CPU processing (always works)")
-            print("  💡 Try running install_metal_acceleration.py separately")
-    elif choice == 'cuda' and has_nvidia:
+    if choice == 'metal':
+        print("\n🚀 Metal Acceleration Ready!")
+        print("  ✅ pywhispercpp installed successfully")
+        print("  🎯 In the GUI, select: 'small (Whisper.cpp - METAL ACCELERATION)'")
+        print("  ⚡ Expected performance: ~15x faster than CPU")
+        print("  🔄 Fallback options: MPS acceleration or CPU if needed")
+    elif choice == 'cuda':
         print("\n⚡ CUDA Acceleration Ready!")
         print("  ✅ CUDA PyTorch and faster-whisper installed")
         print("  🎯 In the GUI, select a CUDA device for GPU acceleration")
@@ -452,6 +404,15 @@ def main():
     print("\n" + "=" * 50)
     print("Ready to transcribe and translate streams! 🎤✨")
     print("=" * 50)
+    return 0
+
+def main() -> int:
+    try:
+        return install()
+    except KeyboardInterrupt:
+        print("\n\n❌ Installation cancelled. Run python install_gui.py again to finish it.")
+        return 130
+
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
