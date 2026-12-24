@@ -23,7 +23,7 @@ Stream Whisperer transcribes and translates livestream audio in real time. It ha
 - **gui/export_manager.py**: Multi-format export system (TXT, SRT, JSON, JSONL, CSV)
 - **gui/panels/**: Main window building blocks (connection bar, settings panel, transcript panel, collapsible sections)
 - **gui/style/**: Design tokens, the generated Qt stylesheet, and transcript HTML rendering
-- **install_gui.py**: Interactive installer; reinstalls PyTorch on every run
+- **install_gui.py**: Interactive installer; reinstalls PyTorch on every run, then the pinned requirements
 - **Audio Pipeline**: streamlink → ffmpeg → numpy audio processing → Whisper transcription → Qt signals → GUI display
 
 ### Core Modules
@@ -36,7 +36,7 @@ Stream Whisperer transcribes and translates livestream audio in real time. It ha
 - **core/streaming.py**: Experimental streaming captions (GUI only)
 - **core/retry_policy.py**: Offline retry policy shared by the CLI and GUI stream loops
 - **core/auto_save.py** keeps one transcript per run and retries unsaved entries.
-- **core/transcript_io.py** writes atomic UTF-8 snapshots and timed SRT files for both applications.
+- **core/transcript_io.py** writes atomic UTF-8 snapshots and timed SRT files for both applications. CSV files use `CSV_ENCODING` (UTF-8 with a byte order mark, for Excel); other formats have no mark.
 - **core/whisper_cpp.py** adapts pywhispercpp and whispercpp language and translation options.
 - **core/states.py**: Application state management and reconnection strategies
 - **core/utils.py**: Utility functions for device detection and platform optimization
@@ -61,8 +61,9 @@ Stream Whisperer transcribes and translates livestream audio in real time. It ha
 source .venv/bin/activate    # macOS/Linux
 .venv\Scripts\activate       # Windows
 
-# Interactive installer: picks a CUDA, Metal or CPU build, then reinstalls PyTorch and
-# upgrades faster-whisper every time, so don't run it just to check an environment
+# Interactive installer: picks a CUDA, Metal or CPU build, then reinstalls PyTorch and the
+# pinned requirements every time, so don't run it just to check an environment.
+# It exits non-zero if a step fails or is cancelled.
 python install_gui.py
 
 # OR manual setup:
@@ -199,6 +200,10 @@ python test_transcript_safety.py      # interrupted writes, logs, metadata and s
 python test_minimal_gui.py            # main window, stylesheet, panels, detachable window
 python test_search_filters.py         # transcript search and filters
 python test_whisper_cpp_integration.py  # whisper.cpp backend (Metal parts are skipped off macOS)
+python test_installer_and_csv.py      # installer failures (pip is faked), pins, CSV encoding, CI workflow
+
+# .github/workflows/tests.yml runs every test_*.py on Windows and Linux for pull requests
+# and pushes to testing and main. New test_*.py files are picked up automatically.
 
 # These print results without checking them; read the output
 python test_metal_language_detection.py

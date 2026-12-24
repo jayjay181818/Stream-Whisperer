@@ -52,6 +52,9 @@ class InstallerTests(unittest.TestCase):
                 code = install_gui.main()
             except SystemExit as exc:
                 code = exc.code
+            except KeyboardInterrupt:
+                # Left alone, this would end the whole test run.
+                raise AssertionError("Ctrl+C escaped from the installer") from None
         self.output = output.getvalue()
         self.pip = [line for line in self.commands if " -m pip " in line]
         return code or 0
