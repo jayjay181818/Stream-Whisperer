@@ -184,6 +184,23 @@ class TranscriptPanel(QWidget):
         self.scroll_indicator.setVisible(False)
         layout.addWidget(self.scroll_indicator)
 
+        # --- Question shown before Clear erases captions (not a dialog, so captions keep arriving) ---
+        self.clear_bar = QWidget()
+        self.clear_bar.setObjectName("clearBar")
+        self.clear_bar.setVisible(False)
+        question = QHBoxLayout(self.clear_bar)
+        question.setContentsMargins(12, 6, 6, 6)
+        question.setSpacing(6)
+        self.clear_question_label = QLabel()
+        self.clear_question_label.setWordWrap(True)
+        question.addWidget(self.clear_question_label, 1)
+        self.clear_cancel_btn = QPushButton("Keep Captions")
+        question.addWidget(self.clear_cancel_btn)
+        self.clear_confirm_btn = QPushButton("Clear Captions")
+        self.clear_confirm_btn.setProperty("danger", "true")
+        question.addWidget(self.clear_confirm_btn)
+        layout.addWidget(self.clear_bar)
+
         # --- Action row ---
         self.action_row_widget = QWidget()
         actions = QHBoxLayout(self.action_row_widget)

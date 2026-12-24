@@ -519,6 +519,7 @@ class MainWindow(QMainWindow):
         self.format_combo = tp.format_combo
         self.export_btn = tp.export_btn
         self.clear_btn = tp.clear_btn
+        self.clear_bar = tp.clear_bar
         self.detach_btn = tp.detach_btn
         self.minimal_mode_btn = tp.minimal_mode_btn
         self.always_on_top_btn = tp.always_on_top_btn
@@ -589,7 +590,9 @@ class MainWindow(QMainWindow):
         # Transcript display + actions
         self.transcript_display.verticalScrollBar().valueChanged.connect(self._on_scroll_changed)
         self.export_btn.clicked.connect(self.export_transcript)
-        self.clear_btn.clicked.connect(self.clear_transcript)
+        self.clear_btn.clicked.connect(self.request_clear)
+        self.transcript_panel.clear_cancel_btn.clicked.connect(self.clear_bar.hide)
+        self.transcript_panel.clear_confirm_btn.clicked.connect(self._discard_transcript)
         self.detach_btn.clicked.connect(self.toggle_detach_transcript)
         self.minimal_mode_btn.clicked.connect(self.toggle_minimal_mode)
         self.always_on_top_btn.clicked.connect(self.toggle_always_on_top)
@@ -764,7 +767,9 @@ class MainWindow(QMainWindow):
         """Handle escape key press"""
         if self.is_minimal_mode:
             self.exit_minimal_mode()
-        # In full mode, escape does nothing to avoid accidental closes
+        else:
+            self.clear_bar.hide()
+        # In full mode, escape never closes the window
 
     def export_transcript(self):
         """Export current transcript data"""
@@ -1518,10 +1523,25 @@ class MainWindow(QMainWindow):
             return self.export_transcript() and len(self.transcript_data) == count
         return choice == button.Discard
 
+    def request_clear(self):
+        """Ask in the window before erasing captions. A dialog would block a live session."""
+        if not self.transcript_data and not self.all_transcript_entries:
+            self._discard_transcript()
+            return
+        self.transcript_panel.clear_question_label.setText(
+            "Auto-save failed, so these captions are not in a file. Export them first, or clear them anyway?"
+            if self._save_warning else "Clear all captions? You can't undo this."
+        )
+        self.clear_bar.show()
+        self.transcript_panel.clear_cancel_btn.setFocus()
+
     def clear_transcript(self):
         """Clear transcript display"""
-        if not self._can_discard_transcript():
-            return
+        if self._can_discard_transcript():
+            self._discard_transcript()
+
+    def _discard_transcript(self):
+        self.clear_bar.hide()
         # Clear main transcript display
         self.transcript_display.clear()
         # Clear detached window if it exists
@@ -1979,6 +1999,7 @@ class MainWindow(QMainWindow):
         tp = self.transcript_panel
         tp.toolbar_widget.setVisible(visible)
         tp.action_row_widget.setVisible(visible)
+        tp.clear_bar.hide()
         # Collapsible rows: restore per their toggle state, never force-show
         tp.advanced_filters_widget.setVisible(visible and self.show_filters_btn.isChecked())
         tp.display_options_widget.setVisible(visible and self.show_display_btn.isChecked())

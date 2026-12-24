@@ -90,5 +90,37 @@ class AccessibilityTests(WindowTests):
                 self.assertGreaterEqual(contrast(text.group(1) if text else tokens.TEXT_ON_ACCENT, background), 4.5)
 
 
+class ClearTests(WindowTests):
+    def test_clear_asks_first_and_captions_keep_arriving(self):
+        window = self.window()
+        self.caption(window)
+        with patch.object(QMessageBox, "exec", side_effect=AssertionError("modal dialog")), \
+                patch.object(QMessageBox, "warning", side_effect=AssertionError("modal dialog")):
+            window.clear_btn.click()
+            self.assertEqual(len(window.transcript_data), 1, "Clear erased captions without asking")
+            self.assertTrue(window.clear_bar.isVisible())
+            self.assertIsNone(app.activeModalWidget())
+            self.caption(window, "Still arriving")
+            self.assertIn("Still arriving", window.transcript_display.toPlainText())
+
+            window.transcript_panel.clear_cancel_btn.click()
+            self.assertFalse(window.clear_bar.isVisible())
+            self.assertEqual(len(window.transcript_data), 2)
+
+            window._save_warning = "disk full"
+            window.clear_btn.click()
+            self.assertIn("Auto-save failed", window.transcript_panel.clear_question_label.text())
+            window.transcript_panel.clear_confirm_btn.click()
+        self.assertEqual(window.transcript_data, [])
+        self.assertEqual(window.all_transcript_entries, [])
+        self.assertEqual(window.transcript_display.toPlainText(), "")
+        self.assertFalse(window.clear_bar.isVisible())
+
+    def test_clear_without_captions_does_not_ask(self):
+        window = self.window()
+        window.clear_btn.click()
+        self.assertFalse(window.clear_bar.isVisible())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
