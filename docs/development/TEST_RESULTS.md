@@ -4,7 +4,7 @@
 
 | Check | Result |
 | --- | --- |
-| Test scripts | All 17 passed with ctranslate2 4.8.2 and streamlink 8.4.0, and again with 4.9.4 and 8.6.3. |
+| Test scripts | All 17 passed with ctranslate2 4.8.2 and streamlink 8.4.0, and again with 4.9.4 and 8.6.3. All 17 also passed from a clean install on Ubuntu 24.04 (CPU, PyTorch 2.16, PySide6 6.12.1). |
 | Live Twitch | One public channel on CUDA with the small model. Audio in 3.8 s, average delay 0.5 s, Force Reconnect back in 1.7 s, Stop in 0.5 s. |
 | Real sites | A Dailymotion video and a public HLS playlist were read as recordings, and a YouTube live stream as live. Streamlink refused two finished YouTube videos. |
 | Credential store | A throwaway secret was stored, read back and deleted in Windows Credential Manager. |
