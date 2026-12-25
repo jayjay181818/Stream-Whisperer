@@ -194,10 +194,16 @@ def ctranslate2_cuda_available() -> bool:
         return False
 
 
-def load_faster_whisper_model(identifier, device, compute_type=None, *, report=print):
-    """Exercise lazy CUDA kernels once, before letting a live session use the model."""
+def load_faster_whisper_model(identifier, device, compute_type=None, *, report=print, fetch=None):
+    """Exercise lazy CUDA kernels once, before letting a live session use the model.
+
+    fetch(identifier) can download the model first, where it can still be cancelled, and
+    returns what to load.
+    """
     from numpy import float32, zeros
 
+    if fetch is not None:
+        identifier = fetch(identifier)
     if sys.platform == "win32" and device in ("auto", "cuda"):
         # A native fault during cuInit can terminate Python before it raises an
         # exception. Test in a disposable process before touching CUDA in this one.

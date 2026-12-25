@@ -4,7 +4,7 @@ Modern PySide6 interface with real-time transcript display and controls.
 """
 
 from PySide6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTextEdit, QLineEdit, QPushButton, QLabel, QStatusBar,
     QProgressBar,
     QSplitter, QMessageBox, QSlider
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import QRect, Qt, QSettings, QPropertyAnimation, QEasingCurve, Signal, QObject, QThreadPool, QTimer, Slot
 from PySide6.QtGui import QShortcut, QKeySequence, QColor, QTextCharFormat, QTextCursor
 import datetime
+import os
 import re
 
 from gui.style import (
@@ -23,6 +24,8 @@ from gui.panels.frameless import DragBar, FramelessResizer, reachable_geometry
 from core.secret_store import SecretStore, SecretStoreError, SecretStoreUnavailable
 from core.stream_source import build_proxy_url, check_proxy_connection, direct_url_proxy_problem
 from core.whisper_options import model_note, model_problem
+
+LOAD_EXIT_LIMIT_MS = 120_000  # longest a closed window waits for a model that is still loading
 
 # For captions of unknown language. The first list holds words that other languages don't
 # use, the second English words that some do ("was", "is", "in", "on", "for", "a").
@@ -410,6 +413,7 @@ class MainWindow(QMainWindow):
         self.audio_worker = None
         self._stopping = False
         self._close_when_finished = False
+        self._leaving = False  # already saved and hidden, waiting for a model load to end
         self._session_task = None
         self._export_offset = 0.0
         self._session_error = None
@@ -1072,7 +1076,7 @@ class MainWindow(QMainWindow):
         self._stopping = False
         if self._close_when_finished:
             self._close_when_finished = False
-            if self._save_warning:
+            if self._save_warning and not self._leaving:
                 # Keep the unsaved captions available for a manual export.
                 if self.is_minimal_mode:
                     self.exit_minimal_mode()
@@ -1986,22 +1990,44 @@ class MainWindow(QMainWindow):
         """Keep this window and its worker alive until pending saves are complete."""
         if self.audio_worker is not None:
             event.ignore()
+            if self.audio_worker.loading_model and not self._leaving:
+                # A model under construction can't be interrupted safely. Save and leave the
+                # screen now, and exit when it finishes.
+                if not self._can_discard_transcript():
+                    return
+                self._save_before_closing()
+                self._leaving = True
+                self.hide()
+                if self._detached_window is not None:
+                    self._detached_window.hide()
+                # Nothing is left to save, so don't stay hidden forever behind a stuck driver.
+                QTimer.singleShot(LOAD_EXIT_LIMIT_MS, self, lambda: os._exit(0))
+                if self.audio_worker is None:  # the session ended while a question was open
+                    QTimer.singleShot(0, self, self.close)
+                    return
             self._close_when_finished = True
             self.stop_transcription()
             return
-        if not self._can_discard_transcript():
-            event.ignore()
-            return
+        if not self._leaving:
+            if not self._can_discard_transcript():
+                event.ignore()
+                return
+            self._save_before_closing()
+        self.is_transcript_detached = False
+        if self._detached_window is not None:
+            self._detached_window.close()
+        super().closeEvent(event)
+        if self._leaving and QApplication.quitOnLastWindowClosed():
+            # Qt doesn't count closing an already hidden window as closing the last one.
+            QApplication.exit(0)
+
+    def _save_before_closing(self):
         already_shown = self._secret_notice.toolTip()
         self.save_settings()
         self._save_secrets(retry=True)
         if self._secret_problems and self._secret_notice.toolTip() != already_shown:
             # The status bar is about to disappear, so this is the last chance to say it.
             QMessageBox.warning(self, "Not saved", self._secret_notice.toolTip())
-        self.is_transcript_detached = False
-        if self._detached_window is not None:
-            self._detached_window.close()
-        super().closeEvent(event)
 
     def on_proxy_enabled_changed(self, enabled):
         """Handle proxy enabled state change"""

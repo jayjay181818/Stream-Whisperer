@@ -52,6 +52,7 @@ from core.stream_source import (
 from core.audio_reader import PcmReader, SAMPLE_RATE
 from core.segmenter import PauseSegmenter
 from core.streaming import StreamingTranscriber, ends_sentence
+from core.model_download import DownloadCancelled, fetch_faster_whisper, fetch_openai_whisper
 from core.whisper_cpp import load_whisper_cpp, transcribe_whisper_cpp
 from core.whisper_options import decode_task, is_english_only, model_problem
 
@@ -126,6 +127,7 @@ class AudioWorker(QThread):
         self._stream_audio = None  # Streamlink reader feeding ffmpeg
         self._twitch_token_checked = False
         self._active_backend = (config.get("faster_whisper_args"), config.get("whisper_cpp_args"))
+        self.loading_model = False  # read by the window when it closes
         # Optional language lock: stop auto-detecting once one language is stable
         self._locked_language = None
         self._recent_languages = []
@@ -425,10 +427,16 @@ class AudioWorker(QThread):
             return False
 
         if not hasattr(self, 'model'):
+            self.loading_model = True
             try:
                 self._load_model(model_name, faster_whisper_args, whisper_cpp_args, use_vad)
+            except DownloadCancelled:
+                return False
             except (TimeoutError, ConnectionError) as exc:
+                self._debug(f"Model download failed: {exc}")
                 raise PermanentStreamError("Model download failed. Check the network and model location.") from exc
+            finally:
+                self.loading_model = False
 
         if self.should_stop or self._reconnect_requested:
             return False
@@ -444,6 +452,32 @@ class AudioWorker(QThread):
 
         self.stream_status_changed.emit("Waiting for audio...")
         return True
+
+    def _download_progress(self, model_name):
+        """Callback that shows a download as a percentage and in MB."""
+        shown = None
+
+        def report(done, total):
+            nonlocal shown
+            percent = min(100, done * 100 // total) if total else 0
+            if (percent, done // 10**6) == shown:
+                return
+            shown = (percent, done // 10**6)
+            self.model_loading_progress.emit(percent)
+            self.stream_status_changed.emit(
+                f"Downloading model {model_name}: {done / 1e6:,.0f} of {total / 1e6:,.0f} MB ({percent}%)")
+        return report
+
+    def _downloaded(self):
+        if self.should_stop:
+            raise DownloadCancelled()
+        self.stream_status_changed.emit("Loading model...")
+
+    def _fetch_faster_whisper(self, identifier):
+        name = self.config.get("model") or identifier
+        path = fetch_faster_whisper(identifier, lambda: self.should_stop, self._download_progress(name))
+        self._downloaded()
+        return path
 
     def _load_model(self, model_name, faster_whisper_args, whisper_cpp_args, use_vad):
         """Load once for this session, independently of the stream connection."""
@@ -467,7 +501,7 @@ class AudioWorker(QThread):
             try:
                 self.model, self.current_device = load_faster_whisper_model(
                     identifier, self.config.get("device", "auto"), faster_whisper_args.get("compute_type"),
-                    report=self._report_backend,
+                    report=self._report_backend, fetch=self._fetch_faster_whisper,
                 )
                 self.device_changed.emit(self.current_device)
                 self.stream_status_changed.emit(f"Loaded Faster-Whisper on {self.current_device}")
@@ -515,6 +549,8 @@ class AudioWorker(QThread):
             else:
                 device = device_setting
             self.whisper_model_name = model_name
+            fetch_openai_whisper(model_name, whisper, lambda: self.should_stop, self._download_progress(model_name))
+            self._downloaded()
             try:
                 self.model = whisper.load_model(model_name, device=device)
                 self.current_device = device
@@ -542,7 +578,7 @@ class AudioWorker(QThread):
             self.model_loading_progress.emit(60)
 
         # Initialize VAD
-        if use_vad:
+        if use_vad and not self.should_stop:
             self.vad = VAD()
             if self.vad.warning:
                 self._vad_warning = self.vad.warning

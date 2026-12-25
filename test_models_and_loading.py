@@ -1,11 +1,21 @@
 """Models, languages and model downloads. No GPU, network, real models or user settings."""
 
+import hashlib
 import io
+import json
+import os
+import re
+import subprocess
 import sys
+import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from unittest.mock import patch
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from gui_test_support import temporary_settings
 
@@ -14,6 +24,8 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 import translator
+from core import model_download
+from core.retry_policy import PermanentStreamError
 from core.whisper_options import LANGUAGES, WHISPER_MODELS, model_problem, resolve_language
 from gui.audio_worker import AudioWorker
 from gui.main_window import MainWindow
@@ -160,6 +172,241 @@ class Languages(WindowCase):
         self.assertEqual(resolve_language("Haitian Creole (ht)"), "ht")
         self.assertIn("Cantonese", model_problem("small", "transcribe", "yue"))
         self.assertIsNone(model_problem("large-v3", "translate", "yue"))
+
+
+def digest(data):
+    """Compared instead of the data, so a failure stays readable."""
+    return hashlib.sha256(data).hexdigest()
+
+
+class FakeHub(BaseHTTPRequestHandler):
+    """Enough of huggingface.co for one repo. The weights pause halfway until `gate` is set."""
+    protocol_version = "HTTP/1.1"
+    COMMIT = "a" * 40
+    FILES = {"config.json": b"{}", "tokenizer.json": b"{}", "vocabulary.txt": b"words",
+             "model.bin": os.urandom(44 << 20), "README.md": b"not needed"}
+    SIZES = {name: len(body) for name, body in FILES.items()}
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        name = path.rsplit("/", 1)[-1]
+        if path.startswith("/api/models/"):
+            body, kind = json.dumps({
+                "id": "Systran/faster-whisper-tiny", "sha": self.COMMIT, "private": False, "disabled": False,
+                "gated": False, "downloads": 0, "likes": 0, "tags": [],
+                "siblings": [{"rfilename": n, "size": size, "blobId": "0"} for n, size in self.SIZES.items()],
+            }).encode(), "application/json"
+        elif name in self.FILES:
+            body, kind = self.FILES[name], "application/octet-stream"
+        else:
+            self.send_error(404)
+            return
+        asked = self.headers.get("Range")
+        start = int(re.match(r"bytes=(\d+)-", asked)[1]) if asked else 0
+        if self.command == "GET":
+            self.server.requests.append((name, start))
+        self.send_response(206 if start else 200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body) - start))
+        if start:
+            self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{len(body)}")
+        self.send_header("X-Repo-Commit", self.COMMIT)
+        self.send_header("ETag", '"%s"' % hashlib.sha256(name.encode()).hexdigest())
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        half = max(start, len(body) // 2) if name == "model.bin" else len(body)
+        try:
+            self.wfile.write(body[start:half])
+            self.wfile.flush()
+            if half < len(body) and self.server.gate.wait(20):
+                self.wfile.write(body[half:])
+        except OSError:
+            pass  # the client was cancelled
+
+    def log_message(self, *args):
+        pass
+
+
+class HubServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass  # cancelled clients drop their connections
+
+
+class Downloads(WindowCase):
+    def setUp(self):
+        self.hub = HubServer(("127.0.0.1", 0), FakeHub)
+        self.hub.requests, self.hub.gate = [], threading.Event()
+        threading.Thread(target=self.hub.serve_forever, daemon=True).start()
+        self.addCleanup(self.hub.server_close)
+        self.addCleanup(self.hub.shutdown)
+        self.addCleanup(self.hub.gate.set)
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        self.cache = folder.name
+        self.url = f"http://127.0.0.1:{self.hub.server_port}"
+        self.built = []
+
+        def build(identifier, **options):
+            self.built.append(digest(Path(identifier, "model.bin").read_bytes()))
+            return Mock()
+
+        for patcher in (
+            patch.dict(os.environ, HF_ENDPOINT=self.url, HF_HUB_CACHE=self.cache, XDG_CACHE_HOME=self.cache),
+            patch("huggingface_hub.constants.HF_HUB_CACHE", self.cache),
+            patch("gui.audio_worker.shutil.which", return_value="ffmpeg"),
+            patch("core.utils.import_faster_whisper", return_value=SimpleNamespace(WhisperModel=build)),
+            patch.object(AudioWorker, "open_stream_with_proxy", side_effect=PermanentStreamError("test over")),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def start(self):
+        window = self.window(url="sample.wav")
+        self.select_model(window, "tiny")
+        window.device_combo.addItem("cpu")
+        window.device_combo.setCurrentText("cpu")
+        window.direct_url_check.setChecked(True)
+        window.vad_check.setChecked(False)
+        window.show()
+        window.start_transcription()
+        self.addCleanup(lambda: window.audio_worker and window.audio_worker.wait(5000))
+        return window
+
+    def start_and_wait_halfway(self):
+        window = self.start()
+        halfway = spin_until(lambda: 40 <= window.progress_bar.value() <= 55
+                             and "of 46 MB" in window.status_label.text(), 25)
+        self.assertTrue(halfway, window.status_label.text())
+        self.assertIn("Downloading model tiny: 21 of 46 MB", window.status_label.text())
+        return window
+
+    def test_stop_cancels_and_the_next_start_resumes(self):
+        window = self.start_and_wait_halfway()
+        begun = time.monotonic()
+        window.stop_btn.click()
+        self.assertTrue(spin_until(lambda: window.audio_worker is None))
+        self.assertLess(time.monotonic() - begun, 3)
+        self.assertEqual(window.status_label.text(), "Stopped")
+        self.assertEqual(self.built, [])
+        self.assertIsNone(model_download._cached_snapshot("Systran/faster-whisper-tiny", self.cache))
+
+        self.hub.gate.set()
+        window.start_transcription()
+        self.assertTrue(spin_until(lambda: window.audio_worker is None, 15))
+        self.assertEqual(self.built, [digest(FakeHub.FILES["model.bin"])], window.debug_log_view.toPlainText())
+        self.assertGreater(max(start for name, start in self.hub.requests if name == "model.bin"), 0)
+
+        self.hub.requests.clear()  # a complete model needs no network
+        window.start_transcription()
+        self.assertTrue(spin_until(lambda: window.audio_worker is None))
+        self.assertEqual((len(self.built), self.hub.requests), (2, []))
+
+    def test_closing_cancels_the_download(self):
+        window = self.start_and_wait_halfway()
+        worker = window.audio_worker
+        window.close()
+        self.assertFalse(window.isVisible())
+        self.assertTrue(spin_until(worker.isFinished, 3))
+        self.assertEqual(self.built, [])
+
+    def test_failed_download_is_reported(self):
+        with patch.dict(os.environ, HF_ENDPOINT="http://127.0.0.1:9"):
+            window = self.start()
+            self.assertTrue(spin_until(lambda: window.audio_worker is None, 25))
+        self.assertIn("Model download failed", window.status_label.text())
+        self.assertEqual(self.built, [])
+
+    def test_full_disk_is_explained_before_downloading(self):
+        # The child process looks at the real disk, so ask for more than any disk holds.
+        with patch.dict(FakeHub.SIZES, {"model.bin": 10**18}):
+            window = self.start()
+            self.assertTrue(spin_until(lambda: window.audio_worker is None, 25))
+        self.assertIn("Not enough disk space", window.status_label.text())
+        self.assertNotIn("model.bin", [name for name, _ in self.hub.requests])
+
+    def test_command_line_shows_progress(self):
+        self.hub.gate.set()
+        shown = io.StringIO()
+        with redirect_stderr(shown):
+            translator.setup_models("tiny", {"model_id": "tiny", "device": "cpu"}, use_vad=False)
+        self.assertIn("Downloading model tiny: ", shown.getvalue())
+        self.assertEqual(self.built, [digest(FakeHub.FILES["model.bin"])])
+
+    def test_openai_checkpoint_resumes_and_is_checked(self):
+        self.hub.gate.set()
+        data = FakeHub.FILES["model.bin"]
+        folder = Path(self.cache, "whisper")
+
+        def fetch(digest):
+            whisper = SimpleNamespace(_MODELS={"tiny": f"{self.url}/{digest}/model.bin"})
+            model_download.fetch_openai_whisper("tiny", whisper, lambda: False, lambda *_: None)
+
+        with self.assertRaisesRegex(ConnectionError, "damaged"):
+            fetch("0" * 64)
+        self.assertEqual(list(folder.iterdir()), [])
+        Path(folder, "model.bin.part").write_bytes(data[:1000])
+        fetch(hashlib.sha256(data).hexdigest())
+        self.assertIn(("model.bin", 1000), self.hub.requests)
+        self.assertEqual(digest(Path(folder, "model.bin").read_bytes()), digest(data))
+
+
+CLOSE_DURING_LOAD = """
+import time
+from unittest.mock import Mock, patch
+from gui_test_support import temporary_settings
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
+from gui.audio_worker import AudioWorker
+from gui.main_window import MainWindow
+
+app = QApplication([])
+events = []
+def slow_load(*args, **kwargs):
+    events.append("loading")
+    time.sleep(1.5)
+    events.append("loaded")
+    return Mock(), "cpu"
+
+def close():
+    if "loading" not in events:
+        QTimer.singleShot(20, close)
+        return
+    begun = time.monotonic()
+    window.close()
+    assert not window.isVisible() and time.monotonic() - begun < 0.5
+    assert settings.value("url") == "sample.wav"  # a new window opened now finds the settings
+    events.append("hidden")
+
+with patch("gui.audio_worker.load_faster_whisper_model", slow_load), \\
+        patch("gui.audio_worker.shutil.which", return_value="ffmpeg"), \\
+        patch.object(AudioWorker, "open_stream_with_proxy") as opened:
+    settings = temporary_settings()
+    window = MainWindow(settings=settings)
+    window.url_input.setText("sample.wav")
+    window.direct_url_check.setChecked(True)
+    window.model_combo.addItem("tiny (Faster-Whisper)")
+    window.model_combo.setCurrentText("tiny (Faster-Whisper)")
+    window.show()
+    window.start_transcription()
+    close()
+    code = app.exec()
+assert events == ["loading", "hidden", "loaded"], events
+opened.assert_not_called()
+print("clean exit", code)
+"""
+
+
+class ClosingDuringLoad(unittest.TestCase):
+    def test_window_leaves_at_once_and_the_process_exits(self):
+        result = subprocess.run([sys.executable, "-c", CLOSE_DURING_LOAD], capture_output=True, text=True,
+                                timeout=15, cwd=Path(__file__).parent)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "clean exit 0"), result.stderr)
 
 
 if __name__ == "__main__":

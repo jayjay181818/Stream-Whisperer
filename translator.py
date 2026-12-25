@@ -30,6 +30,7 @@ from core.utils import (
     load_faster_whisper_model,
     torch_cuda_available,
 )
+from core.model_download import fetch_faster_whisper
 from core.logging_config import close_session_logging, setup_logging, get_logger, TranscriptLogger
 from core.auto_save import create_auto_save_manager
 from core.config import AutoSaveConfig
@@ -127,6 +128,22 @@ def open_stream(stream, direct_url, preferred_quality, low_latency=True):
     return audio.process, audio
 
 
+def show_download_progress(name):
+    """Report a download on stderr: one updating line in a terminal, every 10% elsewhere."""
+    live, shown = sys.stderr.isatty(), None
+
+    def report(done, total):
+        nonlocal shown
+        percent = min(100, done * 100 // total) if total else 0
+        step = percent if live else percent // 10
+        if step == shown:
+            return
+        shown = step
+        text = f"Downloading model {name}: {done / 1e6:,.0f} of {total / 1e6:,.0f} MB ({percent}%)"
+        print(f"\r{text}" if live else text, end="" if live and percent < 100 else "\n", file=sys.stderr, flush=True)
+    return report
+
+
 def setup_models(model_name, faster_whisper_args=None, use_vad=True):
     """
     Set up Whisper model and VAD detector.
@@ -152,6 +169,7 @@ def setup_models(model_name, faster_whisper_args=None, use_vad=True):
         model_obj, device = load_faster_whisper_model(
             identifier, faster_whisper_args.get("device", "auto"), faster_whisper_args.get("compute_type"),
             report=logger.warning,
+            fetch=lambda name: fetch_faster_whisper(name, lambda: False, show_download_progress(name)),
         )
         logger.info("Loaded faster-whisper model '%s' on device: %s", identifier, device)
     else:
