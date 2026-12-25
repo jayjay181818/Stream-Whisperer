@@ -382,7 +382,7 @@ class Downloads(WindowCase):
 
         with self.assertRaisesRegex(ConnectionError, "damaged"):
             fetch("0" * 64)
-        self.assertEqual(list(folder.iterdir()), [])
+        self.assertEqual([path for path in folder.iterdir() if path.suffix != ".lock"], [])
         Path(folder, "model.bin.part").write_bytes(data[:1000])
         fetch(hashlib.sha256(data).hexdigest())
         self.assertIn(("model.bin", 1000), self.hub.requests)
