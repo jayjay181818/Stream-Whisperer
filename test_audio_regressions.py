@@ -11,6 +11,7 @@ from urllib.parse import unquote, urlsplit
 import numpy as np
 
 import translator
+from core.captions import RingBuffer
 from core.audio_reader import AudioChunk, SAMPLE_RATE
 from core.retry_policy import OfflineRetryPolicy, StreamUnavailableError
 from core.stream_source import build_proxy_url, is_twitch_url, streamlink_url
@@ -309,7 +310,7 @@ class AudioTests(unittest.TestCase):
         worker.model.transcribe.assert_called_once()
 
     def test_repetition_follows_ring_order(self):
-        buffer = translator.RingBuffer(3)
+        buffer = RingBuffer(3)
         for value in ["old", "a", "b", "b"]:
             buffer.append(value)
         self.assertTrue(buffer.has_repetition())

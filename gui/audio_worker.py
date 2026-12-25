@@ -13,7 +13,6 @@ import urllib.error
 import shutil
 from PySide6.QtCore import QThread, Signal
 import subprocess
-import numpy as np
 
 # Import existing modules from parent directory
 import os
@@ -25,7 +24,6 @@ if parent_dir not in sys.path:
 from core.utils import (
     add_torch_lib_to_dll_search_path,
     add_windows_cuda_search_paths,
-    confidence_from_logprobs,
     faster_whisper_decode_options,
     load_faster_whisper_model,
     torch_cuda_available,
@@ -34,6 +32,10 @@ from core.states import ConnectionState, ProcessingState
 from core.auto_save import create_auto_save_manager
 from core.config import AutoSaveConfig
 from core.logging_config import SessionLog
+from core.captions import (
+    MAX_CHUNK_SECONDS, MAX_LAG_SECONDS, MAX_MERGED_INTERVALS, LanguageLock, decode_faster_whisper,
+    decoded_from_whisper, skipped_audio_message, transcribe_chunks,
+)
 from core.performance_monitor import PerformanceMonitor
 from core.process_manager import ProcessManager
 from core.repetition import drop_false_repeats
@@ -50,17 +52,12 @@ from core.stream_source import (
     streamlink_url,
 )
 from core.audio_reader import PcmReader, SAMPLE_RATE
-from core.segmenter import PauseSegmenter
 from core.streaming import StreamingTranscriber, ends_sentence
 from core.model_download import DownloadCancelled, fetch_faster_whisper, fetch_openai_whisper
 from core.whisper_cpp import load_whisper_cpp, transcribe_whisper_cpp
 from core.whisper_options import decode_task, is_english_only, model_problem
 
 # Catch-up policy when the model can't keep up with the stream
-MAX_MERGED_INTERVALS = 3   # process up to this many intervals in one model call when behind
-MAX_CHUNK_SECONDS = 30     # Whisper's context window
-MAX_LAG_SECONDS = 30       # beyond this backlog, skip old audio and resume at live
-LANGUAGE_LOCK_CHUNKS = 3   # consecutive agreeing detections before the language is locked
 STREAM_STEP_SECONDS = 0.5      # streaming mode: new audio per model pass
 STREAM_MAX_LINE_SECONDS = 3.0  # streaming mode: show confirmed words at least this often
 STREAM_PAUSE_SECONDS = 1.0     # streaming mode: silence this long ends an utterance
@@ -87,8 +84,6 @@ def _popen_hidden(args, **kwargs):
         kwargs['creationflags'] = kwargs.get('creationflags', 0) | flags
     return subprocess.Popen(args, **kwargs)
 
-
-from translator import RingBuffer
 from vad import VAD
 
 
@@ -128,9 +123,8 @@ class AudioWorker(QThread):
         self._twitch_token_checked = False
         self._active_backend = (config.get("faster_whisper_args"), config.get("whisper_cpp_args"))
         self.loading_model = False  # read by the window when it closes
-        # Optional language lock: stop auto-detecting once one language is stable
-        self._locked_language = None
-        self._recent_languages = []
+        self.language_lock = LanguageLock(config.get("lock_language"), self.stream_status_changed.emit)
+        self.vad = None
         self.process_manager = ProcessManager(timeout=5)  # 5 second timeout for cleanup
         self._reader = None
         self._recording = False
@@ -140,8 +134,6 @@ class AudioWorker(QThread):
         self._vad_warning = None  # shown once, on the first connection
 
         # Audio processing state
-        self._rolling_audio = None
-        self._rolling_max_samples = 0
         self.current_device = None
         self.whisper_model_name = None
         
@@ -395,11 +387,6 @@ class AudioWorker(QThread):
         if 'task' in self.config:
             self.processing_config['decode_options']['task'] = decode_task(model_name, task, language)
 
-        # Prepare rolling buffer parameters (history + current interval)
-        self._rolling_audio = np.zeros(0, dtype=np.float32)
-        # include current interval + history seconds
-        self._rolling_max_samples = int((interval + max(0, history_buffer_size)) * 16000)
-
         if not direct_url:
             url = streamlink_url(url)
 
@@ -598,14 +585,14 @@ class AudioWorker(QThread):
         self._active_backend = (None, options)
         self.processing_config["whisper_cpp_args"] = options
 
-    def _transcribe_whisper(self, audio, language, decode_options, previous_text):
+    def _transcribe_whisper(self, audio, language, decode_options, prefix):
         """Handle standard Whisper and its macOS runtime fallbacks."""
         translate = decode_options.get("task") == "translate"
         if self.processing_config.get("whisper_cpp_args"):
             return transcribe_whisper_cpp(self.model, audio, language, translate)
 
         options = dict(decode_options, language=language, without_timestamps=True,
-                       prefix="".join(previous_text.get_all()))
+                       prefix=prefix)
         try:
             return self.model.transcribe(audio, **options)
         except Exception as exc:
@@ -660,7 +647,7 @@ class AudioWorker(QThread):
         """
         streamer = StreamingTranscriber(
             self.model,
-            language=language or self._locked_language,
+            language=language or self.language_lock.language,
             task=decode_options.get('task', 'transcribe'),
             beam_size=decode_options.get('beam_size') or 1,
         )
@@ -680,9 +667,9 @@ class AudioWorker(QThread):
             if not text:
                 return
             detected = language or streamer.detected_language
-            if self.config.get('lock_language') and not language and not self._locked_language:
-                self._update_language_lock(detected, text)
-                streamer.language = self._locked_language
+            if not language and not self.language_lock.language:
+                self.language_lock.update(detected, text)
+                streamer.language = self.language_lock.language
             self._publish_caption(text, detected, streamer.last_confidence, start, end)
 
         consecutive_errors = 0
@@ -703,15 +690,13 @@ class AudioWorker(QThread):
                     emit_line()
                     speech_since_flush = False
                     streamer.skip_audio(chunk.dropped / SAMPLE_RATE)
-                    self.stream_status_changed.emit(
-                        f"Falling behind: skipped {chunk.dropped / SAMPLE_RATE:.0f}s of audio to catch up to live"
-                    )
+                    self.stream_status_changed.emit(skipped_audio_message(chunk))
 
                 self.performance_monitor.start_processing()
                 streamer.insert_audio(chunk.audio)
                 # A merged chunk can contain speech before a silent final second.
                 window = max(STREAM_PAUSE_SECONDS, len(chunk.audio) / SAMPLE_RATE)
-                if use_vad and hasattr(self, 'vad') and self.vad.no_speech(streamer.tail(window)):
+                if use_vad and self.vad is not None and self.vad.no_speech(streamer.tail(window)):
                     # A pause ends the utterance: one last pass picks up the final words, then
                     # show everything pending. Pure silence is never transcribed.
                     if speech_since_flush:
@@ -741,20 +726,6 @@ class AudioWorker(QThread):
         # A stop or forced reconnect may arrive during inference, between reads.
         line.extend(streamer.flush())
         emit_line()
-
-    def _update_language_lock(self, detected_language, text):
-        """
-        Lock the language once LANGUAGE_LOCK_CHUNKS consecutive speech chunks agree.
-        Detection runs an extra encoder pass per chunk, roughly doubling CPU time.
-        """
-        if not detected_language or not text.strip():
-            return
-        self._recent_languages = (self._recent_languages + [detected_language])[-LANGUAGE_LOCK_CHUNKS:]
-        if len(self._recent_languages) == LANGUAGE_LOCK_CHUNKS and len(set(self._recent_languages)) == 1:
-            self._locked_language = detected_language
-            self.stream_status_changed.emit(
-                f"Language locked to '{detected_language}' (auto-detection off for this session)"
-            )
 
     def _validate_twitch_token(self, token: str) -> bool:
         """Attempt to validate a Twitch OAuth token and emit status."""
@@ -813,195 +784,42 @@ class AudioWorker(QThread):
             self.stream_status_changed.emit(
                 "Streaming captions need a Faster-Whisper model; using chunk mode")
 
-        # Set target interval for performance monitor
-        self.performance_monitor.target_interval = interval
-        
-        audio_buffer = RingBuffer((history_buffer_size // interval) + 1)
-        previous_text = RingBuffer(history_buffer_size // interval)
+        def decode(audio, language, prefix):
+            if faster_whisper_args:
+                return decode_faster_whisper(self.model, audio, language, decode_options)
+            return decoded_from_whisper(
+                self._transcribe_whisper(audio, language, decode_options, prefix), language)
 
-        consecutive_errors = 0
-        max_consecutive_errors = 5
+        def on_chunk(chunk):
+            self._media_seconds = self._connection_offset + chunk.end / SAMPLE_RATE
 
-        # Drain ffmpeg on a background thread so the stream keeps flowing while the model
-        # runs. When behind, merge up to MAX_MERGED_INTERVALS intervals per model call;
-        # beyond MAX_LAG_SECONDS of backlog, skip ahead to live.
-        interval_samples = interval * SAMPLE_RATE
-        merged = self.config.get('max_merged_intervals', MAX_MERGED_INTERVALS)
-        max_samples = int(max(interval, min(interval * merged, MAX_CHUNK_SECONDS)) * SAMPLE_RATE)
-        max_backlog_samples = self.config.get('max_lag_seconds', MAX_LAG_SECONDS) * SAMPLE_RATE
-        segmenter = PauseSegmenter(interval) if self.config.get('cut_at_pauses', True) else None
-
-        def record_chunk(chunk):
-            nonlocal consecutive_errors
-            self.performance_monitor.end_processing(
-                len(chunk.audio) / SAMPLE_RATE, chunk.ready_time,
-                chunk.backlog / SAMPLE_RATE, chunk.end / SAMPLE_RATE)
-            self.performance_metrics.emit(self.performance_monitor.get_metrics_summary())
-            consecutive_errors = 0
-
-        # Main processing loop
-        while not self._stop_reading():
-            try:
-                chunk = reader.read_chunk(interval_samples, max_samples, max_backlog_samples,
-                                          should_stop=self._stop_reading, segmenter=segmenter)
-                if chunk is None:
-                    if not self.should_stop and not self._reconnect_requested:
-                        self.stream_status_changed.emit("Stream ended")
-                    return
-                self._media_seconds = self._connection_offset + chunk.end / SAMPLE_RATE
-                if chunk.dropped:
-                    self.stream_status_changed.emit(
-                        f"Falling behind: skipped {chunk.dropped / SAMPLE_RATE:.0f}s of audio to catch up to live"
-                    )
-                audio = chunk.audio
-
-                # Mark start of processing for performance monitoring
-                self.performance_monitor.start_processing()
-
-                # Check for speech using VAD
-                if use_vad and hasattr(self, 'vad') and self.vad.no_speech(audio):
-                    record_chunk(chunk)
-                    continue
-                    
-                audio_buffer.append(audio)
-                # Update rolling buffer for Whisper path (reduces repeated concatenations)
+        captions = transcribe_chunks(
+            reader, decode, interval=interval, monitor=self.performance_monitor,
+            # faster-whisper gets only the current chunk
+            history_seconds=0 if faster_whisper_args else history_buffer_size,
+            language=language, lock=self.language_lock, vad=self.vad if use_vad else None,
+            recording=self._recording, cut_at_pauses=self.config.get('cut_at_pauses', True),
+            merged_intervals=self.config.get('max_merged_intervals', MAX_MERGED_INTERVALS),
+            max_lag_seconds=self.config.get('max_lag_seconds', MAX_LAG_SECONDS),
+            should_stop=self._stop_reading, report=self.stream_status_changed.emit, on_chunk=on_chunk,
+            on_processed=lambda: self.performance_metrics.emit(self.performance_monitor.get_metrics_summary()),
+        )
+        for caption in captions:
+            if not caption.text.strip():
+                continue
+            original_text = translated_text = ""
+            if (self.enable_dual_processing and decode_options.get('task') == 'translate'
+                    and caption.language not in ("", "en")):
+                translated_text = caption.text
                 try:
-                    if self._rolling_audio.size == 0:
-                        self._rolling_audio = audio
-                    else:
-                        self._rolling_audio = np.concatenate((self._rolling_audio, audio))
-                    # Chunks can be longer than the interval; never trim the current one
-                    keep = max(self._rolling_max_samples, audio.size)
-                    if self._rolling_audio.size > keep:
-                        self._rolling_audio = self._rolling_audio[-keep:]
-                except Exception:
-                    # Fallback: reset rolling buffer on any failure
-                    self._rolling_audio = audio
-
-                # Process audio through model
-                # Use rolling window (history + current interval) for all paths
-                input_audio = self._rolling_audio if history_buffer_size > 0 else audio
-                confidence = -1.0  # whisper.cpp paths don't report token probabilities
-                clear_buffers = False  # set when Whisper reports an unreliable segment
-                
-                if faster_whisper_args:
-                    segments, info = self.model.transcribe(
-                        input_audio, language=language or self._locked_language, **decode_options
-                    )
-                    
-                    decoded_language = language or info.language
-                    segments = list(segments)
-                    decoded_text = "".join(segment.text for segment in drop_false_repeats(segments))
-                    confidence = confidence_from_logprobs([
-                        (segment.end - segment.start, segment.avg_logprob) for segment in segments
-                    ])
-                            
-                    new_prefix = decoded_text
-                    
-                else:
-                    result = self._transcribe_whisper(
-                        input_audio, language or self._locked_language, decode_options, previous_text,
-                    )
-                    decoded_language = language or result.get("language", "")
-                    decoded_text = result.get("text", "")
-                    confidence = confidence_from_logprobs([
-                        (seg["end"] - seg["start"], seg["avg_logprob"])
-                        for seg in result.get("segments", []) if "avg_logprob" in seg
-                    ])
-                    new_prefix = decoded_text if self.processing_config.get("whisper_cpp_args") else ""
-                    for segment in result.get("segments", []):
-                        if segment["temperature"] < 0.5 and segment["no_speech_prob"] < 0.6:
-                            new_prefix += segment["text"]
-                        else:
-                            clear_buffers = True
-
-                previous_text.append(new_prefix)
-
-                # Unreliable segments or repetition: drop the context so prompting on it
-                # doesn't cause loops (same as the CLI)
-                if clear_buffers or previous_text.has_repetition():
-                    audio_buffer.clear()
-                    previous_text.clear()
-                    self._rolling_audio = np.zeros(0, dtype=np.float32)
-                    
-                # Perform dual processing if needed and enabled
-                original_text = ""
-                translated_text = ""
-                
-                # Check if we need dual processing (translate mode + non-English detected + dual processing enabled)
-                current_task = decode_options.get('task', 'transcribe')
-                
-                decoded_language = language or decoded_language
-                # Ensure decoded_language is a string (handle tuple returns from some APIs)
-                if isinstance(decoded_language, (tuple, list)):
-                    decoded_language = str(decoded_language[0]) if decoded_language and decoded_language[0] else ""
-                elif decoded_language is not None:
-                    decoded_language = str(decoded_language)
-                else:
-                    decoded_language = ""
-                
-                # Apply comprehensive language normalization for GUI consistency
-                original_lang = decoded_language  # For debugging
-                self._debug(f"Final normalization input: '{decoded_language}' (device: {self.current_device})")
-                if decoded_language:
-                    # Remove any extra formatting or brackets first
-                    decoded_language = decoded_language.strip('()[]')
-                    # Handle common English language codes and variants
-                    if decoded_language.lower() in ['english', 'en', 'en-us', 'en-gb', 'en-au', 'en-ca']:
-                        decoded_language = 'en'
-                    else:
-                        # Handle other common formatting issues
-                        decoded_language = decoded_language.lower().strip()
-                
-                if self.config.get('lock_language') and not language and not self._locked_language:
-                    self._update_language_lock(decoded_language, decoded_text)
-
-                # Debug logging to track language detection
-                if original_lang != decoded_language:
-                    self._debug(f"Language normalized: '{original_lang}' -> '{decoded_language}'")
-                else:
-                    self._debug(f"No normalization needed: '{decoded_language}'")
-                
-                needs_dual_processing = (
-                    self.enable_dual_processing and 
-                    current_task == 'translate' and 
-                    decoded_language and 
-                    decoded_language.lower() != 'en'
-                )
-                
-                self._debug(f"Dual processing check - enabled: {self.enable_dual_processing}, task: {current_task}, language: '{decoded_language}', needs_dual: {needs_dual_processing}")
-                
-                if needs_dual_processing:
-                    # We already have the translated text in decoded_text
-                    translated_text = decoded_text
-                    
-                    # Now get the original text by transcribing (not translating)
-                    try:
-                        original_text = self._get_original_text(input_audio, decoded_language, faster_whisper_args, decode_options)
-                    except (ValueError, MemoryError) as e:
-                        self.debug_log.emit(f"Dual processing failed due to audio/memory error, using single result: {e}")
-                        original_text = ""
-                    except Exception as e:
-                        self.debug_log.emit(f"Dual processing failed due to unexpected error, using single result: {e}")
-                        original_text = ""
-                
-                self._debug(f"Emitting transcript event, language: '{decoded_language}', device: {self.current_device}")
-                self._publish_caption(decoded_text, decoded_language, confidence,
-                                      chunk.start / SAMPLE_RATE, chunk.end / SAMPLE_RATE,
-                                      original_text, translated_text)
-                record_chunk(chunk)
-
-            except (ConnectionError, TimeoutError):
-                raise
-            except Exception as exc:
-                if self._recording:
-                    raise RuntimeError(f"Recording transcription interrupted: {exc}") from exc
-                consecutive_errors += 1
-                if consecutive_errors >= max_consecutive_errors:
-                    raise RuntimeError(f"Transcription failed {max_consecutive_errors} times in a row: {exc}") from exc
-                self.stream_status_changed.emit(
-                    f"Processing error ({consecutive_errors}/{max_consecutive_errors}): {exc}"
-                )
+                    original_text = self._get_original_text(
+                        caption.audio, caption.language, faster_whisper_args, decode_options)
+                except Exception as e:
+                    self._debug(f"Could not get the original language, showing the translation only: {e}")
+            self._publish_caption(caption.text, caption.language, caption.confidence, caption.start, caption.end,
+                                  original_text, translated_text)
+        if not self._stop_reading():
+            self.stream_status_changed.emit("Stream ended")
 
     def _should_attempt_reconnection(self):
         """Determine if we should attempt reconnection"""

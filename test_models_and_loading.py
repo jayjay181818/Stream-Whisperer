@@ -280,10 +280,9 @@ class Downloads(WindowCase):
 
     def start_and_wait_halfway(self):
         window = self.start()
-        halfway = spin_until(lambda: 40 <= window.progress_bar.value() <= 55
-                             and "of 46 MB" in window.status_label.text(), 25)
-        self.assertTrue(halfway, window.status_label.text())
-        self.assertIn("Downloading model tiny: 21 of 46 MB", window.status_label.text())
+        text = "Downloading model tiny: 21 of 46 MB"
+        self.assertTrue(spin_until(lambda: text in window.status_label.text(), 25), window.status_label.text())
+        self.assertTrue(40 <= window.progress_bar.value() <= 55, window.progress_bar.value())
         return window
 
     def test_stop_cancels_and_the_next_start_resumes(self):

@@ -14,8 +14,6 @@ import shutil
 import threading
 import time
 
-import numpy as np
-
 # Avoid importing openai-whisper at module import time to prevent pulling numba on
 # platforms where we only use faster-whisper. Whisper uses a fixed 16 kHz sample rate.
 SAMPLE_RATE = 16000
@@ -25,18 +23,17 @@ from core.utils import (
     get_optimal_compute_type,
     add_torch_lib_to_dll_search_path,
     add_windows_cuda_search_paths,
-    confidence_from_logprobs,
     faster_whisper_decode_options,
     load_faster_whisper_model,
     torch_cuda_available,
 )
 from core.model_download import fetch_faster_whisper
 from core.logging_config import close_session_logging, setup_logging, get_logger, TranscriptLogger
+from core.captions import LanguageLock, decode_faster_whisper, decoded_from_whisper, transcribe_chunks
 from core.auto_save import create_auto_save_manager
 from core.config import AutoSaveConfig
 from core.performance_monitor import PerformanceMonitor
 from core.process_manager import ProcessManager
-from core.repetition import drop_false_repeats
 from core.retry_policy import (
     OFFLINE_RETRY_INTERVAL_SECONDS,
     POST_CONNECT_OFFLINE_TIMEOUT_SECONDS,
@@ -47,13 +44,12 @@ from core.retry_policy import (
 )
 from core.stream_source import StreamAudio, is_recording, open_stream_audio, resolve_recording
 from core.audio_reader import PcmReader
-from core.segmenter import PauseSegmenter
 from core.whisper_options import (
     FASTER_WHISPER_MODELS, LANGUAGES, WHISPER_MODELS, decode_task, is_english_only, model_note, model_problem,
     resolve_language,
 )
 
-MAX_CONSECUTIVE_ERRORS = 5  # failed chunks in a row before the session stops (same as the GUI)
+METRICS_LOG_SECONDS = 10.0
 
 
 def is_openai_whisper_available():
@@ -76,46 +72,6 @@ def build_faster_whisper_args(model_name, model_path=None, device="auto", comput
     if compute_type:
         args["compute_type"] = compute_type
     return args
-
-
-class RingBuffer:
-    def __init__(self, size):
-        self.size = size
-        self.data = []
-        self.full = False
-        self.cur = 0
-
-    def append(self, x):
-        if self.size <= 0:
-            return
-        if self.full:
-            self.data[self.cur] = x
-            self.cur = (self.cur + 1) % self.size
-        else:
-            self.data.append(x)
-            if len(self.data) == self.size:
-                self.full = True
-
-    def get_all(self):
-        """ Get all elements in chronological order from oldest to newest. """
-        all_data = []
-        for i in range(len(self.data)):
-            idx = (i + self.cur) % self.size
-            all_data.append(self.data[idx])
-        return all_data
-
-    def has_repetition(self):
-        prev = None
-        for elem in self.get_all():
-            if elem == prev:
-                return True
-            prev = elem
-        return False
-
-    def clear(self):
-        self.data = []
-        self.full = False
-        self.cur = 0
 
 
 def open_stream(stream, direct_url, preferred_quality, low_latency=True):
@@ -262,165 +218,54 @@ def _decode_audio(reader, model_obj, vad_obj, processing_config, faster_whisper_
     logger = get_logger(__name__)
     transcript_logger = TranscriptLogger()
     offset = processing_config.get("media_seconds", 0.0)
-    
-    interval = processing_config['interval']
-    history_buffer_size = processing_config['history_buffer_size']
-    language = processing_config['language']
     decode_options = processing_config['decode_options']
-    # Optional language lock: stop auto-detecting once 3 consecutive speech chunks agree
-    lock_language = processing_config.get('lock_language') and not language
-    locked_language = None
-    recent_languages = []
-    consecutive_errors = 0
     if faster_whisper_args:
         decode_options = faster_whisper_decode_options(decode_options)
-
-    # Initialize performance monitor
-    performance_monitor = PerformanceMonitor()
-    performance_monitor.target_interval = interval
-    
-    # Initialize buffers
-    audio_buffer = RingBuffer((history_buffer_size // interval) + 1)
-    previous_text = RingBuffer(history_buffer_size // interval)
-
-    # Drain ffmpeg on a background thread; merge intervals when behind, skip to live
-    # when hopelessly behind (same policy as the GUI worker)
-    interval_samples = interval * SAMPLE_RATE
-    max_samples = int(max(interval, min(interval * 3, 30)) * SAMPLE_RATE)
-    max_backlog_samples = 30 * SAMPLE_RATE
-    segmenter = PauseSegmenter(interval) if processing_config.get("cut_at_pauses", True) else None
-
-    # Performance metrics update timer
+    translated = decode_options.get("task") == "translate"
+    monitor = PerformanceMonitor()
     last_metrics_log = time.time()
-    metrics_log_interval = 10.0  # Log metrics every 10 seconds
 
-    def record_chunk(chunk):
-        performance_monitor.end_processing(
-            len(chunk.audio) / SAMPLE_RATE, chunk.ready_time, chunk.backlog / SAMPLE_RATE, chunk.end / SAMPLE_RATE)
+    def decode(audio, language, prefix):
+        if faster_whisper_args:
+            return decode_faster_whisper(model_obj, audio, language, decode_options)
+        return decoded_from_whisper(model_obj.transcribe(
+            audio, prefix=prefix, language=language, without_timestamps=True, **decode_options), language)
 
-    while True:
-        chunk = reader.read_chunk(interval_samples, max_samples, max_backlog_samples, should_stop=should_stop,
-                                  segmenter=segmenter)
-        if chunk is None:
-            break  # Stream ended
+    def on_chunk(chunk):
         processing_config["media_seconds"] = offset + chunk.end / SAMPLE_RATE
-        if chunk.dropped:
-            logger.warning(f"Falling behind: skipped {chunk.dropped / SAMPLE_RATE:.0f}s of audio to catch up to live")
 
-        # Log performance metrics periodically
-        current_time = time.time()
-        if current_time - last_metrics_log >= metrics_log_interval:
-            metrics = performance_monitor.get_metrics_summary()
-            # Format time values
-            current_delay = metrics['current_delay']
-            avg_processing_time = metrics['average_processing_time']
-            
-            # Format as milliseconds if under 1 second, otherwise as seconds with 1 decimal
-            if current_delay < 1.0:
-                delay_str = f"{current_delay*1000:.0f}ms"
-            else:
-                delay_str = f"{current_delay:.1f}s"
-                
-            if avg_processing_time < 1.0:
-                processing_str = f"{avg_processing_time*1000:.0f}ms"
-            else:
-                processing_str = f"{avg_processing_time:.1f}s"
-            
-            logger.info(f"Performance - Overall: {metrics['performance_score']}%, "
-                       f"Delay: {delay_str}, "
-                       f"Processing: {processing_str}, "
-                       f"Queue: {metrics['queue_size']}")
-            last_metrics_log = current_time
+    def log_metrics():
+        nonlocal last_metrics_log
+        if time.time() - last_metrics_log < METRICS_LOG_SECONDS:
+            return
+        last_metrics_log = time.time()
+        metrics = monitor.get_metrics_summary()
+        delay, processing = (f"{value * 1000:.0f}ms" if value < 1.0 else f"{value:.1f}s"
+                             for value in (metrics['current_delay'], metrics['average_processing_time']))
+        logger.info(f"Performance - Overall: {metrics['performance_score']}%, Delay: {delay}, "
+                    f"Processing: {processing}, Queue: {metrics['queue_size']}")
 
-        audio = chunk.audio
-        # Mark start of processing for performance monitoring
-        performance_monitor.start_processing()
-
-        try:
-            if vad_obj and vad_obj.no_speech(audio):
-                transcript_logger.log_transcript(datetime.now().strftime("%H:%M:%S"), "", "")
-                record_chunk(chunk)
-                continue
-            audio_buffer.append(audio)
-
-            # Decode the audio
-            clear_buffers = False
-            scores = []
-            if faster_whisper_args:
-                segments, info = model_obj.transcribe(audio,
-                                                  language=language or locked_language,
-                                                  **decode_options)
-
-                decoded_language = f"({language or info.language})"
-                segments = list(segments)
-                scores = [(segment.end - segment.start, segment.avg_logprob) for segment in segments]
-                decoded_text = "".join(segment.text for segment in drop_false_repeats(segments))
-                new_prefix = decoded_text
-
-            else:
-                result = model_obj.transcribe(np.concatenate(audio_buffer.get_all()),
-                                          prefix="".join(previous_text.get_all()),
-                                          language=language or locked_language,
-                                          without_timestamps=True,
-                                          **decode_options)
-
-                decoded_language = f"({language or result.get('language') or ''})"
-                decoded_text = result.get("text")
-                new_prefix = ""
-                for segment in result["segments"]:
-                    if "avg_logprob" in segment:
-                        scores.append((segment["end"] - segment["start"], segment["avg_logprob"]))
-                    if segment["temperature"] < 0.5 and segment["no_speech_prob"] < 0.6:
-                        new_prefix += segment["text"]
-                    else:
-                        # Clear history if the translation is unreliable, otherwise prompting on this leads to
-                        # repetition and getting stuck.
-                        clear_buffers = True
-        except (ConnectionError, TimeoutError):
-            raise
-        except Exception as exc:
-            if should_stop and should_stop():
-                break
-            if processing_config.get("recording"):
-                # Like the GUI: a finished recording must not have a silent gap in its transcript
-                raise RuntimeError(f"Recording transcription interrupted: {exc}") from exc
-            consecutive_errors += 1
-            if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
-                raise RuntimeError(f"Transcription failed {MAX_CONSECUTIVE_ERRORS} times in a row: {exc}") from exc
-            logger.warning("Skipped %.0fs of audio, transcription error (%s/%s): %s",
-                           len(audio) / SAMPLE_RATE, consecutive_errors, MAX_CONSECUTIVE_ERRORS, exc)
-            # Start afresh, so the audio that failed isn't sent to the model again as context
-            audio_buffer.clear()
-            previous_text.clear()
-            continue
-        consecutive_errors = 0
-
-        previous_text.append(new_prefix)
-
-        if lock_language and locked_language is None and decoded_text.strip():
-            recent_languages = (recent_languages + [decoded_language.strip("()")])[-3:]
-            if len(recent_languages) == 3 and len(set(recent_languages)) == 1:
-                locked_language = recent_languages[0]
-                logger.info(f"Language locked to '{locked_language}' (auto-detection off for this session)")
-
-        if clear_buffers or previous_text.has_repetition():
-            audio_buffer.clear()
-            previous_text.clear()
-            
+    captions = transcribe_chunks(
+        reader, decode, interval=processing_config['interval'], monitor=monitor,
+        # faster-whisper gets only the current chunk
+        history_seconds=0 if faster_whisper_args else processing_config['history_buffer_size'],
+        language=processing_config['language'], lock=processing_config.get("language_lock"), vad=vad_obj,
+        recording=processing_config.get("recording", False),
+        cut_at_pauses=processing_config.get("cut_at_pauses", True),
+        should_stop=should_stop or (lambda: False), report=logger.warning,
+        on_chunk=on_chunk, on_processed=log_metrics,
+    )
+    for caption in captions:
         timestamp_str = datetime.now().strftime("%H:%M:%S")
-        transcript_logger.log_transcript(timestamp_str, decoded_language, decoded_text)
-        
-        # Record processing time for performance monitoring
-        record_chunk(chunk)
-        
-        if auto_save_manager and decoded_text.strip():
-            translated = decode_options.get("task") == "translate"
+        transcript_logger.log_transcript(
+            timestamp_str, f"({caption.language})" if caption.text else "", caption.text)
+        if auto_save_manager and caption.text.strip():
             try:
                 auto_save_manager.add_transcript_entry(
-                    decoded_text, timestamp_str, decoded_language.strip("()"), confidence_from_logprobs(scores),
-                    original_text=decoded_text if not translated or decoded_language == "(en)" else "",
-                    translated_text=decoded_text if translated else "",
-                    start_seconds=offset + chunk.start / SAMPLE_RATE, end_seconds=offset + chunk.end / SAMPLE_RATE,
+                    caption.text, timestamp_str, caption.language, caption.confidence,
+                    original_text=caption.text if not translated or caption.language == "en" else "",
+                    translated_text=caption.text if translated else "",
+                    start_seconds=offset + caption.start, end_seconds=offset + caption.end,
                 )
             except Exception as exc:
                 logger.error("Auto-save failed, retaining pending captions for retry: %s", exc)
@@ -483,7 +328,7 @@ def main(url, model="small", language=None, interval=5, history_buffer_size=0, p
             raise ValueError("This model does not support the selected language. Use a supported language code.")
         processing_config = {
             "interval": interval, "history_buffer_size": history_buffer_size, "language": language,
-            "lock_language": lock_language, "decode_options": decode_options, "recording": recording,
+            "language_lock": LanguageLock(lock_language, logger.info), "decode_options": decode_options, "recording": recording,
             "cut_at_pauses": cut_at_pauses,
         }
         while not should_stop():

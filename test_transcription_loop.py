@@ -12,6 +12,7 @@ import numpy as np
 
 import translator
 from core.audio_reader import SAMPLE_RATE
+from core.captions import LanguageLock, RingBuffer
 from gui.audio_worker import AudioWorker
 
 INFO = SimpleNamespace(language="en")
@@ -120,6 +121,40 @@ class FailedChunks(unittest.TestCase):
         vad = SimpleNamespace(no_speech=lambda audio: next(silent))
         code, _, _, model = run_cli(RuntimeError("broken"), chunks=20, vad=vad)
         self.assertEqual((code, model.transcribe.call_count), (1, 5))
+        silent = iter([False, True] * 10)
+        worker = gui_worker(SECOND * 20)
+        worker.model = Mock()
+        worker.model.transcribe.side_effect = RuntimeError("broken")
+        assert worker._establish_connection()
+        worker.processing_config["use_vad"], worker.vad = True, vad
+        with self.assertRaisesRegex(RuntimeError, "failed 5 times in a row"):
+            worker._process_audio_stream()
+
+    def test_language_lock_survives_a_reconnect_in_both_apps(self):
+        asked = []
+
+        def transcribe(audio, language=None, **kwargs):
+            asked.append(language)
+            return iter([seg(f" {len(asked)}", 0, 1)]), SimpleNamespace(language="ja")
+
+        model = SimpleNamespace(transcribe=transcribe)
+        process = lambda: SimpleNamespace(stdout=io.BytesIO(SECOND * 4))
+        config = {"interval": 1, "history_buffer_size": 0, "language": None, "decode_options": {},
+                  "language_lock": LanguageLock(True)}
+        limit = patch("core.captions.MAX_CHUNK_SECONDS", 1)  # one interval per call
+        with limit, patch("translator.TranscriptLogger"):
+            for _ in range(2):
+                translator.handle_audio_stream(process(), model, None, config, {"model_id": "tiny"})
+        self.assertEqual(asked, [None] * 3 + ["ja"] * 5)
+
+        asked.clear()
+        worker = gui_worker(lock_language=True)
+        worker.model = model
+        for _ in range(2):
+            worker.open_stream_with_proxy.return_value = (process(), None)
+            assert worker._establish_connection()
+            worker._process_audio_stream()
+        self.assertEqual(asked, [None] * 3 + ["ja"] * 5)
 
     def test_failed_audio_is_not_sent_again_as_context(self):
         lengths = []
@@ -134,6 +169,13 @@ class FailedChunks(unittest.TestCase):
 
         code, _, _, _ = run_cli(transcribe, chunks=4, backend="openai", history_buffer_size=3)
         self.assertEqual((code, lengths), (0, [1, 2, 1, 2]))
+        lengths.clear()
+        worker = gui_worker(SECOND * 4, faster_whisper_args=None, history_buffer_size=3)
+        worker.model = Mock()
+        worker.model.transcribe.side_effect = transcribe
+        assert worker._establish_connection()
+        worker._process_audio_stream()
+        self.assertEqual(lengths, [1, 2, 1, 2])
 
     def test_recording_stops_on_the_first_error_in_both_apps(self):
         code, _, log, model = run_cli(RuntimeError("bad chunk"), chunks=3, url="file.wav", direct_url=True)
@@ -214,7 +256,7 @@ class RepeatedSpeech(unittest.TestCase):
     def test_context_still_resets_when_chunks_loop(self):
         """has_repetition() compares whole chunks, so it needs one form for a loop of any length."""
         from core.repetition import drop_false_repeats
-        history = translator.RingBuffer(3)
+        history = RingBuffer(3)
         for copies in (6, 9):
             loop = spoken(*[" Thanks for watching this video!"] * copies, seconds=2)
             history.append("".join(s.text for s in drop_false_repeats(loop)))

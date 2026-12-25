@@ -167,14 +167,14 @@ def test_language_lock():
     from gui.audio_worker import AudioWorker
 
     worker = AudioWorker({"url": "twitch.tv/example", "save_transcripts": False, "lock_language": True})
-    worker._update_language_lock("de", "hallo")
-    worker._update_language_lock("en", "hello")   # disagreement restarts the count
-    worker._update_language_lock("de", "")        # silent chunks don't count
-    worker._update_language_lock("de", "ja")
-    worker._update_language_lock("de", "genau")
-    assert worker._locked_language is None
-    worker._update_language_lock("de", "gut")
-    assert worker._locked_language == "de"
+    worker.language_lock.update("de", "hallo")
+    worker.language_lock.update("en", "hello")   # disagreement restarts the count
+    worker.language_lock.update("de", "")        # silent chunks don't count
+    worker.language_lock.update("de", "ja")
+    worker.language_lock.update("de", "genau")
+    assert worker.language_lock.language is None
+    worker.language_lock.update("de", "gut")
+    assert worker.language_lock.language == "de"
 
 
 def test_streaming_local_agreement():

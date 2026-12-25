@@ -13,7 +13,6 @@ Stream Whisperer transcribes and translates livestream audio in real time. It ha
 #### CLI Components
 - **translator.py**: Main CLI application with streaming logic
 - **vad.py**: Voice Activity Detection using Silero VAD model to filter silent audio
-- **RingBuffer class**: Circular buffer implementation for managing audio history and preventing repetition loops
 
 #### GUI Components  
 - **gui_translator.py**: GUI application entry point
@@ -34,6 +33,8 @@ Stream Whisperer transcribes and translates livestream audio in real time. It ha
 - **core/stream_source.py**: Opens the stream in-process and pipes it into ffmpeg (CLI and GUI)
 - **core/audio_reader.py**: Background ffmpeg reader with catch-up when processing falls behind
 - **core/streaming.py**: Experimental streaming captions (GUI only)
+- **core/captions.py**: The transcription loop shared by the CLI and GUI (`transcribe_chunks()`): chunks, silence, context, language lock and failed chunks. Change caption behaviour here, not in the apps. Only streaming mode has its own loop, in `gui/audio_worker.py`.
+- **core/model_download.py**: Downloads models in a separate process, so progress is visible and Stop can end it at once. Partial downloads resume. The whisper.cpp bindings still download their own models.
 - **core/retry_policy.py**: Offline retry policy shared by the CLI and GUI stream loops
 - **core/auto_save.py** keeps one transcript per run and retries unsaved entries.
 - **core/transcript_io.py** writes atomic UTF-8 snapshots and timed SRT files for both applications. CSV files use `CSV_ENCODING` (UTF-8 with a byte order mark, for Excel); other formats have no mark.
@@ -275,10 +276,10 @@ period and kills survivors only when forced termination is enabled. All waits sh
 It closes pipes only after the process has exited. The Streamlink reader is closed separately.
 
 ### RingBuffer Implementation
-The `RingBuffer` class in `translator.py` holds recent audio chunks and text, and clearing it breaks repetition loops:
+The `RingBuffer` class in `core/captions.py` holds recent audio chunks and text, and clearing it breaks repetition loops:
 - Both buffers are cleared when `has_repetition()` finds repeated text or, with OpenAI Whisper, when a segment is unreliable (temperature of 0.5 or more, or no_speech_prob of 0.6 or more).
 - `--history_buffer_size` sets the size in seconds (default 0). It is a CLI option; the GUI always uses 0.
-- With faster-whisper, the CLI transcribes only the current chunk, so `--history_buffer_size` has no effect.
+- With faster-whisper, only the current chunk is transcribed, so `--history_buffer_size` has no effect.
 
 ### QThread Architecture (GUI)
 - **AudioWorker**: Main processing thread that runs audio pipeline without blocking GUI
