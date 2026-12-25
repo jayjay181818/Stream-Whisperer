@@ -38,18 +38,24 @@ Supports all platforms compatible with Streamlink, including:
 - Facebook Live
 - And [many more](https://streamlink.github.io/plugins.html)
 
-## What's new in v1.2.1
+## What's new in v1.3.0
+
+Model downloads show their progress, can be cancelled, and continue where they left off. Closing the
+window while a model loads no longer makes you wait.
+[Read the v1.3.0 changelog](changelog/v1.3.0_CHANGELOG.MD).
+
+## Earlier releases
+
+### v1.2.1
 
 Fixes a hang on Windows when FFmpeg was installed through Chocolatey.
 [Read the v1.2.1 changelog](changelog/v1.2.1_CHANGELOG.MD).
 
-## What's new in v1.2.0
+### v1.2.0
 
 Audio is cut at natural pauses, so fewer words are split. There are more models, all 100 Whisper
 languages, and an overlay you can resize with adjustable caption size.
 [Read the v1.2.0 changelog](changelog/v1.2.0_CHANGELOG.MD).
-
-## Earlier releases
 
 ### v1.1.4
 
