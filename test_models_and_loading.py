@@ -64,9 +64,9 @@ class WindowCase(unittest.TestCase):
         self.addCleanup(window.deleteLater)
         return window
 
-    def select_model(self, window, name):
+    def select_model(self, window, name, backend=""):
         labels = [window.model_combo.itemText(i) for i in range(window.model_combo.count())]
-        window.model_combo.setCurrentText(next(label for label in labels if label.startswith(name + " (")))
+        window.model_combo.setCurrentText(next(label for label in labels if label.startswith(f"{name} ({backend}")))
 
 
 class Models(WindowCase):
@@ -186,9 +186,8 @@ class FakeHub(BaseHTTPRequestHandler):
     FILES = {"config.json": b"{}", "tokenizer.json": b"{}", "vocabulary.txt": b"words",
              "model.bin": os.urandom(44 << 20), "README.md": b"not needed"}
     SIZES = {name: len(body) for name, body in FILES.items()}
-
-    def do_HEAD(self):
-        self.do_GET()
+    LFS = {"model.bin": {"lfs": {"size": len(FILES["model.bin"]), "sha256": digest(FILES["model.bin"]),
+                                 "pointerSize": 134}}}
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -197,7 +196,8 @@ class FakeHub(BaseHTTPRequestHandler):
             body, kind = json.dumps({
                 "id": "Systran/faster-whisper-tiny", "sha": self.COMMIT, "private": False, "disabled": False,
                 "gated": False, "downloads": 0, "likes": 0, "tags": [],
-                "siblings": [{"rfilename": n, "size": size, "blobId": "0"} for n, size in self.SIZES.items()],
+                "siblings": [{"rfilename": n, "size": size, "blobId": f"blob-{n}",
+                              **self.LFS.get(n, {})} for n, size in self.SIZES.items()],
             }).encode(), "application/json"
         elif name in self.FILES:
             body, kind = self.FILES[name], "application/octet-stream"
@@ -206,23 +206,21 @@ class FakeHub(BaseHTTPRequestHandler):
             return
         asked = self.headers.get("Range")
         start = int(re.match(r"bytes=(\d+)-", asked)[1]) if asked else 0
-        if self.command == "GET":
-            self.server.requests.append((name, start))
+        self.server.requests.append((name, start))
         self.send_response(206 if start else 200)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body) - start))
         if start:
             self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{len(body)}")
-        self.send_header("X-Repo-Commit", self.COMMIT)
-        self.send_header("ETag", '"%s"' % hashlib.sha256(name.encode()).hexdigest())
         self.end_headers()
-        if self.command == "HEAD":
-            return
         half = max(start, len(body) // 2) if name == "model.bin" else len(body)
         try:
             self.wfile.write(body[start:half])
             self.wfile.flush()
-            if half < len(body) and self.server.gate.wait(20):
+            if half < len(body) and self.server.drops:
+                self.server.drops -= 1
+                self.close_connection = True
+            elif half < len(body) and self.server.gate.wait(20):
                 self.wfile.write(body[half:])
         except OSError:
             pass  # the client was cancelled
@@ -241,7 +239,7 @@ class HubServer(ThreadingHTTPServer):
 class Downloads(WindowCase):
     def setUp(self):
         self.hub = HubServer(("127.0.0.1", 0), FakeHub)
-        self.hub.requests, self.hub.gate = [], threading.Event()
+        self.hub.requests, self.hub.gate, self.hub.drops = [], threading.Event(), 0
         threading.Thread(target=self.hub.serve_forever, daemon=True).start()
         self.addCleanup(self.hub.server_close)
         self.addCleanup(self.hub.shutdown)
@@ -268,7 +266,7 @@ class Downloads(WindowCase):
 
     def start(self):
         window = self.window(url="sample.wav")
-        self.select_model(window, "tiny")
+        self.select_model(window, "tiny", "Faster")
         window.device_combo.addItem("cpu")
         window.device_combo.setCurrentText("cpu")
         window.direct_url_check.setChecked(True)
@@ -280,7 +278,7 @@ class Downloads(WindowCase):
 
     def start_and_wait_halfway(self):
         window = self.start()
-        text = "Downloading model tiny: 21 of 46 MB"
+        text = "Downloading model tiny: 23 of 46 MB"
         self.assertTrue(spin_until(lambda: text in window.status_label.text(), 25), window.status_label.text())
         self.assertTrue(40 <= window.progress_bar.value() <= 55, window.progress_bar.value())
         return window
@@ -294,17 +292,53 @@ class Downloads(WindowCase):
         self.assertEqual(window.status_label.text(), "Stopped")
         self.assertEqual(self.built, [])
         self.assertIsNone(model_download._cached_snapshot("Systran/faster-whisper-tiny", self.cache))
+        self.assertEqual(len(self.partial_files()), 1)
 
         self.hub.gate.set()
         window.start_transcription()
         self.assertTrue(spin_until(lambda: window.audio_worker is None, 15))
         self.assertEqual(self.built, [digest(FakeHub.FILES["model.bin"])], window.debug_log_view.toPlainText())
         self.assertGreater(max(start for name, start in self.hub.requests if name == "model.bin"), 0)
+        self.assertEqual(self.partial_files(), [])
 
         self.hub.requests.clear()  # a complete model needs no network
         window.start_transcription()
         self.assertTrue(spin_until(lambda: window.audio_worker is None))
         self.assertEqual((len(self.built), self.hub.requests), (2, []))
+
+    def partial_files(self):
+        return [path for path in Path(self.cache).rglob("*") if path.suffix in (".incomplete", ".part")]
+
+    def fetch(self):
+        return model_download.fetch_faster_whisper("tiny", lambda: False, lambda *_: None)
+
+    def test_dropped_connection_continues_by_itself(self):
+        self.hub.gate.set()
+        self.hub.drops = 1
+        path = self.fetch()
+        starts = [start for name, start in self.hub.requests if name == "model.bin"]
+        self.assertEqual((len(starts), starts[0]), (2, 0))
+        self.assertGreater(starts[1], 0)
+        self.assertEqual(digest(Path(path, "model.bin").read_bytes()), digest(FakeHub.FILES["model.bin"]))
+
+    def test_damaged_download_is_thrown_away(self):
+        self.hub.gate.set()
+        blobs = Path(self.cache, "models--Systran--faster-whisper-tiny", "blobs")
+        blobs.mkdir(parents=True)
+        Path(blobs, digest(FakeHub.FILES["model.bin"]) + ".incomplete").write_bytes(b"wrong")
+        with self.assertRaisesRegex(ConnectionError, "damaged"):
+            self.fetch()
+        self.assertEqual(self.partial_files(), [])
+        self.assertTrue(Path(self.fetch(), "model.bin").is_file())
+
+    def test_library_accepts_the_folder(self):
+        """faster-whisper and older app versions look the model up through huggingface_hub."""
+        from faster_whisper.utils import download_model
+
+        self.hub.gate.set()
+        path = self.fetch()
+        found = download_model("tiny", local_files_only=True, cache_dir=self.cache)
+        self.assertTrue(os.path.samefile(path, found))
 
     def test_closing_cancels_the_download(self):
         window = self.start_and_wait_halfway()

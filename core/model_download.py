@@ -2,8 +2,12 @@
 
 The parent calls fetch_faster_whisper() or fetch_openai_whisper() before it builds a model. The child
 holds no GPU state, so killing it is safe. Partial data stays under a temporary name and resumes later.
+
+Hugging Face models go into the normal Hugging Face cache, but huggingface_hub only supplies the file
+list. Version 2 of its downloader can't resume, and leaves gigabytes behind when it is killed.
 """
 
+import errno
 import fnmatch
 import hashlib
 import json
@@ -20,7 +24,7 @@ from core.retry_policy import PermanentStreamError
 
 # The files faster_whisper.utils.download_model fetches
 HF_PATTERNS = ["config.json", "preprocessor_config.json", "model.bin", "tokenizer.json", "vocabulary.*"]
-PENDING = ".stream-whisperer-pending"  # exists from the start of a download until every file is checked
+ATTEMPTS = 5  # connections in a row that bring no new data before giving up
 
 
 class DownloadCancelled(Exception):
@@ -35,8 +39,7 @@ def _run(spec, cancelled, progress):
         cwd=Path(__file__).resolve().parent.parent,
         stdin=subprocess.PIPE,  # closes if this process dies, which ends the child
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
-        # Plain HTTP can resume a partial file; Xet can't.
-        env=dict(os.environ, HF_HUB_DISABLE_PROGRESS_BARS="1", HF_HUB_DISABLE_XET="1", PYTHONIOENCODING="utf-8"),
+        env=dict(os.environ, PYTHONIOENCODING="utf-8"),
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     lines = queue.Queue()
@@ -77,15 +80,13 @@ def _run(spec, cancelled, progress):
 
 
 def _cached_snapshot(repo, cache_dir):
-    from huggingface_hub import snapshot_download
-
-    if (_repo_folder(repo, cache_dir) / PENDING).exists():
-        return None
+    folder = _repo_folder(repo, cache_dir)
     try:
-        path = Path(snapshot_download(repo, cache_dir=cache_dir, local_files_only=True))
-    except Exception:
+        path = folder / "snapshots" / (folder / "refs" / "main").read_text("utf-8").strip()
+    except OSError:
         return None
-    complete = all(any(path.glob(name)) for name in ("config.json", "model.bin", "vocabulary.*"))
+    complete = all(any(file.is_file() for file in path.glob(name))
+                   for name in ("config.json", "model.bin", "vocabulary.*"))
     return str(path) if complete else None
 
 
@@ -140,93 +141,113 @@ def _check_space(folder, needed):
                        f"and {free / 1e9:.1f} GB is free.")
 
 
-def _bytes_on_disk(folder):
-    total = 0
-    for path in folder.rglob("*"):
-        try:
-            if not path.is_symlink() and path.is_file():
-                total += os.stat(path).st_size
-        except OSError:
-            pass  # moved into place while we looked
-    return total
+def _size(path):
+    return path.stat().st_size if path.is_file() else 0
 
 
 def _download_repo(repo, cache_dir):
-    from huggingface_hub import HfApi, snapshot_download
+    from huggingface_hub import HfApi, hf_hub_url
+    from huggingface_hub.utils import build_hf_headers
 
+    info = HfApi().model_info(repo, files_metadata=True)
     folder = _repo_folder(repo, cache_dir)
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / PENDING).touch()
-    # Needs the network: without the expected sizes a partial copy could pass for a complete one.
-    sizes = {item.rfilename: item.size or 0 for item in HfApi().model_info(repo, files_metadata=True).siblings
-             if any(fnmatch.fnmatch(item.rfilename, pattern) for pattern in HF_PATTERNS)}
-    total = sum(sizes.values())
-    _check_space(folder, total - _bytes_on_disk(folder))
-    result = {}
-
-    def work():
-        try:
-            # One file at a time: in parallel, huggingface_hub can try to use symlinks before it has
-            # finished checking that Windows allows them, and the download fails.
-            result["path"] = snapshot_download(
-                repo, cache_dir=cache_dir, allow_patterns=HF_PATTERNS, max_workers=1)
-        except BaseException as exc:
-            result["error"] = exc
-
-    worker = threading.Thread(target=work, daemon=True)
-    worker.start()
-    while worker.is_alive():
-        _send(done=min(_bytes_on_disk(folder), total), total=total)
-        worker.join(0.25)
-    if "error" in result:
-        raise result["error"]
-    for name, size in sizes.items():
-        path = Path(result["path"], name)
-        if not path.is_file() or path.stat().st_size != size:
-            path.unlink(missing_ok=True)
-            raise OSError(f"{name} did not download completely.")
-    (folder / PENDING).unlink()
-    return result["path"]
+    snapshot = folder / "snapshots" / info.sha
+    files = []
+    for item in info.siblings:
+        if any(fnmatch.fnmatch(item.rfilename, pattern) for pattern in HF_PATTERNS):
+            sha256 = getattr(item.lfs, "sha256", None)  # only large files have one
+            part = folder / "blobs" / f"{sha256 or item.blob_id}.incomplete"
+            files.append((item.rfilename, item.size, sha256, part))
+    files.sort(key=lambda file: file[1])  # model.bin last: once it exists, the model is complete
+    total = sum(size for _, size, _, _ in files)
+    (folder / "blobs").mkdir(parents=True, exist_ok=True)
+    _check_space(folder, total - sum(_size(snapshot / name) or _size(part) for name, _, _, part in files))
+    done = 0
+    for name, size, sha256, part in files:
+        _download_file(hf_hub_url(repo, name, revision=info.sha), snapshot / name, sha256, part, size,
+                       build_hf_headers(), lambda now, _: _send(done=done + now, total=total))
+        done += size
+    reference = folder / "refs" / "main"
+    reference.parent.mkdir(exist_ok=True)
+    reference.write_text(info.sha, "utf-8")
+    return str(snapshot)
 
 
-def _download_file(url, target, sha256):
-    import urllib.error
-    import urllib.request
-
+def _download_checkpoint(url, target, sha256):
     target = Path(target)
+    _download_file(url, target, sha256, target.with_name(target.name + ".part"), None, {},
+                   lambda done, total: _send(done=done, total=total))
+    return str(target)
+
+
+def _download_file(url, target, sha256, part, size, headers, progress):
+    """Download to `part`, continuing what is there, then check it and move it to `target`."""
+    from filelock import FileLock
+
     target.parent.mkdir(parents=True, exist_ok=True)
-    part = target.with_name(target.name + ".part")
-    start = part.stat().st_size if part.exists() else 0
-    request = urllib.request.Request(url, headers={"Range": f"bytes={start}-"} if start else {})
-    try:
-        response = urllib.request.urlopen(request, timeout=30)
-    except urllib.error.HTTPError as exc:
-        if exc.code != 416:
-            raise
-        response = None  # the partial file already holds every byte
-    if response is not None:
-        with response, part.open("ab" if response.status == 206 else "wb") as output:
+    with FileLock(f"{part}.lock"):  # another window may be downloading the same model
+        if target.is_file():
+            return
+        failures = 0
+        while True:
+            before = _size(part)
+            try:
+                size = _receive(url, part, size, headers, progress)
+                break
+            except OSError as exc:  # includes every error from requests
+                response = getattr(exc, "response", None)
+                if response is not None and response.status_code < 500 or exc.errno == errno.ENOSPC:
+                    raise
+                failures = 1 if _size(part) > before else failures + 1
+                if failures >= ATTEMPTS:
+                    raise
+                time.sleep(failures)
+        if _size(part) != size or sha256 and _sha256(part) != sha256:
+            part.unlink()
+            raise OSError("The downloaded model is damaged. Try again.")
+        os.replace(part, target)
+
+
+def _receive(url, part, size, headers, progress):
+    """Fetch the rest of the file over one connection. Returns the size of the whole file."""
+    import requests
+
+    start = _size(part)
+    if start and start == size:
+        return size
+    headers = dict(headers, **{"Accept-Encoding": "identity"})
+    if start:
+        headers["Range"] = f"bytes={start}-"
+    # requests drops the login header when it is redirected to another server
+    with requests.get(url, headers=headers, stream=True, timeout=30) as response:
+        if response.status_code == 416:
+            return start  # nothing left to send. The caller checks the file.
+        response.raise_for_status()
+        with part.open("ab" if response.status_code == 206 else "wb") as output:
             done = output.tell()
-            total = done + int(response.headers.get("Content-Length") or 0)
-            _check_space(target.parent, total - done)
-            reported = 0.0
-            while chunk := response.read(1 << 18):
+            if size is None:
+                size = done + int(response.headers["Content-Length"])
+                _check_space(part.parent, size - done)
+            progress(done, size)
+            reported = done
+            for chunk in response.iter_content(1 << 18):
                 output.write(chunk)
                 done += len(chunk)
-                if time.monotonic() - reported > 0.25:
-                    reported = time.monotonic()
-                    _send(done=done, total=total)
-        if done < total:
-            raise OSError("The connection closed early.")
+                if done - reported >= size / 200:
+                    reported = done
+                    progress(done, size)
+    if done < size:
+        raise ConnectionError("The connection closed early.")
+    progress(done, size)
+    return size
+
+
+def _sha256(path):
     digest = hashlib.sha256()
-    with part.open("rb") as data:
+    with path.open("rb") as data:
         while chunk := data.read(1 << 20):
             digest.update(chunk)
-    if digest.hexdigest() != sha256:
-        part.unlink()
-        raise OSError("The downloaded model is damaged. Try again.")
-    os.replace(part, target)
-    return str(target)
+    return digest.hexdigest()
 
 
 def _child(spec):
@@ -236,7 +257,7 @@ def _child(spec):
 
     threading.Thread(target=exit_with_parent, daemon=True).start()
     try:
-        path = _download_repo(**spec) if "repo" in spec else _download_file(**spec)
+        path = _download_repo(**spec) if "repo" in spec else _download_checkpoint(**spec)
         _send(path=path)
     except _NoSpace as exc:
         _send(problem=str(exc))
