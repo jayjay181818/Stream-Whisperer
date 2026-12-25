@@ -38,6 +38,11 @@ Supports all platforms compatible with Streamlink, including:
 - Facebook Live
 - And [many more](https://streamlink.github.io/plugins.html)
 
+## What's new in v1.2.1
+
+Fixes a hang on Windows when FFmpeg was installed through Chocolatey.
+[Read the v1.2.1 changelog](changelog/v1.2.1_CHANGELOG.MD).
+
 ## What's new in v1.2.0
 
 Audio is cut at natural pauses, so fewer words are split. There are more models, all 100 Whisper
