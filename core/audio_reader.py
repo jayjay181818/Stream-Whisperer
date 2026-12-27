@@ -158,13 +158,16 @@ class PcmReader:
             if segmenter is not None:
                 segmenter.reset()
             start = self._buffer_start
-            raw = bytes(self._buffer[:take * BYTES_PER_SAMPLE])
+            # A bytearray slice already owns its data. Keep conversion outside
+            # the lock so ffmpeg can continue filling the next chunk.
+            raw = self._buffer[:take * BYTES_PER_SAMPLE]
             ready_time = self._arrival_time(start + take)
             self._consume(take)
             self._cond.notify_all()
             backlog = available - take
 
-        audio = np.frombuffer(raw, np.int16).astype(np.float32) / 32768.0
+        audio = np.frombuffer(raw, np.int16).astype(np.float32)
+        audio /= 32768.0
         return AudioChunk(audio, start, start + take, ready_time, backlog, dropped)
 
     def _pause_cut(self, segmenter, available, max_samples, max_backlog_samples):
@@ -178,8 +181,10 @@ class PcmReader:
             return None         # nobody is waiting, so see whether the recording ends first
         merge = available > longest and max_samples > longest
         size = min(available, max_samples if merge else longest)
-        # Copy: a view would lock the bytearray against the resize in _consume()
-        audio = np.frombuffer(bytes(self._buffer[:size * BYTES_PER_SAMPLE]), np.int16)
+        # One detached, read-only snapshot. A view onto the live bytearray
+        # would prevent _consume() from resizing it.
+        audio = np.frombuffer(self._buffer[:size * BYTES_PER_SAMPLE], np.int16)
+        audio.flags.writeable = False
         return segmenter.merged_cut(audio) if merge else segmenter.next_cut(audio)
 
     def _consume(self, samples: int):
